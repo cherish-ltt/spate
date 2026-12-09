@@ -12,10 +12,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, MissedTickBehavior};
 
 use crate::endpoint::EndpointConfig;
-use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, Packet, PacketHeader};
+use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet, PacketHeader};
 use crate::stream::{Stream, StreamRecvBuffer, StreamWriteCmd};
 
-const MAX_ACK_PNS_PER_FRAME: usize = 256;
+const MAX_ACK_PNS_PER_FRAME: usize = 128;
 const WRITE_CHANNEL_CAPACITY: usize = 512;
 
 /// Pure deterministic reliability, congestion-window, and ACK state machine.
@@ -977,9 +977,15 @@ impl ConnectionActor {
         };
 
         let mut frames = Vec::with_capacity(2);
+        let max_udp_payload = PACKET_HEADER_LEN + 19 + self.config.max_chunk_size;
+        let used = PACKET_HEADER_LEN + frame.encoded_len();
         frames.push(frame);
-        if let Some(ack_frame) = self.reliability.take_ack_frame(MAX_ACK_PNS_PER_FRAME) {
-            frames.push(ack_frame);
+        let avail = max_udp_payload.saturating_sub(used);
+        if avail >= 19 {
+            let max_pns = ((avail - 11) / 8).min(MAX_ACK_PNS_PER_FRAME);
+            if let Some(ack_frame) = self.reliability.take_ack_frame(max_pns) {
+                frames.push(ack_frame);
+            }
         }
 
         let pn = self.reliability.alloc_pn();

@@ -63,13 +63,13 @@ impl fmt::Debug for EndpointConfig {
 impl Default for EndpointConfig {
     fn default() -> Self {
         Self {
-            max_chunk_size: 8192,
+            max_chunk_size: 1337,
             rto: Duration::from_millis(300),
             ack_delay: Duration::from_millis(5),
             ack_batch_threshold: 8,
-            initial_cwnd: 48,
+            initial_cwnd: 64,
             min_cwnd: 8,
-            max_cwnd: 64,
+            max_cwnd: 128,
             fast_loss_threshold: Some(3),
             max_connections: 10_000,
             max_concurrent_streams: 1_024,

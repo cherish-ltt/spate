@@ -788,7 +788,13 @@ impl ConnectionActor {
         {
             return;
         }
-        let _ = self.socket.send_to(&self.send_buf, self.peer_addr).await;
+        match self.socket.try_send_to(&self.send_buf, self.peer_addr) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let _ = self.socket.send_to(&self.send_buf, self.peer_addr).await;
+            }
+            Err(_) => {}
+        }
     }
 
     fn maybe_notify_flush_waiters(&mut self) {

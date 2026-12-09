@@ -52,13 +52,13 @@ impl fmt::Debug for EndpointConfig {
 impl Default for EndpointConfig {
     fn default() -> Self {
         Self {
-            max_chunk_size: 4096,
+            max_chunk_size: 8192,
             rto: Duration::from_millis(300),
             ack_delay: Duration::from_millis(5),
             ack_batch_threshold: 8,
-            initial_cwnd: 64,
+            initial_cwnd: 48,
             min_cwnd: 8,
-            max_cwnd: 128,
+            max_cwnd: 64,
             fast_loss_threshold: Some(3),
             outbound_filter: None,
         }
@@ -156,18 +156,59 @@ impl MiniquicEndpoint {
     }
 }
 
+fn dispatch_datagram(
+    src_addr: SocketAddr,
+    datagram: bytes::Bytes,
+    routes: &mut HashMap<u64, mpsc::Sender<(SocketAddr, Packet)>>,
+    socket: &Arc<UdpSocket>,
+    accept_tx: &mpsc::UnboundedSender<Connection>,
+    config: &EndpointConfig,
+) {
+    let Ok(pkt) = Packet::decode_bytes(datagram) else {
+        return;
+    };
+    let cid = pkt.header.cid;
+
+    let pkt = if let Some(tx) = routes.get(&cid) {
+        match tx.try_send((src_addr, pkt)) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full(_)) => return,
+            Err(mpsc::error::TrySendError::Closed((_, returned_pkt))) => {
+                routes.remove(&cid);
+                returned_pkt
+            }
+        }
+    } else {
+        pkt
+    };
+
+    let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
+    let conn = spawn_server_connection(
+        cid,
+        socket.clone(),
+        src_addr,
+        pkt_rx,
+        pkt_tx.clone(),
+        config.clone(),
+    );
+    let _ = pkt_tx.try_send((src_addr, pkt));
+    routes.insert(cid, pkt_tx);
+    let _ = accept_tx.send(conn);
+}
+
 async fn run_demux(
     socket: Arc<UdpSocket>,
     mut cmd_rx: mpsc::Receiver<DemuxCmd>,
     accept_tx: mpsc::UnboundedSender<Connection>,
     config: EndpointConfig,
 ) {
+    const DEMUX_SLAB_CAP: usize = 256 * 1024;
     let mut routes: HashMap<u64, mpsc::Sender<(SocketAddr, Packet)>> = HashMap::new();
-    let mut slab = BytesMut::with_capacity(64 * 1024);
+    let mut slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
 
     loop {
         if slab.capacity() < MAX_DATAGRAM_SIZE {
-            slab = BytesMut::with_capacity(64 * 1024);
+            slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
         }
 
         tokio::select! {
@@ -176,36 +217,21 @@ async fn run_demux(
                     break;
                 };
                 let datagram = slab.split().freeze();
-                let Ok(pkt) = Packet::decode_bytes(datagram) else {
-                    continue;
-                };
-                let cid = pkt.header.cid;
+                dispatch_datagram(src_addr, datagram, &mut routes, &socket, &accept_tx, &config);
 
-                let pkt = if let Some(tx) = routes.get(&cid) {
-                    match tx.try_send((src_addr, pkt)) {
-                        Ok(()) => continue,
-                        Err(mpsc::error::TrySendError::Full(_)) => continue,
-                        Err(mpsc::error::TrySendError::Closed((_, returned_pkt))) => {
-                            routes.remove(&cid);
-                            returned_pkt
-                        }
+                for _ in 0..15 {
+                    if slab.capacity() < MAX_DATAGRAM_SIZE {
+                        slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
                     }
-                } else {
-                    pkt
-                };
-
-                let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
-                let conn = spawn_server_connection(
-                    cid,
-                    socket.clone(),
-                    src_addr,
-                    pkt_rx,
-                    pkt_tx.clone(),
-                    config.clone(),
-                );
-                let _ = pkt_tx.try_send((src_addr, pkt));
-                routes.insert(cid, pkt_tx);
-                let _ = accept_tx.send(conn);
+                    match socket.try_recv_buf_from(&mut slab) {
+                        Ok((_, addr)) => {
+                            let datagram = slab.split().freeze();
+                            dispatch_datagram(addr, datagram, &mut routes, &socket, &accept_tx, &config);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
             }
 
             maybe_cmd = cmd_rx.recv() => {

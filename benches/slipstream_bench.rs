@@ -98,17 +98,16 @@ fn bench_loss_scenarios(c: &mut Criterion) {
         .build()
         .unwrap();
 
-    let payload = Arc::new(vec![0xCDu8; LOSS_TRANSFER_BYTES]);
     let iter_counter = AtomicU64::new(1);
 
     let scenarios = [
-        ("0.1pct", 0.001),
-        ("1pct", 0.01),
-        ("5pct", 0.05),
-        ("10pct", 0.10),
-        ("30pct", 0.30),
-        ("50pct", 0.50),
-        ("70pct", 0.70),
+        ("0.1pct", 0.001, LOSS_TRANSFER_BYTES),
+        ("1pct", 0.01, LOSS_TRANSFER_BYTES),
+        ("5pct", 0.05, LOSS_TRANSFER_BYTES),
+        ("10pct", 0.10, LOSS_TRANSFER_BYTES),
+        ("30pct", 0.30, LOSS_TRANSFER_BYTES),
+        ("50pct", 0.50, 5 * 1024 * 1024),
+        ("70pct", 0.70, 1024 * 1024),
     ];
 
     let mut group = c.benchmark_group("slipstream_loss_throughput");
@@ -116,9 +115,10 @@ fn bench_loss_scenarios(c: &mut Criterion) {
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(5));
-    group.throughput(Throughput::Bytes(LOSS_TRANSFER_BYTES as u64));
 
-    for (label, loss_rate) in scenarios {
+    for (label, loss_rate, transfer_bytes) in scenarios {
+        let payload = Arc::new(vec![0xCDu8; transfer_bytes]);
+        group.throughput(Throughput::Bytes(transfer_bytes as u64));
         group.bench_with_input(
             BenchmarkId::from_parameter(label),
             &loss_rate,

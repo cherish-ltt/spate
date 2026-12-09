@@ -15,7 +15,7 @@ use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, Packet, PacketHeader};
 use crate::stream::{Stream, StreamRecvBuffer, StreamWriteCmd};
 
 const MAX_ACK_PNS_PER_FRAME: usize = 256;
-const WRITE_CHANNEL_CAPACITY: usize = 256;
+const WRITE_CHANNEL_CAPACITY: usize = 512;
 
 /// Pure deterministic reliability, congestion-window, and ACK state machine.
 #[derive(Debug)]
@@ -545,7 +545,7 @@ impl ConnectionActor {
                     let mut saw_ooo = self
                         .handle_incoming_packet(src_addr, pkt, &mut eof_streams)
                         .await;
-                    for _ in 0..31 {
+                    for _ in 0..63 {
                         match self.pkt_rx.try_recv() {
                             Ok((src_addr, pkt)) => {
                                 saw_ooo |= self
@@ -579,7 +579,7 @@ impl ConnectionActor {
 
                 Some(write_cmd) = self.write_rx.recv(), if self.reliability.can_send() => {
                     self.send_stream_cmd(write_cmd).await;
-                    let budget = self.config.max_cwnd.min(32);
+                    let budget = self.config.max_cwnd.min(64);
                     for _ in 1..budget {
                         if !self.reliability.can_send() {
                             break;
@@ -805,8 +805,8 @@ impl ConnectionActor {
             frames,
         };
         let now = Instant::now();
-        self.reliability.on_packet_sent(pn, now, pkt.frames.clone());
         self.send_raw_packet(&pkt).await;
+        self.reliability.on_packet_sent(pn, now, pkt.frames);
     }
 
     async fn flush_pending_acks(&mut self) {

@@ -4,7 +4,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc::{self, OwnedPermit, error::TrySendError};
 
@@ -132,6 +132,7 @@ pub struct Stream {
     read_buf: Bytes,
     write_tx: mpsc::Sender<StreamWriteCmd>,
     reserve_fut: Option<ReserveFuture>,
+    write_slab: BytesMut,
     max_chunk_size: usize,
     shutdown_sent: bool,
 }
@@ -160,9 +161,19 @@ impl Stream {
             read_buf: Bytes::new(),
             write_tx,
             reserve_fut: None,
+            write_slab: BytesMut::new(),
             max_chunk_size: max_chunk_size.max(1),
             shutdown_sent: false,
         }
+    }
+
+    fn alloc_write_chunk(write_slab: &mut BytesMut, src: &[u8]) -> Bytes {
+        if write_slab.capacity() < src.len() {
+            let cap = (src.len().saturating_mul(32)).max(256 * 1024);
+            *write_slab = BytesMut::with_capacity(cap);
+        }
+        write_slab.extend_from_slice(src);
+        write_slab.split().freeze()
     }
 
     /// Returns this stream's unique identifier within the connection.
@@ -245,7 +256,7 @@ impl AsyncRead for Stream {
 
 impl AsyncWrite for Stream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
@@ -259,15 +270,34 @@ impl AsyncWrite for Stream {
             return Poll::Ready(Ok(0));
         }
 
-        let permit = match self.poll_reserve_permit(cx) {
+        let chunk_len = buf.len().min(self.max_chunk_size);
+        let stream_id = self.stream_id;
+        let this = self.get_mut();
+
+        if this.reserve_fut.is_none() {
+            match this.write_tx.try_reserve() {
+                Ok(permit) => {
+                    let data = Self::alloc_write_chunk(&mut this.write_slab, &buf[..chunk_len]);
+                    permit.send(StreamWriteCmd::Data { stream_id, data });
+                    return Poll::Ready(Ok(chunk_len));
+                }
+                Err(TrySendError::Closed(())) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "connection closed",
+                    )));
+                }
+                Err(TrySendError::Full(())) => {}
+            }
+        }
+
+        let permit = match this.poll_reserve_permit(cx) {
             Poll::Ready(Ok(permit)) => permit,
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             Poll::Pending => return Poll::Pending,
         };
 
-        let chunk_len = buf.len().min(self.max_chunk_size);
-        let data = Bytes::copy_from_slice(&buf[..chunk_len]);
-        let stream_id = self.stream_id;
+        let data = Self::alloc_write_chunk(&mut this.write_slab, &buf[..chunk_len]);
         permit.send(StreamWriteCmd::Data { stream_id, data });
         Poll::Ready(Ok(chunk_len))
     }

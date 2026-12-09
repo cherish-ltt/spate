@@ -24,6 +24,9 @@ cargo bench --bench slipstream_bench
 | `slipstream_loss_throughput/1pct` | 10 MiB | 75.81 ms | **131.92 MiB/s** | ~1,107 Mbps |
 | `slipstream_loss_throughput/5pct` | 10 MiB | 78.27 ms | **127.77 MiB/s** | ~1,072 Mbps |
 | `slipstream_loss_throughput/10pct` | 10 MiB | 83.29 ms | **120.06 MiB/s** | ~1,007 Mbps |
+| `slipstream_extreme_loss_throughput/30pct` | 1 MiB | 34.04 ms | **29.38 MiB/s** | ~246 Mbps |
+| `slipstream_extreme_loss_throughput/50pct` | 1 MiB | 92.47 ms | **10.81 MiB/s** | ~91 Mbps |
+| `slipstream_extreme_loss_throughput/70pct` | 1 MiB | 820.29 ms | **1.22 MiB/s** | ~10.2 Mbps |
 
 > **同 VPC 巨帧模式参考（`max_chunk_size = 8192`，`cwnd = 48/64`）**：若部署环境全链路支持 9000+ 巨帧（Jumbo Frames），单流吞吐可达 **695.27 MiB/s**（无丢包）与 **463.36 MiB/s**（10% 丢包）。
 
@@ -38,5 +41,5 @@ cargo bench --bench slipstream_bench
 ## 4. 质量与覆盖率
 
 - 单元测试：21/21 通过
-- 端到端测试 (`tests/e2e_test.rs`)：1/1 通过（30% 随机丢包 + 2 并发流 100 KiB + 主动切换本地端口迁移 + SHA-256 100% 校验）
+- 端到端测试 (`tests/e2e_test.rs`)：2/2 通过（含 30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验，以及 30%/50%/70% 极端丢包 100% 完整性校验）
 - 代码行覆盖率 (`cargo llvm-cov --fail-under-lines 80`)：**95.75%**（1871/1954 行）

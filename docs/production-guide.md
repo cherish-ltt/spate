@@ -6,13 +6,13 @@
 
 | 字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `max_chunk_size` | `8192` | 单帧最大流载荷字节数（须满足 `> 0` 且加上 35 字节头开销 `<= 9216`） |
+| `max_chunk_size` | `1337` | 单帧最大流载荷字节数（默认对齐 1400B IPv4 MTU：`1337 + 35B(协议头) + 28B(IP/UDP) = 1400B`；上限受 `9216 - 35 = 9181` 约束） |
 | `rto` | `300 ms` | RTO 上限；有 RTT 样本后实际使用自适应 RTO |
 | `ack_delay` | `5 ms` | 延迟 ACK 合并定时器 |
 | `ack_batch_threshold` | `8` | 累计待确认包数达到阈值后立即发送 ACK |
-| `initial_cwnd` | `48` | 初始拥塞窗口（包数） |
+| `initial_cwnd` | `64` | 初始拥塞窗口（包数） |
 | `min_cwnd` | `8` | 拥塞恢复下限窗口（包数） |
-| `max_cwnd` | `64` | 最大在途包窗口（`64 * 8 KiB = 512 KiB`） |
+| `max_cwnd` | `128` | 最大在途包窗口（`128 * 1337B ≈ 167 KiB`，在公网/容器/跨区网络下兼顾吞吐与排队可控） |
 | `fast_loss_threshold` | `Some(3)` | 包序号跳跃快速重传阈值；设为 `None` 可关闭 |
 | `max_connections` | `10_000` | 单 `Endpoint` 允许的最大活跃连接数（防新 CID 洪泛耗尽内存） |
 | `max_concurrent_streams` | `1_024` | 单连接同时活跃的最大双向流数量 |
@@ -40,9 +40,12 @@
 
 同时可通过 `conn.is_closed()` 查询连接是否已关闭，通过 `endpoint.close().await` 优雅停止端点解复用循环。
 
-## 4. 操作系统 UDP 缓冲区调优建议
+## 4. 云服务器 MTU 与内核 UDP 调优建议
 
-若在生产高并发场景下进一步增大 `max_cwnd`（例如 `> 128`），建议适当调大系统 UDP 接收缓冲区以避免内核队列溢出丢包：
+- **MTU 选型**：
+  - **公网、跨地域专线、容器 Overlay（VXLAN/Flannel）或 PPPoE/VPN 链路**：实际路径 MTU 常在 `1400–1450` 字节，若单包超过路径 MTU 将触发 IP 分片（任意分片丢失即导致整包作废）。默认 `max_chunk_size = 1337` 可保证 IPv4 总包长 `<= 1400B`，免分片通用最稳妥（若走纯 IPv6 公网可收紧至 `1317`）。
+  - **同 VPC 内网高速传输**：Linux 云主机网卡 MTU（如 `eth0`）本身可通过 `ip link set dev eth0 mtu <val>` 调整，主流云厂商（AWS Jumbo Frames 9001、阿里云/腾讯云 VPC 内网 1500 或部分支持巨帧实例）在确认全路径支持巨帧后，可手动将 `max_chunk_size` 调大至 `8192` 获取数倍吞吐提升。
+- **UDP 缓冲区调优**：若在生产高并发或大 `max_chunk_size` 场景下进一步增大 `max_cwnd`，建议适当调大系统 UDP 接收缓冲区以避免内核队列溢出丢包：
 
 - **macOS**：检查 `sysctl net.inet.udp.recvspace` 与 `net.inet.udp.maxdgram`。
 - **Linux**：调整 `net.core.rmem_max`、`net.core.rmem_default`、`net.core.wmem_max` 与 `net.core.netdev_max_backlog`。

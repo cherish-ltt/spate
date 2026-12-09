@@ -24,9 +24,9 @@ cargo bench --bench slipstream_bench
 | `slipstream_loss_throughput/1pct` | 10 MiB | 75.81 ms | **131.92 MiB/s** | ~1,107 Mbps |
 | `slipstream_loss_throughput/5pct` | 10 MiB | 78.27 ms | **127.77 MiB/s** | ~1,072 Mbps |
 | `slipstream_loss_throughput/10pct` | 10 MiB | 83.29 ms | **120.06 MiB/s** | ~1,007 Mbps |
-| `slipstream_loss_throughput/30pct` | 10 MiB | 128.66 ms | **77.72 MiB/s** | ~652 Mbps |
-| `slipstream_loss_throughput/50pct` | 10 MiB | 638.62 ms | **15.66 MiB/s** | ~131 Mbps |
-| `slipstream_loss_throughput/70pct` | 10 MiB | 7.43 s | **1.35 MiB/s** | ~11.3 Mbps |
+| `slipstream_loss_throughput/30pct` | 10 MiB | 182.95 ms | **54.66 MiB/s** | ~459 Mbps |
+| `slipstream_loss_throughput/50pct` | 5 MiB | 304.99 ms | **16.39 MiB/s** | ~138 Mbps |
+| `slipstream_loss_throughput/70pct` | 1 MiB | 680.71 ms | **1.47 MiB/s** | ~12.3 Mbps |
 
 > **同 VPC 巨帧模式参考（`max_chunk_size = 8192`，`cwnd = 48/64`）**：若部署环境全链路支持 9000+ 巨帧（Jumbo Frames），单流吞吐可达 **695.27 MiB/s**（无丢包）与 **463.36 MiB/s**（10% 丢包）。
 

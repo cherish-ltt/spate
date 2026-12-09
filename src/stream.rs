@@ -1,0 +1,457 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use bytes::{Buf, Bytes};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::mpsc::{self, OwnedPermit, error::TrySendError};
+
+/// Outgoing commands sent from a [`Stream`] handle to its owning Connection actor.
+#[derive(Debug)]
+pub(crate) enum StreamWriteCmd {
+    Data { stream_id: u64, data: Bytes },
+    Finish { stream_id: u64 },
+}
+
+/// Per-stream reassembly buffer handling out-of-order and overlapping byte ranges.
+#[derive(Debug, Default)]
+pub struct StreamRecvBuffer {
+    next_offset: u64,
+    ooo_buffer: BTreeMap<u64, Vec<u8>>,
+    ready: VecDeque<Bytes>,
+    fin_offset: Option<u64>,
+}
+
+impl StreamRecvBuffer {
+    /// Creates an empty receive buffer starting at offset 0.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the next contiguous byte offset expected by the application.
+    pub fn next_offset(&self) -> u64 {
+        self.next_offset
+    }
+
+    /// Returns `true` when all bytes up to the FIN offset have been delivered and queued data is empty.
+    pub fn is_eof(&self) -> bool {
+        self.ready.is_empty()
+            && self
+                .fin_offset
+                .is_some_and(|fin| self.next_offset >= fin)
+    }
+
+    /// Pops the next contiguous chunk ready for delivery to the application.
+    pub fn pop_ready(&mut self) -> Option<Bytes> {
+        self.ready.pop_front()
+    }
+
+    /// Inserts a received `(offset, data)` frame into the reassembly buffer.
+    ///
+    /// An empty `data` slice indicates FIN at `offset`.
+    /// Returns the number of newly contiguous bytes appended to the ready queue.
+    pub fn insert(&mut self, offset: u64, data: Bytes) -> usize {
+        if data.is_empty() {
+            self.fin_offset = Some(match self.fin_offset {
+                Some(prev) => prev.min(offset),
+                None => offset,
+            });
+            return 0;
+        }
+
+        let end = offset.saturating_add(data.len() as u64);
+        if end <= self.next_offset {
+            // Fully duplicate old bytes.
+            return 0;
+        }
+
+        // Trim any already-delivered prefix when partially overlapping `next_offset`.
+        let (adj_offset, adj_data) = if offset < self.next_offset {
+            let trim = (self.next_offset - offset) as usize;
+            (self.next_offset, data.slice(trim..))
+        } else {
+            (offset, data)
+        };
+
+        if adj_offset == self.next_offset {
+            let mut delivered = adj_data.len();
+            self.next_offset += delivered as u64;
+            self.ready.push_back(adj_data);
+            delivered += self.drain_contiguous();
+            return delivered;
+        }
+
+        // Out-of-order chunk: store in BTreeMap, keeping the longer slice on exact offset collision.
+        match self.ooo_buffer.get_mut(&adj_offset) {
+            Some(existing) if existing.len() >= adj_data.len() => {}
+            Some(existing) => {
+                *existing = adj_data.to_vec();
+            }
+            None => {
+                self.ooo_buffer.insert(adj_offset, adj_data.to_vec());
+            }
+        }
+        0
+    }
+
+    fn drain_contiguous(&mut self) -> usize {
+        let mut delivered = 0;
+        while let Some((&chunk_off, _)) = self.ooo_buffer.first_key_value() {
+            if chunk_off > self.next_offset {
+                break;
+            }
+            let chunk = self
+                .ooo_buffer
+                .remove(&chunk_off)
+                .expect("first_key_value entry exists");
+            let chunk_end = chunk_off.saturating_add(chunk.len() as u64);
+            if chunk_end <= self.next_offset {
+                continue;
+            }
+            let trim = (self.next_offset - chunk_off) as usize;
+            let bytes = Bytes::from(chunk).slice(trim..);
+            let len = bytes.len();
+            self.next_offset += len as u64;
+            self.ready.push_back(bytes);
+            delivered += len;
+        }
+        delivered
+    }
+}
+
+type ReserveFuture = Pin<
+    Box<dyn Future<Output = Result<OwnedPermit<StreamWriteCmd>, mpsc::error::SendError<()>>> + Send>,
+>;
+
+/// Bidirectional multiplexed QUIC-like stream implementing [`AsyncRead`] and [`AsyncWrite`].
+pub struct Stream {
+    stream_id: u64,
+    rx: mpsc::UnboundedReceiver<Bytes>,
+    read_buf: Bytes,
+    write_tx: mpsc::Sender<StreamWriteCmd>,
+    reserve_fut: Option<ReserveFuture>,
+    max_chunk_size: usize,
+    shutdown_sent: bool,
+}
+
+impl std::fmt::Debug for Stream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stream")
+            .field("stream_id", &self.stream_id)
+            .field("read_buf_len", &self.read_buf.len())
+            .field("max_chunk_size", &self.max_chunk_size)
+            .field("shutdown_sent", &self.shutdown_sent)
+            .finish()
+    }
+}
+
+impl Stream {
+    pub(crate) fn new(
+        stream_id: u64,
+        rx: mpsc::UnboundedReceiver<Bytes>,
+        write_tx: mpsc::Sender<StreamWriteCmd>,
+        max_chunk_size: usize,
+    ) -> Self {
+        Self {
+            stream_id,
+            rx,
+            read_buf: Bytes::new(),
+            write_tx,
+            reserve_fut: None,
+            max_chunk_size: max_chunk_size.max(1),
+            shutdown_sent: false,
+        }
+    }
+
+    /// Returns this stream's unique identifier within the connection.
+    pub fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    /// Gracefully finishes the write half of this stream (sends a FIN).
+    pub async fn finish(&mut self) -> io::Result<()> {
+        self.shutdown().await
+    }
+
+    fn poll_reserve_permit(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<OwnedPermit<StreamWriteCmd>>> {
+        loop {
+            if let Some(fut) = self.reserve_fut.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(Ok(permit)) => {
+                        self.reserve_fut = None;
+                        return Poll::Ready(Ok(permit));
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.reserve_fut = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "connection closed",
+                        )));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+
+            let tx = self.write_tx.clone();
+            match tx.try_reserve_owned() {
+                Ok(permit) => return Poll::Ready(Ok(permit)),
+                Err(TrySendError::Full(tx)) => {
+                    self.reserve_fut = Some(Box::pin(tx.reserve_owned()));
+                }
+                Err(TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "connection closed",
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            if !self.read_buf.is_empty() {
+                let to_copy = buf.remaining().min(self.read_buf.len());
+                buf.put_slice(&self.read_buf[..to_copy]);
+                self.read_buf.advance(to_copy);
+                return Poll::Ready(Ok(()));
+            }
+
+            match self.rx.poll_recv(cx) {
+                Poll::Ready(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.read_buf = chunk;
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.shutdown_sent {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stream already finished",
+            )));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        let permit = match self.poll_reserve_permit(cx) {
+            Poll::Ready(Ok(permit)) => permit,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        };
+
+        let chunk_len = buf.len().min(self.max_chunk_size);
+        let data = Bytes::copy_from_slice(&buf[..chunk_len]);
+        let stream_id = self.stream_id;
+        permit.send(StreamWriteCmd::Data { stream_id, data });
+        Poll::Ready(Ok(chunk_len))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_tx.is_closed() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed",
+            )));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.shutdown_sent {
+            return Poll::Ready(Ok(()));
+        }
+
+        let permit = match self.poll_reserve_permit(cx) {
+            Poll::Ready(Ok(permit)) => permit,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        };
+
+        let stream_id = self.stream_id;
+        permit.send(StreamWriteCmd::Finish { stream_id });
+        self.shutdown_sent = true;
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    fn collect_ready(buf: &mut StreamRecvBuffer) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(chunk) = buf.pop_ready() {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn recv_buffer_in_order_and_out_of_order_reassembly() {
+        let mut buf = StreamRecvBuffer::new();
+
+        // Out-of-order arrivals with gaps
+        assert_eq!(buf.insert(10, Bytes::from_static(b"efgh")), 0);
+        assert_eq!(buf.insert(5, Bytes::from_static(b"12345")), 0);
+        assert!(buf.pop_ready().is_none());
+
+        // Fill first gap [0..5) -> unlocks [0..14) continuously
+        assert_eq!(buf.insert(0, Bytes::from_static(b"abcde")), 14);
+        assert_eq!(buf.next_offset(), 14);
+        assert_eq!(collect_ready(&mut buf), b"abcde12345efgh");
+
+        // Separate gapped case: [10..14) stays buffered while [0..4) is delivered
+        let mut gapped = StreamRecvBuffer::new();
+        assert_eq!(gapped.insert(10, Bytes::from_static(b"tail")), 0);
+        assert_eq!(gapped.insert(0, Bytes::from_static(b"head")), 4);
+        assert_eq!(gapped.next_offset(), 4);
+        assert_eq!(collect_ready(&mut gapped), b"head");
+
+        assert_eq!(gapped.insert(4, Bytes::from_static(b"middle")), 10);
+        assert_eq!(gapped.next_offset(), 14);
+        assert_eq!(collect_ready(&mut gapped), b"middle"
+            .iter()
+            .chain(b"tail".iter())
+            .copied()
+            .collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn recv_buffer_duplicates_and_overlapping_ranges() {
+        let mut buf = StreamRecvBuffer::new();
+        assert_eq!(buf.insert(0, Bytes::from_static(b"hello ")), 6);
+
+        // Complete duplicate behind next_offset
+        assert_eq!(buf.insert(0, Bytes::from_static(b"hello")), 0);
+
+        // Partial overlap with next_offset (offset 3..11 -> "lo world")
+        assert_eq!(buf.insert(3, Bytes::from_static(b"lo world")), 5);
+        assert_eq!(buf.next_offset(), 11);
+
+        // Out-of-order collisions at same offset (shorter then longer, then shorter ignored)
+        assert_eq!(buf.insert(15, Bytes::from_static(b"XY")), 0);
+        assert_eq!(buf.insert(15, Bytes::from_static(b"XYZ!")), 0);
+        assert_eq!(buf.insert(15, Bytes::from_static(b"X")), 0);
+
+        // Overlapping OOO entry starting at 13 ("ABXY" overlaps 15..17)
+        assert_eq!(buf.insert(13, Bytes::from_static(b"ABX")), 0);
+        // Entirely redundant OOO entry inside [11..15) bridge
+        assert_eq!(buf.insert(11, Bytes::from_static(b"____")), 8);
+        assert_eq!(buf.next_offset(), 19);
+        assert_eq!(collect_ready(&mut buf), b"hello world____XYZ!");
+    }
+
+    #[test]
+    fn recv_buffer_fin_in_order_and_out_of_order() {
+        let mut buf = StreamRecvBuffer::new();
+        // Early FIN arrives before data
+        assert_eq!(buf.insert(5, Bytes::new()), 0);
+        assert!(!buf.is_eof());
+
+        assert_eq!(buf.insert(0, Bytes::from_static(b"12345")), 5);
+        // Not EOF yet while ready queue still has unread bytes
+        assert!(!buf.is_eof());
+        assert_eq!(collect_ready(&mut buf), b"12345");
+        assert!(buf.is_eof());
+    }
+
+    #[tokio::test]
+    async fn stream_async_read_write_and_backpressure() {
+        let (app_tx, app_rx) = mpsc::unbounded_channel();
+        // Tiny capacity = 1 to exercise async reserve_owned backpressure
+        let (write_tx, mut write_rx) = mpsc::channel(1);
+        let mut stream = Stream::new(42, app_rx, write_tx, 4);
+        assert_eq!(stream.stream_id(), 42);
+        assert!(!format!("{stream:?}").is_empty());
+
+        // Partial reads across small user buffer
+        app_tx.send(Bytes::new()).unwrap();
+        app_tx.send(Bytes::from_static(b"abcdef")).unwrap();
+        drop(app_tx);
+
+        let mut small = [0u8; 2];
+        assert_eq!(stream.read(&mut small).await.unwrap(), 2);
+        assert_eq!(&small, b"ab");
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"cdef");
+
+        // Multi-chunk write under backpressure
+        let writer = tokio::spawn(async move {
+            stream.write_all(b"0123456789").await.unwrap();
+            stream.flush().await.unwrap();
+            stream.finish().await.unwrap();
+            // Second finish is a no-op
+            stream.finish().await.unwrap();
+            // Writing after finish fails
+            assert!(stream.write_all(b"x").await.is_err());
+        });
+
+        let mut collected = Vec::new();
+        let mut saw_finish = false;
+        while let Some(cmd) = write_rx.recv().await {
+            match cmd {
+                StreamWriteCmd::Data { stream_id, data } => {
+                    assert_eq!(stream_id, 42);
+                    assert!(data.len() <= 4);
+                    collected.extend_from_slice(&data);
+                }
+                StreamWriteCmd::Finish { stream_id } => {
+                    assert_eq!(stream_id, 42);
+                    saw_finish = true;
+                }
+            }
+        }
+        writer.await.unwrap();
+        assert_eq!(collected, b"0123456789");
+        assert!(saw_finish);
+    }
+
+    #[tokio::test]
+    async fn stream_closed_channel_returns_broken_pipe() {
+        let (_app_tx, app_rx) = mpsc::unbounded_channel();
+        let (write_tx, write_rx) = mpsc::channel(1);
+        drop(write_rx);
+        let mut stream = Stream::new(1, app_rx, write_tx, 1024);
+
+        assert_eq!(
+            stream.write(b"abc").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            stream.flush().await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            stream.finish().await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+}

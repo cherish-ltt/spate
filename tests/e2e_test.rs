@@ -147,3 +147,89 @@ async fn e2e_30pct_loss_multistream_and_connection_migration() {
         "unexpected drop rate: {drop_rate:.3} ({total_dropped}/{total_attempts})"
     );
 }
+
+#[tokio::test]
+async fn e2e_extreme_loss_30_50_70_integrity() {
+    const EXTREME_SIZE: usize = 64 * 1024;
+
+    for (rate, seed) in [(0.30, 0x3030_u64), (0.50, 0x5050_u64), (0.70, 0x7070_u64)] {
+        let server_cfg = EndpointConfig {
+            rto: Duration::from_millis(80),
+            ack_delay: Duration::from_millis(2),
+            log_migrations: false,
+            ..EndpointConfig::default()
+        };
+        let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg)
+            .await
+            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let sent_attempts = Arc::new(AtomicU64::new(0));
+        let dropped_count = Arc::new(AtomicU64::new(0));
+        let rng = Arc::new(Mutex::new(StdRng::seed_from_u64(seed)));
+
+        let attempts_hook = sent_attempts.clone();
+        let dropped_hook = dropped_count.clone();
+        let client_cfg = EndpointConfig {
+            rto: Duration::from_millis(80),
+            ack_delay: Duration::from_millis(2),
+            outbound_filter: Some(Arc::new(move |_pkt, _addr| {
+                attempts_hook.fetch_add(1, Ordering::Relaxed);
+                let mut guard = rng.lock().unwrap();
+                if guard.gen_bool(rate) {
+                    dropped_hook.fetch_add(1, Ordering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            })),
+            ..EndpointConfig::default()
+        };
+
+        let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg)
+            .await
+            .unwrap();
+        let payload = make_test_payload(seed, EXTREME_SIZE);
+        let expected_sha = Sha256::digest(&payload).to_vec();
+
+        let server_task = tokio::spawn(async move {
+            let srv_conn = server.accept().await.unwrap();
+            let mut srv_stream = srv_conn.accept_stream().await.unwrap();
+            let mut received = Vec::with_capacity(EXTREME_SIZE);
+            srv_stream.read_to_end(&mut received).await.unwrap();
+            (server, srv_conn, received)
+        });
+
+        let client_conn = client.connect(server_addr, seed).await.unwrap();
+        let mut stream = client_conn.open_stream(1).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            stream.write_all(&payload).await.unwrap();
+            stream.shutdown().await.unwrap();
+            client_conn.flush().await.unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("extreme loss {rate} timed out on client"));
+
+        let (_server, _srv_conn, received) =
+            tokio::time::timeout(Duration::from_secs(20), server_task)
+                .await
+                .unwrap_or_else(|_| panic!("extreme loss {rate} timed out on server"))
+                .unwrap();
+
+        assert_eq!(received.len(), EXTREME_SIZE, "size mismatch at loss={rate}");
+        assert_eq!(
+            Sha256::digest(&received).to_vec(),
+            expected_sha,
+            "SHA-256 mismatch at loss={rate}"
+        );
+
+        let attempts = sent_attempts.load(Ordering::Relaxed);
+        let dropped = dropped_count.load(Ordering::Relaxed);
+        let observed = dropped as f64 / attempts as f64;
+        assert!(
+            ((rate - 0.15)..=(rate + 0.15)).contains(&observed),
+            "unexpected observed drop rate {observed:.3} for target {rate} ({dropped}/{attempts})"
+        );
+    }
+}

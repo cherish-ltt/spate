@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const TRANSFER_BYTES: usize = 50 * 1024 * 1024; // 50 MB
 const LOSS_TRANSFER_BYTES: usize = 10 * 1024 * 1024; // 10 MB
+const EXTREME_LOSS_TRANSFER_BYTES: usize = 1024 * 1024; // 1 MB
 
 /// Lock-free xorshift64* packet-drop filter for deterministic loss benchmarks.
 fn make_loss_filter(loss_rate: f64, seed: u64) -> OutboundFilter {
@@ -92,30 +93,28 @@ fn bench_single_stream_50mb(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_loss_scenarios(c: &mut Criterion) {
+fn run_loss_group(
+    c: &mut Criterion,
+    group_name: &str,
+    transfer_bytes: usize,
+    scenarios: &[(&str, f64)],
+) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
 
-    let payload = Arc::new(vec![0xCDu8; LOSS_TRANSFER_BYTES]);
+    let payload = Arc::new(vec![0xCDu8; transfer_bytes]);
     let iter_counter = AtomicU64::new(1);
 
-    let scenarios = [
-        ("0.1pct", 0.001),
-        ("1pct", 0.01),
-        ("5pct", 0.05),
-        ("10pct", 0.10),
-    ];
-
-    let mut group = c.benchmark_group("slipstream_loss_throughput");
+    let mut group = c.benchmark_group(group_name);
     group.sampling_mode(SamplingMode::Flat);
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(5));
-    group.throughput(Throughput::Bytes(LOSS_TRANSFER_BYTES as u64));
+    group.throughput(Throughput::Bytes(transfer_bytes as u64));
 
-    for (label, loss_rate) in scenarios {
+    for &(label, loss_rate) in scenarios {
         group.bench_with_input(
             BenchmarkId::from_parameter(label),
             &loss_rate,
@@ -135,5 +134,35 @@ fn bench_loss_scenarios(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_single_stream_50mb, bench_loss_scenarios);
+fn bench_loss_scenarios(c: &mut Criterion) {
+    let scenarios = [
+        ("0.1pct", 0.001),
+        ("1pct", 0.01),
+        ("5pct", 0.05),
+        ("10pct", 0.10),
+    ];
+    run_loss_group(
+        c,
+        "slipstream_loss_throughput",
+        LOSS_TRANSFER_BYTES,
+        &scenarios,
+    );
+}
+
+fn bench_extreme_loss_scenarios(c: &mut Criterion) {
+    let scenarios = [("30pct", 0.30), ("50pct", 0.50), ("70pct", 0.70)];
+    run_loss_group(
+        c,
+        "slipstream_extreme_loss_throughput",
+        EXTREME_LOSS_TRANSFER_BYTES,
+        &scenarios,
+    );
+}
+
+criterion_group!(
+    benches,
+    bench_single_stream_50mb,
+    bench_loss_scenarios,
+    bench_extreme_loss_scenarios
+);
 criterion_main!(benches);

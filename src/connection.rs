@@ -30,6 +30,8 @@ pub struct ReliabilityState {
     min_cwnd: usize,
     max_cwnd: usize,
     fast_loss_threshold: Option<u64>,
+    srtt: Option<Duration>,
+    rttvar: Duration,
 }
 
 impl ReliabilityState {
@@ -54,6 +56,8 @@ impl ReliabilityState {
             min_cwnd,
             max_cwnd,
             fast_loss_threshold,
+            srtt: None,
+            rttvar: Duration::ZERO,
         }
     }
 
@@ -97,12 +101,40 @@ impl ReliabilityState {
         }
     }
 
-    /// Records receipt of an ack-eliciting packet number to be acknowledged back to the peer.
-    pub fn on_ack_eliciting_received(&mut self, pn: u64) {
+    /// Records receipt of an ack-eliciting packet number and returns `true` if a gap or reordering was detected.
+    pub fn on_ack_eliciting_received(&mut self, pn: u64) -> bool {
+        let is_ooo_or_gap = self.largest_received_pn > 0 && pn != self.largest_received_pn + 1;
         self.pending_acks.insert(pn);
         if pn > self.largest_received_pn {
             self.largest_received_pn = pn;
         }
+        is_ooo_or_gap
+    }
+
+    fn update_rtt(&mut self, sample: Duration) {
+        match self.srtt {
+            None => {
+                self.srtt = Some(sample);
+                self.rttvar = sample / 2;
+            }
+            Some(srtt) => {
+                let abs_diff = srtt.abs_diff(sample);
+                self.rttvar = (self.rttvar.saturating_mul(3) + abs_diff) / 4;
+                self.srtt = Some((srtt.saturating_mul(7) + sample) / 8);
+            }
+        }
+    }
+
+    /// Computes an RFC 9002 style adaptive RTO bounded below `configured_rto`.
+    pub fn effective_rto(&self, configured_rto: Duration) -> Duration {
+        let Some(srtt) = self.srtt else {
+            return configured_rto;
+        };
+        let rto = srtt
+            .saturating_add(self.rttvar.saturating_mul(4))
+            .saturating_add(Duration::from_millis(5));
+        let floor = Duration::from_millis(10).min(configured_rto);
+        rto.clamp(floor, configured_rto)
     }
 
     /// Drains up to `max_pns` packet numbers into a [`Frame::Ack`], or returns `None` if empty.
@@ -138,7 +170,8 @@ impl ReliabilityState {
         }
 
         let mut newly_acked = 0usize;
-        if self.inflight_packets.remove(&largest_acked).is_some() {
+        if let Some((sent_at, _)) = self.inflight_packets.remove(&largest_acked) {
+            self.update_rtt(now.saturating_duration_since(sent_at));
             newly_acked += 1;
         }
         for &pn in acked_pns {
@@ -484,7 +517,7 @@ impl Drop for ConnectionActor {
 
 impl ConnectionActor {
     async fn run(mut self) {
-        let rto_tick = (self.config.rto / 4).clamp(Duration::from_millis(5), Duration::from_millis(50));
+        let rto_tick = Duration::from_millis(5).min(self.config.rto.max(Duration::from_millis(1)));
         let mut rto_interval = time::interval(rto_tick);
         rto_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -509,18 +542,21 @@ impl ConnectionActor {
                         break;
                     };
                     let mut eof_streams = Vec::new();
-                    self.handle_incoming_packet(src_addr, pkt, &mut eof_streams)
+                    let mut saw_ooo = self
+                        .handle_incoming_packet(src_addr, pkt, &mut eof_streams)
                         .await;
                     for _ in 0..31 {
                         match self.pkt_rx.try_recv() {
                             Ok((src_addr, pkt)) => {
-                                self.handle_incoming_packet(src_addr, pkt, &mut eof_streams)
+                                saw_ooo |= self
+                                    .handle_incoming_packet(src_addr, pkt, &mut eof_streams)
                                     .await;
                             }
                             Err(_) => break,
                         }
                     }
                     if !eof_streams.is_empty()
+                        || saw_ooo
                         || self.reliability.pending_ack_count() >= self.config.ack_batch_threshold
                     {
                         self.flush_pending_acks().await;
@@ -562,11 +598,15 @@ impl ConnectionActor {
                 }
 
                 _ = rto_interval.tick() => {
+                    if self.reliability.inflight_len() == 0 {
+                        continue;
+                    }
                     let now = Instant::now();
+                    let rto = self.reliability.effective_rto(self.config.rto);
                     let retransmissions = self.reliability.collect_rto_retransmissions(
                         self.cid,
                         now,
-                        self.config.rto,
+                        rto,
                     );
                     for pkt in retransmissions {
                         self.send_raw_packet(&pkt).await;
@@ -639,7 +679,7 @@ impl ConnectionActor {
         src_addr: SocketAddr,
         pkt: Packet,
         eof_streams: &mut Vec<u64>,
-    ) {
+    ) -> bool {
         if src_addr != self.peer_addr {
             let old_addr = self.peer_addr;
             self.peer_addr = src_addr;
@@ -685,7 +725,9 @@ impl ConnectionActor {
         }
 
         if is_ack_eliciting {
-            self.reliability.on_ack_eliciting_received(pn);
+            self.reliability.on_ack_eliciting_received(pn)
+        } else {
+            false
         }
     }
 
@@ -954,5 +996,47 @@ mod tests {
             }
         );
         assert!(!rel.has_pending_acks());
+    }
+
+    #[test]
+    fn reliability_adaptive_rto_and_ooo_detection() {
+        let mut rel = ReliabilityState::new(16, 4, 32, None);
+        let configured = Duration::from_millis(300);
+        assert_eq!(rel.effective_rto(configured), configured);
+
+        let t0 = Instant::now();
+        let pn1 = rel.alloc_pn();
+        rel.on_packet_sent(
+            pn1,
+            t0,
+            vec![Frame::Stream {
+                stream_id: 1,
+                offset: 0,
+                data: Bytes::from_static(b"a"),
+            }],
+        );
+        let pn2 = rel.alloc_pn();
+        rel.on_packet_sent(
+            pn2,
+            t0 + Duration::from_millis(2),
+            vec![Frame::Stream {
+                stream_id: 1,
+                offset: 1,
+                data: Bytes::from_static(b"b"),
+            }],
+        );
+
+        rel.on_ack_received(1, pn1, &[], t0 + Duration::from_millis(4));
+        let rto1 = rel.effective_rto(configured);
+        assert!(rto1 >= Duration::from_millis(10) && rto1 < configured);
+
+        rel.on_ack_received(1, pn2, &[], t0 + Duration::from_millis(6));
+        assert!(rel.effective_rto(configured) < configured);
+
+        // In-order vs out-of-order / gap detection
+        assert!(!rel.on_ack_eliciting_received(1));
+        assert!(!rel.on_ack_eliciting_received(2));
+        assert!(rel.on_ack_eliciting_received(4)); // gap (skipped 3)
+        assert!(rel.on_ack_eliciting_received(3)); // out-of-order fill
     }
 }

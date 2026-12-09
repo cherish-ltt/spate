@@ -11,6 +11,9 @@ pub const FRAME_TYPE_STREAM: u8 = 0x01;
 /// Frame type identifier for [`Frame::Ack`].
 pub const FRAME_TYPE_ACK: u8 = 0x02;
 
+/// Frame type identifier for [`Frame::ConnectionClose`].
+pub const FRAME_TYPE_CONNECTION_CLOSE: u8 = 0x03;
+
 /// Maximum UDP datagram payload size safe for macOS loopback (`net.inet.udp.maxdgram = 9216`).
 pub const MAX_DATAGRAM_SIZE: usize = 9216;
 
@@ -70,9 +73,11 @@ pub enum Frame {
         largest_acked: u64,
         acked_pns: Vec<u64>,
     },
+    /// Graceful connection termination frame (`0x03`).
+    ConnectionClose { error_code: u16, reason: Bytes },
 }
 
-/// A complete miniquic UDP packet.
+/// A complete slipstream UDP packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
     pub header: PacketHeader,
@@ -85,6 +90,7 @@ impl Frame {
         match self {
             Frame::Stream { data, .. } => 1 + 8 + 8 + 2 + data.len(),
             Frame::Ack { acked_pns, .. } => 1 + 8 + 2 + acked_pns.len() * 8,
+            Frame::ConnectionClose { reason, .. } => 1 + 2 + 2 + reason.len(),
         }
     }
 }
@@ -108,6 +114,9 @@ impl Packet {
             match frame {
                 Frame::Stream { data, .. } if data.len() > u16::MAX as usize => {
                     return Err(ProtocolError::PayloadTooLarge(data.len()));
+                }
+                Frame::ConnectionClose { reason, .. } if reason.len() > u16::MAX as usize => {
+                    return Err(ProtocolError::PayloadTooLarge(reason.len()));
                 }
                 Frame::Ack { acked_pns, .. } if acked_pns.len() > u16::MAX as usize => {
                     return Err(ProtocolError::TooManyAckedPns(acked_pns.len()));
@@ -143,6 +152,12 @@ impl Packet {
                     for pn in acked_pns {
                         buf.put_u64(*pn);
                     }
+                }
+                Frame::ConnectionClose { error_code, reason } => {
+                    buf.put_u8(FRAME_TYPE_CONNECTION_CLOSE);
+                    buf.put_u16(*error_code);
+                    buf.put_u16(reason.len() as u16);
+                    buf.put_slice(reason);
                 }
             }
         }
@@ -201,6 +216,19 @@ impl Packet {
                         acked_pns,
                     });
                 }
+                FRAME_TYPE_CONNECTION_CLOSE => {
+                    // error_code(2) + reason_len(2) = 4 bytes
+                    if buf.remaining() < 4 {
+                        return Err(ProtocolError::TruncatedFrame);
+                    }
+                    let error_code = buf.get_u16();
+                    let len = buf.get_u16() as usize;
+                    if buf.remaining() < len {
+                        return Err(ProtocolError::TruncatedFrame);
+                    }
+                    let reason = buf.split_to(len);
+                    frames.push(Frame::ConnectionClose { error_code, reason });
+                }
                 other => return Err(ProtocolError::UnknownFrameType(other)),
             }
         }
@@ -236,7 +264,7 @@ mod tests {
                 Frame::Stream {
                     stream_id: 7,
                     offset: 1024,
-                    data: Bytes::from_static(b"hello miniquic"),
+                    data: Bytes::from_static(b"hello slipstream"),
                 },
                 Frame::Stream {
                     stream_id: 7,
@@ -388,5 +416,57 @@ mod tests {
         for err in errors {
             assert!(!err.to_string().is_empty());
         }
+    }
+
+    #[test]
+    fn connection_close_roundtrip_and_bounds() {
+        let pkt = Packet {
+            header: PacketHeader { cid: 77, pn: 99 },
+            frames: vec![Frame::ConnectionClose {
+                error_code: 0x0102,
+                reason: Bytes::from_static(b"graceful shutdown"),
+            }],
+        };
+        assert!(!pkt.is_ack_eliciting());
+        let mut buf = BytesMut::new();
+        pkt.encode(&mut buf).unwrap();
+        assert_eq!(buf.len(), pkt.encoded_len());
+        assert_eq!(Packet::decode(&buf).unwrap(), pkt);
+
+        // Truncated header (< 4 bytes after type)
+        let mut trunc_hdr = vec![0u8; PACKET_HEADER_LEN];
+        trunc_hdr.push(FRAME_TYPE_CONNECTION_CLOSE);
+        trunc_hdr.extend_from_slice(&[0u8; 3]);
+        assert_eq!(
+            Packet::decode(&trunc_hdr),
+            Err(ProtocolError::TruncatedFrame)
+        );
+
+        // Truncated reason payload
+        let mut trunc_reason = BytesMut::new();
+        trunc_reason.put_u64(1);
+        trunc_reason.put_u64(1);
+        trunc_reason.put_u8(FRAME_TYPE_CONNECTION_CLOSE);
+        trunc_reason.put_u16(0);
+        trunc_reason.put_u16(10);
+        trunc_reason.put_slice(b"abc");
+        assert_eq!(
+            Packet::decode(&trunc_reason),
+            Err(ProtocolError::TruncatedFrame)
+        );
+
+        // Oversized reason
+        let too_long = Packet {
+            header: PacketHeader { cid: 1, pn: 1 },
+            frames: vec![Frame::ConnectionClose {
+                error_code: 1,
+                reason: Bytes::from(vec![b'x'; u16::MAX as usize + 1]),
+            }],
+        };
+        buf.clear();
+        assert_eq!(
+            too_long.encode(&mut buf),
+            Err(ProtocolError::PayloadTooLarge(u16::MAX as usize + 1))
+        );
     }
 }

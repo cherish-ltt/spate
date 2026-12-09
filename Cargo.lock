@@ -392,17 +392,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "miniquic"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "criterion",
- "rand",
- "sha2",
- "tokio",
-]
-
-[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -696,6 +685,17 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slipstream"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "criterion",
+ "rand",
+ "sha2",
+ "tokio",
+]
 
 [[package]]
 name = "smallvec"

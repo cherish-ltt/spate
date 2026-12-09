@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
-use miniquic::{EndpointConfig, MiniquicEndpoint, OutboundFilter};
+use slipstream::{Endpoint, EndpointConfig, OutboundFilter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const TRANSFER_BYTES: usize = 50 * 1024 * 1024; // 50 MB
@@ -31,7 +31,7 @@ fn make_loss_filter(loss_rate: f64, seed: u64) -> OutboundFilter {
 
 async fn transfer_stream(payload: Arc<Vec<u8>>, loss_rate: f64, seed: u64) -> usize {
     let expected_len = payload.len();
-    let server = MiniquicEndpoint::bind("127.0.0.1:0").await.unwrap();
+    let server = Endpoint::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server.local_addr().unwrap();
 
     let client_cfg = if loss_rate > 0.0 {
@@ -42,7 +42,7 @@ async fn transfer_stream(payload: Arc<Vec<u8>>, loss_rate: f64, seed: u64) -> us
     } else {
         EndpointConfig::default()
     };
-    let client = MiniquicEndpoint::bind_with_config("127.0.0.1:0", client_cfg)
+    let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg)
         .await
         .unwrap();
 
@@ -80,7 +80,7 @@ fn bench_single_stream_50mb(c: &mut Criterion) {
 
     let payload = Arc::new(vec![0xABu8; TRANSFER_BYTES]);
 
-    let mut group = c.benchmark_group("miniquic_throughput");
+    let mut group = c.benchmark_group("slipstream_throughput");
     group.sample_size(10);
     group.throughput(Throughput::Bytes(TRANSFER_BYTES as u64));
     group.bench_function("single_stream_50mb_loopback", |b| {
@@ -108,7 +108,7 @@ fn bench_loss_scenarios(c: &mut Criterion) {
         ("10pct", 0.10),
     ];
 
-    let mut group = c.benchmark_group("miniquic_loss_throughput");
+    let mut group = c.benchmark_group("slipstream_loss_throughput");
     group.sampling_mode(SamplingMode::Flat);
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));

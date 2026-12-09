@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -123,6 +124,11 @@ impl ReliabilityState {
                 self.srtt = Some((srtt.saturating_mul(7) + sample) / 8);
             }
         }
+    }
+
+    /// Returns the smoothed RTT estimate if at least one RTT sample has been observed.
+    pub fn srtt(&self) -> Option<Duration> {
+        self.srtt
     }
 
     /// Computes an RFC 9002 style adaptive RTO bounded below `configured_rto`.
@@ -274,12 +280,53 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn new(app_tx: mpsc::UnboundedSender<Bytes>) -> Self {
+    fn new(app_tx: mpsc::UnboundedSender<Bytes>, max_ooo_bytes: usize) -> Self {
         Self {
             send_offset: 0,
             fin_sent: false,
-            recv_buf: StreamRecvBuffer::new(),
+            recv_buf: StreamRecvBuffer::with_max_ooo_bytes(max_ooo_bytes),
             app_tx: Some(app_tx),
+        }
+    }
+}
+
+/// Snapshot of real-time connection telemetry counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectionStats {
+    pub packets_sent: u64,
+    pub packets_received: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub packets_retransmitted: u64,
+    pub migrations: u64,
+    pub srtt_us: u64,
+    pub cwnd: usize,
+}
+
+#[derive(Default)]
+struct ConnectionMetrics {
+    packets_sent: AtomicU64,
+    packets_received: AtomicU64,
+    bytes_sent: AtomicU64,
+    bytes_received: AtomicU64,
+    packets_retransmitted: AtomicU64,
+    migrations: AtomicU64,
+    srtt_us: AtomicU64,
+    cwnd: AtomicUsize,
+    closed: AtomicBool,
+}
+
+impl ConnectionMetrics {
+    fn snapshot(&self) -> ConnectionStats {
+        ConnectionStats {
+            packets_sent: self.packets_sent.load(Ordering::Relaxed),
+            packets_received: self.packets_received.load(Ordering::Relaxed),
+            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
+            bytes_received: self.bytes_received.load(Ordering::Relaxed),
+            packets_retransmitted: self.packets_retransmitted.load(Ordering::Relaxed),
+            migrations: self.migrations.load(Ordering::Relaxed),
+            srtt_us: self.srtt_us.load(Ordering::Relaxed),
+            cwnd: self.cwnd.load(Ordering::Relaxed),
         }
     }
 }
@@ -296,6 +343,11 @@ enum ConnCmd {
     Flush {
         reply: oneshot::Sender<io::Result<()>>,
     },
+    Close {
+        error_code: u16,
+        reason: Bytes,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 struct ConnectionInner {
@@ -303,6 +355,7 @@ struct ConnectionInner {
     peer_addr_rx: watch::Receiver<SocketAddr>,
     cmd_tx: mpsc::Sender<ConnCmd>,
     accept_stream_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Stream>>,
+    metrics: Arc<ConnectionMetrics>,
     actor_handle: JoinHandle<()>,
 }
 
@@ -396,6 +449,35 @@ impl Connection {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection actor stopped"))?
     }
+
+    /// Returns a lock-free snapshot of real-time connection metrics.
+    pub fn stats(&self) -> ConnectionStats {
+        self.inner.metrics.snapshot()
+    }
+
+    /// Returns `true` if the connection has been closed locally, by the peer, or due to idle timeout.
+    pub fn is_closed(&self) -> bool {
+        self.inner.metrics.closed.load(Ordering::Acquire) || self.inner.actor_handle.is_finished()
+    }
+
+    /// Gracefully closes the connection by sending a `ConnectionClose` frame to the peer.
+    pub async fn close(&self, error_code: u16, reason: impl Into<Bytes>) -> io::Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .inner
+            .cmd_tx
+            .send(ConnCmd::Close {
+                error_code,
+                reason: reason.into(),
+                reply: reply_tx,
+            })
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn spawn_client_connection(
@@ -449,6 +531,8 @@ fn spawn_connection_actor(
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let (write_tx, write_rx) = mpsc::channel(WRITE_CHANNEL_CAPACITY);
     let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
+    let metrics = Arc::new(ConnectionMetrics::default());
+    metrics.cwnd.store(config.initial_cwnd, Ordering::Relaxed);
 
     let actor = ConnectionActor {
         cid,
@@ -468,9 +552,12 @@ fn spawn_connection_actor(
             config.fast_loss_threshold,
         ),
         streams: HashMap::new(),
+        closed_streams: HashSet::new(),
         send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
         migrated_reader: None,
         flush_waiters: Vec::new(),
+        metrics: metrics.clone(),
+        last_activity: Instant::now(),
         config,
         is_server,
     };
@@ -482,6 +569,7 @@ fn spawn_connection_actor(
             peer_addr_rx,
             cmd_tx,
             accept_stream_rx: tokio::sync::Mutex::new(accept_stream_rx),
+            metrics,
             actor_handle,
         }),
     }
@@ -500,9 +588,12 @@ struct ConnectionActor {
     accept_stream_tx: mpsc::UnboundedSender<Stream>,
     reliability: ReliabilityState,
     streams: HashMap<u64, StreamState>,
+    closed_streams: HashSet<u64>,
     send_buf: BytesMut,
     migrated_reader: Option<JoinHandle<()>>,
     flush_waiters: Vec<oneshot::Sender<io::Result<()>>>,
+    metrics: Arc<ConnectionMetrics>,
+    last_activity: Instant,
     config: EndpointConfig,
     is_server: bool,
 }
@@ -542,39 +633,58 @@ impl ConnectionActor {
                         break;
                     };
                     let mut eof_streams = Vec::new();
-                    let mut saw_ooo = self
+                    let mut saw_ooo = false;
+                    let mut peer_closed = false;
+
+                    let (ooo, closed) = self
                         .handle_incoming_packet(src_addr, pkt, &mut eof_streams)
                         .await;
-                    for _ in 0..63 {
-                        match self.pkt_rx.try_recv() {
-                            Ok((src_addr, pkt)) => {
-                                saw_ooo |= self
-                                    .handle_incoming_packet(src_addr, pkt, &mut eof_streams)
-                                    .await;
+                    saw_ooo |= ooo;
+                    peer_closed |= closed;
+
+                    if !peer_closed {
+                        for _ in 0..63 {
+                            match self.pkt_rx.try_recv() {
+                                Ok((src_addr, pkt)) => {
+                                    let (ooo, closed) = self
+                                        .handle_incoming_packet(src_addr, pkt, &mut eof_streams)
+                                        .await;
+                                    saw_ooo |= ooo;
+                                    peer_closed |= closed;
+                                    if peer_closed {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
                             }
-                            Err(_) => break,
                         }
                     }
-                    if !eof_streams.is_empty()
-                        || saw_ooo
-                        || self.reliability.pending_ack_count() >= self.config.ack_batch_threshold
+                    if !peer_closed
+                        && (!eof_streams.is_empty()
+                            || saw_ooo
+                            || self.reliability.pending_ack_count() >= self.config.ack_batch_threshold)
                     {
                         self.flush_pending_acks().await;
                         ack_timer_armed = false;
                     }
                     for sid in eof_streams {
-                        if let Some(state) = self.streams.get_mut(&sid) {
-                            state.app_tx = None;
-                        }
+                        self.retire_if_done(sid);
                     }
+                    self.sync_reliability_metrics();
                     self.maybe_notify_flush_waiters();
+                    if peer_closed {
+                        self.terminate_actor();
+                        break;
+                    }
                 }
 
                 maybe_cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
                         break;
                     };
-                    self.handle_cmd(cmd);
+                    if self.handle_cmd(cmd).await {
+                        break;
+                    }
                 }
 
                 Some(write_cmd) = self.write_rx.recv(), if self.reliability.can_send() => {
@@ -589,6 +699,7 @@ impl ConnectionActor {
                             Err(_) => break,
                         }
                     }
+                    self.sync_reliability_metrics();
                     self.maybe_notify_flush_waiters();
                 }
 
@@ -598,10 +709,16 @@ impl ConnectionActor {
                 }
 
                 _ = rto_interval.tick() => {
+                    let now = Instant::now();
+                    if let Some(timeout) = self.config.idle_timeout
+                        && now.saturating_duration_since(self.last_activity) >= timeout
+                    {
+                        self.terminate_actor();
+                        break;
+                    }
                     if self.reliability.inflight_len() == 0 {
                         continue;
                     }
-                    let now = Instant::now();
                     let rto = self.reliability.effective_rto(self.config.rto);
                     let retransmissions = self.reliability.collect_rto_retransmissions(
                         self.cid,
@@ -609,25 +726,36 @@ impl ConnectionActor {
                         rto,
                     );
                     for pkt in retransmissions {
+                        self.metrics.packets_retransmitted.fetch_add(1, Ordering::Relaxed);
                         self.send_raw_packet(&pkt).await;
                     }
+                    self.sync_reliability_metrics();
                 }
             }
         }
     }
 
-    fn handle_cmd(&mut self, cmd: ConnCmd) {
+    async fn handle_cmd(&mut self, cmd: ConnCmd) -> bool {
         match cmd {
             ConnCmd::OpenStream { stream_id, reply } => {
-                if self.streams.contains_key(&stream_id) {
+                if self.streams.contains_key(&stream_id)
+                    || self.closed_streams.contains(&stream_id)
+                {
                     let _ = reply.send(Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         format!("stream {stream_id} already exists"),
                     )));
-                    return;
+                    return false;
+                }
+                if self.streams.len() >= self.config.max_concurrent_streams {
+                    let _ = reply.send(Err(io::Error::other("max concurrent streams exceeded")));
+                    return false;
                 }
                 let (app_tx, app_rx) = mpsc::unbounded_channel();
-                self.streams.insert(stream_id, StreamState::new(app_tx));
+                self.streams.insert(
+                    stream_id,
+                    StreamState::new(app_tx, self.config.max_stream_ooo_bytes),
+                );
                 let stream = Stream::new(
                     stream_id,
                     app_rx,
@@ -635,6 +763,7 @@ impl ConnectionActor {
                     self.config.max_chunk_size,
                 );
                 let _ = reply.send(Ok(stream));
+                false
             }
             ConnCmd::MigrateSocket { new_socket, reply } => {
                 self.socket = new_socket.clone();
@@ -663,6 +792,7 @@ impl ConnectionActor {
                     }
                 }));
                 let _ = reply.send(Ok(()));
+                false
             }
             ConnCmd::Flush { reply } => {
                 if self.reliability.inflight_len() == 0 && self.write_rx.is_empty() {
@@ -670,6 +800,22 @@ impl ConnectionActor {
                 } else {
                     self.flush_waiters.push(reply);
                 }
+                false
+            }
+            ConnCmd::Close {
+                error_code,
+                reason,
+                reply,
+            } => {
+                let pn = self.reliability.alloc_pn();
+                let pkt = Packet {
+                    header: PacketHeader { cid: self.cid, pn },
+                    frames: vec![Frame::ConnectionClose { error_code, reason }],
+                };
+                self.send_raw_packet(&pkt).await;
+                self.terminate_actor();
+                let _ = reply.send(());
+                true
             }
         }
     }
@@ -679,12 +825,20 @@ impl ConnectionActor {
         src_addr: SocketAddr,
         pkt: Packet,
         eof_streams: &mut Vec<u64>,
-    ) -> bool {
+    ) -> (bool, bool) {
+        let now = Instant::now();
+        self.last_activity = now;
+        self.metrics.packets_received.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .bytes_received
+            .fetch_add(pkt.encoded_len() as u64, Ordering::Relaxed);
+
         if src_addr != self.peer_addr {
             let old_addr = self.peer_addr;
             self.peer_addr = src_addr;
             let _ = self.peer_addr_tx.send(src_addr);
-            if self.is_server {
+            self.metrics.migrations.fetch_add(1, Ordering::Relaxed);
+            if self.is_server && self.config.log_migrations {
                 println!(
                     "Client migration detected! CID={} {} -> {}",
                     self.cid, old_addr, src_addr
@@ -694,7 +848,7 @@ impl ConnectionActor {
 
         let is_ack_eliciting = pkt.is_ack_eliciting();
         let pn = pkt.header.pn;
-        let now = Instant::now();
+        let mut peer_closed = false;
 
         for frame in pkt.frames {
             match frame {
@@ -709,6 +863,9 @@ impl ConnectionActor {
                         now,
                     );
                     for retransmit in fast_retransmits {
+                        self.metrics
+                            .packets_retransmitted
+                            .fetch_add(1, Ordering::Relaxed);
                         self.send_raw_packet(&retransmit).await;
                     }
                 }
@@ -721,20 +878,33 @@ impl ConnectionActor {
                         eof_streams.push(stream_id);
                     }
                 }
+                Frame::ConnectionClose { .. } => {
+                    peer_closed = true;
+                }
             }
         }
 
-        if is_ack_eliciting {
+        let saw_ooo = if is_ack_eliciting && !peer_closed {
             self.reliability.on_ack_eliciting_received(pn)
         } else {
             false
-        }
+        };
+        (saw_ooo, peer_closed)
     }
 
     fn handle_stream_frame(&mut self, stream_id: u64, offset: u64, data: Bytes) -> bool {
+        if self.closed_streams.contains(&stream_id) {
+            return false;
+        }
         if !self.streams.contains_key(&stream_id) {
+            if self.streams.len() >= self.config.max_concurrent_streams {
+                return false;
+            }
             let (app_tx, app_rx) = mpsc::unbounded_channel();
-            self.streams.insert(stream_id, StreamState::new(app_tx));
+            self.streams.insert(
+                stream_id,
+                StreamState::new(app_tx, self.config.max_stream_ooo_bytes),
+            );
             let stream = Stream::new(
                 stream_id,
                 app_rx,
@@ -758,6 +928,19 @@ impl ConnectionActor {
             }
         }
         state.recv_buf.is_eof()
+    }
+
+    fn retire_if_done(&mut self, stream_id: u64) {
+        let should_remove = if let Some(state) = self.streams.get_mut(&stream_id) {
+            state.app_tx = None;
+            state.fin_sent && state.recv_buf.is_eof()
+        } else {
+            false
+        };
+        if should_remove {
+            self.streams.remove(&stream_id);
+            self.closed_streams.insert(stream_id);
+        }
     }
 
     async fn send_stream_cmd(&mut self, cmd: StreamWriteCmd) {
@@ -830,12 +1013,46 @@ impl ConnectionActor {
         {
             return;
         }
-        match self.socket.try_send_to(&self.send_buf, self.peer_addr) {
-            Ok(_) => {}
+        let sent = match self.socket.try_send_to(&self.send_buf, self.peer_addr) {
+            Ok(_) => true,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let _ = self.socket.send_to(&self.send_buf, self.peer_addr).await;
+                self.socket
+                    .send_to(&self.send_buf, self.peer_addr)
+                    .await
+                    .is_ok()
             }
-            Err(_) => {}
+            Err(_) => false,
+        };
+        if sent {
+            self.last_activity = Instant::now();
+            self.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .bytes_sent
+                .fetch_add(self.send_buf.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn sync_reliability_metrics(&self) {
+        self.metrics
+            .cwnd
+            .store(self.reliability.cwnd(), Ordering::Relaxed);
+        if let Some(srtt) = self.reliability.srtt() {
+            self.metrics
+                .srtt_us
+                .store(srtt.as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn terminate_actor(&mut self) {
+        self.metrics.closed.store(true, Ordering::Release);
+        for waiter in self.flush_waiters.drain(..) {
+            let _ = waiter.send(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "connection closed",
+            )));
+        }
+        for (_, state) in self.streams.iter_mut() {
+            state.app_tx = None;
         }
     }
 
@@ -1038,5 +1255,80 @@ mod tests {
         assert!(!rel.on_ack_eliciting_received(2));
         assert!(rel.on_ack_eliciting_received(4)); // gap (skipped 3)
         assert!(rel.on_ack_eliciting_received(3)); // out-of-order fill
+    }
+
+    #[tokio::test]
+    async fn connection_close_notifies_peer_and_stats_track_traffic() {
+        use crate::endpoint::Endpoint;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = Endpoint::bind("127.0.0.1:0").await.unwrap();
+
+        let conn = client.connect(server_addr, 9001).await.unwrap();
+        let mut s = conn.open_stream(1).await.unwrap();
+        s.write_all(b"hello stats").await.unwrap();
+        conn.flush().await.unwrap();
+
+        let srv_conn = server.accept().await.unwrap();
+        let mut srv_s = srv_conn.accept_stream().await.unwrap();
+        let mut buf = [0u8; 11];
+        srv_s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello stats");
+
+        let client_stats = conn.stats();
+        let server_stats = srv_conn.stats();
+        assert!(client_stats.packets_sent >= 1);
+        assert!(client_stats.bytes_sent >= 11);
+        assert!(server_stats.packets_received >= 1);
+        assert!(server_stats.bytes_received >= 11);
+        assert!(client_stats.cwnd > 0);
+        assert!(!conn.is_closed());
+        assert!(!srv_conn.is_closed());
+
+        conn.close(0, Bytes::from_static(b"done")).await.unwrap();
+        assert!(conn.is_closed());
+
+        // Peer receives ConnectionClose and closes its stream/actor
+        let mut eof = [0u8; 4];
+        assert_eq!(srv_s.read(&mut eof).await.unwrap(), 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(srv_conn.is_closed());
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_and_max_concurrent_streams_enforced() {
+        use crate::endpoint::Endpoint;
+
+        let server = Endpoint::bind_with_config(
+            "127.0.0.1:0",
+            EndpointConfig {
+                idle_timeout: Some(Duration::from_millis(60)),
+                max_concurrent_streams: 2,
+                ..EndpointConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = Endpoint::bind_with_config(
+            "127.0.0.1:0",
+            EndpointConfig {
+                idle_timeout: Some(Duration::from_millis(60)),
+                max_concurrent_streams: 2,
+                ..EndpointConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let conn = client.connect(server_addr, 9002).await.unwrap();
+        let _s1 = conn.open_stream(1).await.unwrap();
+        let _s2 = conn.open_stream(2).await.unwrap();
+        assert!(conn.open_stream(3).await.is_err());
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(conn.is_closed());
     }
 }

@@ -1,7 +1,12 @@
 [package]
-name = "miniquic"
+name = "slipstream"
 version = "0.1.0"
 edition = "2024"
+description = "High-throughput, zero-copy reliable UDP stream transport library inspired by QUIC, built on Tokio"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["quic", "udp", "tokio", "network", "transport"]
+categories = ["network-programming", "asynchronous"]
 
 [dependencies]
 bytes = "1"
@@ -13,5 +18,5 @@ rand = "0.8"
 sha2 = "0.10"
 
 [[bench]]
-name = "miniquic_bench"
+name = "slipstream_bench"
 harness = false

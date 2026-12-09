@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use miniquic::{EndpointConfig, MiniquicEndpoint};
+use slipstream::{Endpoint, EndpointConfig};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use sha2::{Digest, Sha256};
@@ -27,7 +27,7 @@ async fn e2e_30pct_loss_multistream_and_connection_migration() {
         ack_delay: Duration::from_millis(2),
         ..EndpointConfig::default()
     };
-    let server = MiniquicEndpoint::bind_with_config("127.0.0.1:0", server_cfg)
+    let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg)
         .await
         .unwrap();
     let server_addr = server.local_addr().unwrap();
@@ -54,7 +54,7 @@ async fn e2e_30pct_loss_multistream_and_connection_migration() {
         ..EndpointConfig::default()
     };
 
-    let client = MiniquicEndpoint::bind_with_config("127.0.0.1:0", client_cfg)
+    let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg)
         .await
         .unwrap();
     let initial_client_addr = client.local_addr().unwrap();

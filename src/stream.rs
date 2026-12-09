@@ -15,19 +15,46 @@ pub(crate) enum StreamWriteCmd {
     Finish { stream_id: u64 },
 }
 
+const DEFAULT_MAX_OOO_BYTES: usize = 4 * 1024 * 1024;
+
 /// Per-stream reassembly buffer handling out-of-order and overlapping byte ranges.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StreamRecvBuffer {
     next_offset: u64,
     ooo_buffer: BTreeMap<u64, Vec<u8>>,
+    ooo_bytes: usize,
+    max_ooo_bytes: usize,
     ready: VecDeque<Bytes>,
     fin_offset: Option<u64>,
 }
 
+impl Default for StreamRecvBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StreamRecvBuffer {
-    /// Creates an empty receive buffer starting at offset 0.
+    /// Creates an empty receive buffer starting at offset 0 with the default OOO byte quota.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_ooo_bytes(DEFAULT_MAX_OOO_BYTES)
+    }
+
+    /// Creates an empty receive buffer enforcing a per-stream out-of-order byte cap.
+    pub fn with_max_ooo_bytes(max_ooo_bytes: usize) -> Self {
+        Self {
+            next_offset: 0,
+            ooo_buffer: BTreeMap::new(),
+            ooo_bytes: 0,
+            max_ooo_bytes,
+            ready: VecDeque::new(),
+            fin_offset: None,
+        }
+    }
+
+    /// Returns the number of bytes currently buffered out of order.
+    pub fn ooo_bytes(&self) -> usize {
+        self.ooo_bytes
     }
 
     /// Returns the next contiguous byte offset expected by the application.
@@ -83,14 +110,21 @@ impl StreamRecvBuffer {
             return delivered;
         }
 
-        // Out-of-order chunk: store in BTreeMap, keeping the longer slice on exact offset collision.
+        // Out-of-order chunk: store in BTreeMap within memory quota, keeping the longer slice on collision.
         match self.ooo_buffer.get_mut(&adj_offset) {
             Some(existing) if existing.len() >= adj_data.len() => {}
             Some(existing) => {
-                *existing = adj_data.to_vec();
+                let delta = adj_data.len() - existing.len();
+                if self.ooo_bytes.saturating_add(delta) <= self.max_ooo_bytes {
+                    *existing = adj_data.to_vec();
+                    self.ooo_bytes += delta;
+                }
             }
             None => {
-                self.ooo_buffer.insert(adj_offset, adj_data.to_vec());
+                if self.ooo_bytes.saturating_add(adj_data.len()) <= self.max_ooo_bytes {
+                    self.ooo_bytes += adj_data.len();
+                    self.ooo_buffer.insert(adj_offset, adj_data.to_vec());
+                }
             }
         }
         0
@@ -106,6 +140,7 @@ impl StreamRecvBuffer {
                 .ooo_buffer
                 .remove(&chunk_off)
                 .expect("first_key_value entry exists");
+            self.ooo_bytes -= chunk.len();
             let chunk_end = chunk_off.saturating_add(chunk.len() as u64);
             if chunk_end <= self.next_offset {
                 continue;
@@ -483,5 +518,24 @@ mod tests {
             stream.finish().await.unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[test]
+    fn recv_buffer_enforces_max_ooo_bytes() {
+        let mut buf = StreamRecvBuffer::with_max_ooo_bytes(8);
+        // Fits within 8-byte cap
+        assert_eq!(buf.insert(4, Bytes::from_static(b"1234")), 0);
+        assert_eq!(buf.ooo_bytes(), 4);
+        // Would exceed 8-byte cap (4 + 6 > 8), dropped safely
+        assert_eq!(buf.insert(10, Bytes::from_static(b"567890")), 0);
+        assert_eq!(buf.ooo_bytes(), 4);
+        // Exact remaining capacity (4 + 4 == 8) accepted
+        assert_eq!(buf.insert(8, Bytes::from_static(b"abcd")), 0);
+        assert_eq!(buf.ooo_bytes(), 8);
+
+        // Filling initial gap drains everything and frees OOO budget
+        assert_eq!(buf.insert(0, Bytes::from_static(b"0000")), 12);
+        assert_eq!(buf.ooo_bytes(), 0);
+        assert_eq!(collect_ready(&mut buf), b"00001234abcd");
     }
 }

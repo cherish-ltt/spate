@@ -14,12 +14,13 @@ use crate::connection::{Connection, spawn_client_connection, spawn_server_connec
 use crate::protocol::{MAX_DATAGRAM_SIZE, Packet};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 2048;
+const PACKET_OVERHEAD_BYTES: usize = 16 + 1 + 8 + 8 + 2; // PacketHeader(16) + StreamFrameHdr(19)
 
 /// Optional outbound packet hook invoked immediately before `UdpSocket::send_to`.
 /// Returning `false` simulates dropping the packet on the wire.
 pub type OutboundFilter = Arc<dyn Fn(&Packet, SocketAddr) -> bool + Send + Sync>;
 
-/// Tuning parameters for [`MiniquicEndpoint`] and its connections.
+/// Tuning and production safety parameters for [`Endpoint`] and its connections.
 #[derive(Clone)]
 pub struct EndpointConfig {
     pub max_chunk_size: usize,
@@ -30,6 +31,11 @@ pub struct EndpointConfig {
     pub min_cwnd: usize,
     pub max_cwnd: usize,
     pub fast_loss_threshold: Option<u64>,
+    pub max_connections: usize,
+    pub max_concurrent_streams: usize,
+    pub max_stream_ooo_bytes: usize,
+    pub idle_timeout: Option<Duration>,
+    pub log_migrations: bool,
     pub outbound_filter: Option<OutboundFilter>,
 }
 
@@ -44,6 +50,11 @@ impl fmt::Debug for EndpointConfig {
             .field("min_cwnd", &self.min_cwnd)
             .field("max_cwnd", &self.max_cwnd)
             .field("fast_loss_threshold", &self.fast_loss_threshold)
+            .field("max_connections", &self.max_connections)
+            .field("max_concurrent_streams", &self.max_concurrent_streams)
+            .field("max_stream_ooo_bytes", &self.max_stream_ooo_bytes)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("log_migrations", &self.log_migrations)
             .field("has_outbound_filter", &self.outbound_filter.is_some())
             .finish()
     }
@@ -60,8 +71,63 @@ impl Default for EndpointConfig {
             min_cwnd: 8,
             max_cwnd: 64,
             fast_loss_threshold: Some(3),
+            max_connections: 10_000,
+            max_concurrent_streams: 1_024,
+            max_stream_ooo_bytes: 4 * 1024 * 1024,
+            idle_timeout: Some(Duration::from_secs(30)),
+            log_migrations: true,
             outbound_filter: None,
         }
+    }
+}
+
+impl EndpointConfig {
+    /// Validates configuration invariants before binding a socket.
+    pub fn validate(&self) -> io::Result<()> {
+        if self.max_chunk_size == 0 || self.max_chunk_size + PACKET_OVERHEAD_BYTES > MAX_DATAGRAM_SIZE
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "max_chunk_size must be in 1..={}",
+                    MAX_DATAGRAM_SIZE - PACKET_OVERHEAD_BYTES
+                ),
+            ));
+        }
+        if self.min_cwnd == 0 || self.max_cwnd < self.min_cwnd {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cwnd bounds require 0 < min_cwnd <= max_cwnd",
+            ));
+        }
+        if self.rto.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rto must be greater than zero",
+            ));
+        }
+        if self.ack_batch_threshold == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ack_batch_threshold must be greater than zero",
+            ));
+        }
+        if self.max_connections == 0
+            || self.max_concurrent_streams == 0
+            || self.max_stream_ooo_bytes == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "connection, stream, and OOO memory limits must be greater than zero",
+            ));
+        }
+        if self.idle_timeout.is_some_and(|d| d.is_zero()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "idle_timeout must be greater than zero when enabled",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -71,34 +137,34 @@ enum DemuxCmd {
         peer_addr: SocketAddr,
         reply: oneshot::Sender<io::Result<Connection>>,
     },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 /// UDP endpoint owning a single socket and multiplexing connections by `CID`.
-pub struct MiniquicEndpoint {
+pub struct Endpoint {
     socket: Arc<UdpSocket>,
     cmd_tx: mpsc::Sender<DemuxCmd>,
     accept_rx: Mutex<mpsc::UnboundedReceiver<Connection>>,
     demux_handle: JoinHandle<()>,
 }
 
-/// Convenience alias matching `Endpoint::connect` / `Endpoint::accept`.
-pub type Endpoint = MiniquicEndpoint;
-
-impl Drop for MiniquicEndpoint {
+impl Drop for Endpoint {
     fn drop(&mut self) {
         self.demux_handle.abort();
     }
 }
 
-impl fmt::Debug for MiniquicEndpoint {
+impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MiniquicEndpoint")
+        f.debug_struct("Endpoint")
             .field("local_addr", &self.socket.local_addr())
             .finish()
     }
 }
 
-impl MiniquicEndpoint {
+impl Endpoint {
     /// Binds a new endpoint to `addr` with the default [`EndpointConfig`].
     pub async fn bind(addr: impl ToSocketAddrs) -> io::Result<Self> {
         Self::bind_with_config(addr, EndpointConfig::default()).await
@@ -109,16 +175,12 @@ impl MiniquicEndpoint {
         addr: impl ToSocketAddrs,
         config: EndpointConfig,
     ) -> io::Result<Self> {
+        config.validate()?;
         let socket = Arc::new(UdpSocket::bind(addr).await?);
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
 
-        let demux_handle = tokio::spawn(run_demux(
-            socket.clone(),
-            cmd_rx,
-            accept_tx,
-            config,
-        ));
+        let demux_handle = tokio::spawn(run_demux(socket.clone(), cmd_rx, accept_tx, config));
 
         Ok(Self {
             socket,
@@ -154,6 +216,19 @@ impl MiniquicEndpoint {
         let mut rx = self.accept_rx.lock().await;
         rx.recv().await
     }
+
+    /// Gracefully stops the endpoint's UDP demultiplexer loop.
+    pub async fn close(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(DemuxCmd::Shutdown { reply: reply_tx })
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
+    }
 }
 
 fn dispatch_datagram(
@@ -181,6 +256,13 @@ fn dispatch_datagram(
     } else {
         pkt
     };
+
+    if routes.len() >= config.max_connections {
+        routes.retain(|_, tx| !tx.is_closed());
+        if routes.len() >= config.max_connections {
+            return;
+        }
+    }
 
     let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
     let conn = spawn_server_connection(
@@ -259,6 +341,10 @@ async fn run_demux(
                         routes.insert(cid, pkt_tx);
                         let _ = reply.send(Ok(conn));
                     }
+                    DemuxCmd::Shutdown { reply } => {
+                        let _ = reply.send(());
+                        break;
+                    }
                 }
             }
         }
@@ -272,7 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn endpoint_routes_multiple_cids_and_ignores_corrupted_datagrams() {
-        let server = MiniquicEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let server = Endpoint::bind("127.0.0.1:0").await.unwrap();
         let server_addr = server.local_addr().unwrap();
         assert!(!format!("{server:?}").is_empty());
         assert!(!format!("{:?}", EndpointConfig::default()).is_empty());
@@ -280,10 +366,7 @@ mod tests {
         // Send malformed UDP datagrams directly to the server socket; must not crash demux.
         let raw_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         raw_sock.send_to(b"short", server_addr).await.unwrap();
-        raw_sock
-            .send_to(&[0u8; 17], server_addr)
-            .await
-            .unwrap();
+        raw_sock.send_to(&[0u8; 17], server_addr).await.unwrap();
 
         let client = Endpoint::bind("127.0.0.1:0").await.unwrap();
         let conn1 = client.connect(server_addr, 1001).await.unwrap();
@@ -328,13 +411,15 @@ mod tests {
 
         conn1.flush().await.unwrap();
         conn2.flush().await.unwrap();
+        server.close().await;
+        assert!(server.accept().await.is_none());
     }
 
     #[tokio::test]
     async fn connection_migrate_helper_switches_port() {
-        let server = MiniquicEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let server = Endpoint::bind("127.0.0.1:0").await.unwrap();
         let server_addr = server.local_addr().unwrap();
-        let client = MiniquicEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let client = Endpoint::bind("127.0.0.1:0").await.unwrap();
         let old_client_addr = client.local_addr().unwrap();
 
         let conn = client.connect(server_addr, 777).await.unwrap();
@@ -357,5 +442,68 @@ mod tests {
         srv_s.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"before-migrate-after-migrate");
         assert_eq!(srv_conn.peer_addr(), new_addr);
+        assert!(conn.stats().migrations >= 1 || srv_conn.stats().migrations >= 1);
+    }
+
+    #[tokio::test]
+    async fn config_validation_and_max_connections_limit() {
+        let invalid_cases = [
+            EndpointConfig {
+                max_chunk_size: 0,
+                ..EndpointConfig::default()
+            },
+            EndpointConfig {
+                min_cwnd: 0,
+                ..EndpointConfig::default()
+            },
+            EndpointConfig {
+                rto: Duration::ZERO,
+                ..EndpointConfig::default()
+            },
+            EndpointConfig {
+                ack_batch_threshold: 0,
+                ..EndpointConfig::default()
+            },
+            EndpointConfig {
+                max_connections: 0,
+                ..EndpointConfig::default()
+            },
+            EndpointConfig {
+                idle_timeout: Some(Duration::ZERO),
+                ..EndpointConfig::default()
+            },
+        ];
+        for cfg in invalid_cases {
+            assert_eq!(cfg.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+
+        // Server allows at most 1 active connection
+        let server = Endpoint::bind_with_config(
+            "127.0.0.1:0",
+            EndpointConfig {
+                max_connections: 1,
+                ..EndpointConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = Endpoint::bind("127.0.0.1:0").await.unwrap();
+
+        let c1 = client.connect(server_addr, 1).await.unwrap();
+        let mut s1 = c1.open_stream(1).await.unwrap();
+        s1.write_all(b"ok").await.unwrap();
+        c1.flush().await.unwrap();
+        let _srv1 = server.accept().await.unwrap();
+
+        // Second CID exceeds max_connections=1 and is dropped by demux
+        let c2 = client.connect(server_addr, 2).await.unwrap();
+        let mut s2 = c2.open_stream(1).await.unwrap();
+        s2.write_all(b"rejected").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), server.accept())
+                .await
+                .is_err()
+        );
     }
 }

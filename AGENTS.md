@@ -106,17 +106,19 @@ jobs:
 - 必须包含完整的包元数据（满足可发布到 [crates.io](https://crates.io) 的要求），例如：
   - `name`、`version`、`edition`、`authors`、`description`、`license`、`repository` 等。
 - 依赖项必须**归类**，使用 `#` 注释说明每组依赖的用途。
-- 每个依赖必须使用 `version = "x.y.z"` **锁定具体版本**（使用 `=` 号），不得使用范围限定符。
-- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如:`rust-version = "1.100.1"`
+- **版本与特性约束（区分库 crate 与应用 crate）**：
+  - **可发布库 crate（`[lib]`）**：`[dependencies]` **必须**使用 SemVer 兼容约束（如 `bytes = "1.12.2"`），禁止使用 `=` 锁死具体版本（避免与下游产生版本冲突，确定性构建由 `Cargo.lock` 保障）；且 **禁止** 开启 `features = ["full"]` 等全量特性，必须收敛为最小必需特性集（如测试/基准才需要的 `rt-multi-thread` 等特性应放入 `[dev-dependencies]`）。
+  - **终端应用 / 二进制 crate（`[[bin]]`）**：可使用 `version = "=x.y.z"` 锁定具体版本。
+- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如：`rust-version = "1.100.1"`。
 
-示例结构：
+示例结构（库 crate）：
 
 ```toml
 [package]
 name = "my_crate"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100.1"
 authors = ["Your Name <email@example.com>"]
 description = "A short description"
 license = "MIT OR Apache-2.0"
@@ -125,15 +127,17 @@ repository = "https://github.com/your/repo"
 # 核心依赖
 [dependencies]
 # 序列化
-serde = { version = "=1.0.210", features = ["derive"] }
+serde = { version = "1.0.210", features = ["derive"] }
 
-# 异步并发
-tokio = { version = "=1.42.0", features = ["full"] }
+# 异步运行时与网络 I/O（最小必需特性集）
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 # 开发依赖
 [dev-dependencies]
+# 测试与基准所需多线程运行时
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
 # 基准测试
-criterion = { version = "=0.5.1" }
+criterion = { version = "0.5.1" }
 
 # 编译优化配置
 [profile.dev]
@@ -159,12 +163,11 @@ reorder_modules = true
 newline_style = "Auto"
 match_block_trailing_comma = true
 merge_derives = false
-group_imports = "StdExternalCrate"
-imports_granularity = "Module"
 use_field_init_shorthand = true
 ```
 
-所有代码必须通过 `cargo fmt --all -- --check` 检查。
+- 当 `rust-toolchain.toml` 锁定的是 `stable` 工具链（如 `1.100.1`）时，`.rustfmt.toml` **禁止**包含仅限 `nightly` 通道的选项（例如 `group_imports`、`imports_granularity` 等）。
+- 所有代码必须通过 `cargo fmt --all -- --check` 检查，且不得产生任何警告。
 
 ---
 
@@ -258,8 +261,12 @@ channel = "1.100.1"
 - 一般情况下不大修大概 README 的内容
 -  docs 下的 md 文档应尽量详细，以补充 README 中缺少的章节
 
-### 11.2 追加内容xxx
+### 11.2 crates.io 发布工作流规范
 
-...
+- `.github/workflows/cargo-publish.yml` 中的工具链安装方式必须与 `.github/workflows/rust-ci.yml` 保持一致，统一使用 `dtolnay/rust-toolchain@master` 配合 `with: toolchain: "1.100.1"`（避免直接引用失效或非标准版本 tag）。
+- 发布命令**必须**使用干净的 `cargo publish`，禁止附带 `--allow-dirty`，防止 CI 打包未跟踪或未提交文件。
 
-```
+### 11.3 异步测试确定性与文档同步规范
+
+- **禁止**在异步网络/I/O 测试中使用固定时长 `tokio::time::sleep(...)` 等待事件就绪（在高负载或 CI 调度抖动下易出现竞态失败）；必须改用事件驱动等待机制（如先清空就绪状态后调用 `socket.readable().await` + `timeout`、channel 信号或显式通知）。
+- 每次增删基准测试场景（`benches/`）或新增端到端/回归测试（`tests/`）时，必须同步更新 `docs/benchmarks.md` 等对应文档的场景枚举、测试计数与回归说明，确保文档与实际代码完全一致。

@@ -9,7 +9,7 @@ use bytes::{Bytes, BytesMut};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{self, MissedTickBehavior};
+use tokio::time;
 
 use crate::endpoint::EndpointConfig;
 use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet, PacketHeader};
@@ -32,7 +32,9 @@ pub struct ReliabilityState {
     max_cwnd: usize,
     fast_loss_threshold: Option<u64>,
     srtt: Option<Duration>,
+    latest_rtt: Option<Duration>,
     rttvar: Duration,
+    pto_backoff: u32,
 }
 
 impl ReliabilityState {
@@ -58,7 +60,9 @@ impl ReliabilityState {
             max_cwnd,
             fast_loss_threshold,
             srtt: None,
+            latest_rtt: None,
             rttvar: Duration::ZERO,
+            pto_backoff: 0,
         }
     }
 
@@ -104,7 +108,8 @@ impl ReliabilityState {
 
     /// Records receipt of an ack-eliciting packet number and returns `true` if a gap or reordering was detected.
     pub fn on_ack_eliciting_received(&mut self, pn: u64) -> bool {
-        let is_ooo_or_gap = self.largest_received_pn > 0 && pn != self.largest_received_pn + 1;
+        let is_ooo_or_gap = (self.largest_received_pn == 0 && pn > 1)
+            || (self.largest_received_pn > 0 && pn != self.largest_received_pn + 1);
         self.pending_acks.insert(pn);
         if pn > self.largest_received_pn {
             self.largest_received_pn = pn;
@@ -113,6 +118,7 @@ impl ReliabilityState {
     }
 
     fn update_rtt(&mut self, sample: Duration) {
+        self.latest_rtt = Some(sample);
         match self.srtt {
             None => {
                 self.srtt = Some(sample);
@@ -214,6 +220,118 @@ impl ReliabilityState {
         }
 
         self.retransmit_pns(cid, &lost_pns, now)
+    }
+
+    pub(crate) fn on_ack_received_fast(
+        &mut self,
+        cid: u64,
+        largest_acked: u64,
+        acked_pns: &[u64],
+        now: Instant,
+    ) -> Vec<Packet> {
+        if largest_acked > self.largest_acked_pn {
+            self.largest_acked_pn = largest_acked;
+        }
+
+        let mut newly_acked = 0usize;
+        if let Some((sent_at, _)) = self.inflight_packets.remove(&largest_acked) {
+            self.update_rtt(now.saturating_duration_since(sent_at));
+            newly_acked += 1;
+        }
+        for &pn in acked_pns {
+            if self.inflight_packets.remove(&pn).is_some() {
+                newly_acked += 1;
+            }
+        }
+
+        if newly_acked > 0 {
+            self.pto_backoff = 0;
+            if self.cwnd < self.max_cwnd {
+                self.cwnd = (self.cwnd + newly_acked).min(self.max_cwnd);
+            }
+        }
+
+        let loss_delay = self.srtt.map(|srtt| {
+            let max_rtt = srtt.max(self.latest_rtt.unwrap_or(srtt));
+            (max_rtt + max_rtt / 8).max(Duration::from_millis(1))
+        });
+
+        if self
+            .inflight_packets
+            .first_key_value()
+            .is_none_or(|(&pn, _)| pn >= self.largest_acked_pn)
+        {
+            return Vec::new();
+        }
+
+        let lost_pns: Vec<u64> = self
+            .inflight_packets
+            .iter()
+            .filter(|&(pn, (sent_at, _))| {
+                self.fast_loss_threshold
+                    .is_some_and(|t| pn.saturating_add(t) <= self.largest_acked_pn)
+                    || (*pn < self.largest_acked_pn
+                        && loss_delay
+                            .is_some_and(|d| now.saturating_duration_since(*sent_at) >= d))
+            })
+            .map(|(&pn, _)| pn)
+            .collect();
+
+        if lost_pns.is_empty() {
+            return Vec::new();
+        }
+
+        self.retransmit_pns(cid, &lost_pns, now)
+    }
+
+    pub(crate) fn earliest_inflight_sent_at(&self) -> Option<Instant> {
+        self.inflight_packets
+            .first_key_value()
+            .map(|(_, (sent_at, _))| *sent_at)
+    }
+
+    pub(crate) fn pto_timeout(&self, configured_rto: Duration) -> Duration {
+        if let Some(srtt) = self.srtt {
+            let base = srtt
+                .saturating_add(self.rttvar.saturating_mul(4).max(Duration::from_micros(500)))
+                .saturating_add(Duration::from_micros(500));
+            let shift = self.pto_backoff.min(6);
+            let backed = base.saturating_mul(1u32 << shift);
+            let floor = Duration::from_millis(1).min(configured_rto);
+            backed.clamp(floor, configured_rto)
+        } else {
+            let shift = self.pto_backoff.min(4);
+            configured_rto
+                .min(Duration::from_millis(15))
+                .saturating_mul(1u32 << shift)
+                .min(configured_rto)
+        }
+    }
+
+    pub(crate) fn collect_pto_retransmissions(
+        &mut self,
+        cid: u64,
+        now: Instant,
+        pto: Duration,
+    ) -> Vec<Packet> {
+        let expired_pns: Vec<u64> = self
+            .inflight_packets
+            .iter()
+            .filter_map(|(&pn, (sent_at, _))| {
+                if now.saturating_duration_since(*sent_at) >= pto {
+                    Some(pn)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if expired_pns.is_empty() {
+            return Vec::new();
+        }
+
+        self.pto_backoff = self.pto_backoff.saturating_add(1).min(6);
+        self.retransmit_pns(cid, &expired_pns, now)
     }
 
     /// Scans `inflight_packets` for packets older than `rto`, extracts only their `Frame::Stream`s,
@@ -622,14 +740,13 @@ impl Drop for ConnectionActor {
 
 impl ConnectionActor {
     async fn run(mut self) {
-        let rto_tick = Duration::from_millis(5).min(self.config.rto.max(Duration::from_millis(1)));
-        let mut rto_interval = time::interval(rto_tick);
-        rto_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
         let ack_delay = self.config.ack_delay;
         let ack_timer = time::sleep(ack_delay);
         tokio::pin!(ack_timer);
         let mut ack_timer_armed = false;
+
+        let loss_timer = time::sleep(Duration::from_secs(3600));
+        tokio::pin!(loss_timer);
 
         loop {
             if !self.reliability.has_pending_acks() {
@@ -638,6 +755,21 @@ impl ConnectionActor {
                 ack_timer.as_mut().reset(time::Instant::now() + ack_delay);
                 ack_timer_armed = true;
             }
+
+            let pto_deadline = self
+                .reliability
+                .earliest_inflight_sent_at()
+                .map(|sent_at| sent_at + self.reliability.pto_timeout(self.config.rto));
+            let idle_deadline = self.config.idle_timeout.map(|t| self.last_activity + t);
+            let next_deadline = match (pto_deadline, idle_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(deadline) = next_deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                loss_timer.as_mut().reset(time::Instant::now() + rem);
+            }
+            let loss_timer_armed = next_deadline.is_some();
 
             tokio::select! {
                 biased;
@@ -679,9 +811,11 @@ impl ConnectionActor {
                             }
                         }
                     }
+                    let has_ooo = self.streams.values().any(|s| s.recv_buf.ooo_bytes() > 0);
                     if !peer_closed
                         && (!eof_streams.is_empty()
                             || saw_ooo
+                            || has_ooo
                             || self.reliability.pending_ack_count() >= self.config.ack_batch_threshold)
                     {
                         self.flush_pending_acks(now).await;
@@ -730,7 +864,7 @@ impl ConnectionActor {
                     ack_timer_armed = false;
                 }
 
-                _ = rto_interval.tick() => {
+                _ = &mut loss_timer, if loss_timer_armed => {
                     let now = Instant::now();
                     if let Some(timeout) = self.config.idle_timeout
                         && now.saturating_duration_since(self.last_activity) >= timeout
@@ -738,20 +872,19 @@ impl ConnectionActor {
                         self.terminate_actor();
                         break;
                     }
-                    if self.reliability.inflight_len() == 0 {
-                        continue;
+                    if self.reliability.inflight_len() > 0 {
+                        let pto = self.reliability.pto_timeout(self.config.rto);
+                        let retransmissions = self.reliability.collect_pto_retransmissions(
+                            self.cid,
+                            now,
+                            pto,
+                        );
+                        for pkt in retransmissions {
+                            self.metrics.packets_retransmitted.fetch_add(1, Ordering::Relaxed);
+                            self.send_raw_packet(&pkt, now).await;
+                        }
+                        self.sync_reliability_metrics();
                     }
-                    let rto = self.reliability.effective_rto(self.config.rto);
-                    let retransmissions = self.reliability.collect_rto_retransmissions(
-                        self.cid,
-                        now,
-                        rto,
-                    );
-                    for pkt in retransmissions {
-                        self.metrics.packets_retransmitted.fetch_add(1, Ordering::Relaxed);
-                        self.send_raw_packet(&pkt, now).await;
-                    }
-                    self.sync_reliability_metrics();
                 }
             }
         }
@@ -887,7 +1020,7 @@ impl ConnectionActor {
                     largest_acked,
                     acked_pns,
                 } => {
-                    let fast_retransmits = self.reliability.on_ack_received(
+                    let fast_retransmits = self.reliability.on_ack_received_fast(
                         self.cid,
                         largest_acked,
                         &acked_pns,

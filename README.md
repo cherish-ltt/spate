@@ -26,14 +26,14 @@ cargo bench --bench spate_bench
 
 ```toml
 [dependencies]
-spate = "0.1"
+spate-udp = "0.1"
 tokio = { version = "1", features = ["full"] }
 ```
 
 最小客户端 / 服务端示例：
 
 ```rust
-use spate::Endpoint;
+use spate_udp::Endpoint;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::main]
@@ -85,3 +85,7 @@ async fn main() -> std::io::Result<()> {
 ## 贡献指南
 
 请遵循 [AGENTS.md](AGENTS.md) 中的开发规范、提交格式与验证流程。
+
+## 许可证
+
+本项目采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双重许可证授权。

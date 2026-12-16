@@ -5,7 +5,7 @@ use std::time::Duration;
 use criterion::{
     BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
-use spate::{Endpoint, EndpointConfig, OutboundFilter};
+use spate_udp::{Endpoint, EndpointConfig, OutboundFilter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const TRANSFER_BYTES: usize = 50 * 1024 * 1024; // 50 MB

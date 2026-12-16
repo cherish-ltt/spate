@@ -2,7 +2,7 @@
 //! ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000) and
 //! [RFC 9002](https://www.rfc-editor.org/rfc/rfc9002)), built on [`tokio`].
 //!
-//! `spate` keeps QUIC's core transport reliability and multiplexing primitives while omitting
+//! `spate-udp` keeps QUIC's core transport reliability and multiplexing primitives while omitting
 //! TLS 1.3 handshake and variable-length integer encoding overhead for trusted low-latency
 //! workloads such as internal RPC, telemetry pipelines, and real-time state sync.
 //!
@@ -29,7 +29,7 @@
 //! data on stream `1`, and flush before closing:
 //!
 //! ```rust
-//! use spate::Endpoint;
+//! use spate_udp::Endpoint;
 //! use tokio::io::{AsyncReadExt, AsyncWriteExt};
 //!
 //! #[tokio::main]
@@ -74,7 +74,7 @@
 //! ```rust
 //! use std::time::Duration;
 //!
-//! use spate::{Endpoint, EndpointConfig};
+//! use spate_udp::{Endpoint, EndpointConfig};
 //! use tokio::io::{AsyncReadExt, AsyncWriteExt};
 //!
 //! #[tokio::main]
@@ -137,7 +137,7 @@
 //! same 64-bit `CID`), and the server seamlessly updates its peer address:
 //!
 //! ```rust
-//! use spate::{Endpoint, EndpointConfig};
+//! use spate_udp::{Endpoint, EndpointConfig};
 //! use tokio::io::{AsyncReadExt, AsyncWriteExt};
 //!
 //! #[tokio::main]

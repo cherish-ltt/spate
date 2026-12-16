@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -33,8 +33,10 @@ pub struct ReliabilityState {
     fast_loss_threshold: Option<u64>,
     srtt: Option<Duration>,
     latest_rtt: Option<Duration>,
+    min_rtt: Option<Duration>,
     rttvar: Duration,
     pto_backoff: u32,
+    recent_acks: VecDeque<u64>,
 }
 
 impl ReliabilityState {
@@ -61,8 +63,10 @@ impl ReliabilityState {
             fast_loss_threshold,
             srtt: None,
             latest_rtt: None,
+            min_rtt: None,
             rttvar: Duration::ZERO,
             pto_backoff: 0,
+            recent_acks: VecDeque::with_capacity(64),
         }
     }
 
@@ -111,6 +115,12 @@ impl ReliabilityState {
         let is_ooo_or_gap = (self.largest_received_pn == 0 && pn > 1)
             || (self.largest_received_pn > 0 && pn != self.largest_received_pn + 1);
         self.pending_acks.insert(pn);
+        if self.recent_acks.back() != Some(&pn) {
+            if self.recent_acks.len() == 64 {
+                self.recent_acks.pop_front();
+            }
+            self.recent_acks.push_back(pn);
+        }
         if pn > self.largest_received_pn {
             self.largest_received_pn = pn;
         }
@@ -119,6 +129,7 @@ impl ReliabilityState {
 
     fn update_rtt(&mut self, sample: Duration) {
         self.latest_rtt = Some(sample);
+        self.min_rtt = Some(self.min_rtt.map_or(sample, |m| m.min(sample)));
         match self.srtt {
             None => {
                 self.srtt = Some(sample);
@@ -164,6 +175,40 @@ impl ReliabilityState {
         acked_pns.reverse();
         Some(Frame::Ack {
             largest_acked: self.largest_received_pn,
+            acked_pns,
+        })
+    }
+
+    pub(crate) fn take_ack_frame_with_redundancy(&mut self, max_pns: usize) -> Option<Frame> {
+        let Some(Frame::Ack {
+            largest_acked,
+            mut acked_pns,
+        }) = self.take_ack_frame(max_pns)
+        else {
+            return None;
+        };
+
+        let pad_limit = max_pns.min(16);
+        if acked_pns.len() < pad_limit
+            && self.pending_acks.is_empty()
+            && !self.recent_acks.is_empty()
+        {
+            let initial_len = acked_pns.len();
+            for &pn in self.recent_acks.iter().rev() {
+                if acked_pns.len() >= pad_limit {
+                    break;
+                }
+                if !acked_pns.contains(&pn) {
+                    acked_pns.push(pn);
+                }
+            }
+            if acked_pns.len() > initial_len {
+                acked_pns.sort_unstable();
+            }
+        }
+
+        Some(Frame::Ack {
+            largest_acked,
             acked_pns,
         })
     }
@@ -247,7 +292,12 @@ impl ReliabilityState {
         if newly_acked > 0 {
             self.pto_backoff = 0;
             if self.cwnd < self.max_cwnd {
-                self.cwnd = (self.cwnd + newly_acked).min(self.max_cwnd);
+                let growth = if self.is_congested() {
+                    newly_acked
+                } else {
+                    newly_acked * 2
+                };
+                self.cwnd = (self.cwnd + growth).min(self.max_cwnd);
             }
         }
 
@@ -256,11 +306,17 @@ impl ReliabilityState {
             (max_rtt + max_rtt / 8).max(Duration::from_millis(1))
         });
 
-        if self
-            .inflight_packets
-            .first_key_value()
-            .is_none_or(|(&pn, _)| pn >= self.largest_acked_pn)
-        {
+        let Some((&first_pn, &(first_sent_at, _))) = self.inflight_packets.first_key_value()
+        else {
+            return Vec::new();
+        };
+        let fast_triggered = self
+            .fast_loss_threshold
+            .is_some_and(|t| first_pn.saturating_add(t) <= self.largest_acked_pn);
+        let time_triggered = first_pn < self.largest_acked_pn
+            && loss_delay
+                .is_some_and(|d| now.saturating_duration_since(first_sent_at) >= d);
+        if !fast_triggered && !time_triggered {
             return Vec::new();
         }
 
@@ -281,7 +337,14 @@ impl ReliabilityState {
             return Vec::new();
         }
 
-        self.retransmit_pns(cid, &lost_pns, now)
+        self.retransmit_pns_adaptive(cid, &lost_pns, now, false)
+    }
+
+    fn is_congested(&self) -> bool {
+        let (Some(srtt), Some(min_rtt)) = (self.srtt, self.min_rtt) else {
+            return false;
+        };
+        srtt > min_rtt.saturating_mul(2) + Duration::from_millis(2)
     }
 
     pub(crate) fn earliest_inflight_sent_at(&self) -> Option<Instant> {
@@ -295,7 +358,8 @@ impl ReliabilityState {
             let base = srtt
                 .saturating_add(self.rttvar.saturating_mul(4).max(Duration::from_micros(500)))
                 .saturating_add(Duration::from_micros(500));
-            let shift = self.pto_backoff.min(6);
+            let max_shift = if self.is_congested() { 6 } else { 4 };
+            let shift = self.pto_backoff.min(max_shift);
             let backed = base.saturating_mul(1u32 << shift);
             let floor = Duration::from_millis(1).min(configured_rto);
             backed.clamp(floor, configured_rto)
@@ -331,7 +395,7 @@ impl ReliabilityState {
         }
 
         self.pto_backoff = self.pto_backoff.saturating_add(1).min(6);
-        self.retransmit_pns(cid, &expired_pns, now)
+        self.retransmit_pns_adaptive(cid, &expired_pns, now, true)
     }
 
     /// Scans `inflight_packets` for packets older than `rto`, extracts only their `Frame::Stream`s,
@@ -391,6 +455,52 @@ impl ReliabilityState {
 
         if entered_recovery {
             self.cwnd = (self.cwnd / 2).max(self.min_cwnd);
+            self.recovery_end_pn = self.next_pn.saturating_sub(1);
+        }
+
+        packets
+    }
+
+    fn retransmit_pns_adaptive(
+        &mut self,
+        cid: u64,
+        lost_pns: &[u64],
+        now: Instant,
+        is_pto: bool,
+    ) -> Vec<Packet> {
+        let mut packets = Vec::with_capacity(lost_pns.len());
+        let mut entered_recovery = false;
+
+        for &old_pn in lost_pns {
+            let Some((_, frames)) = self.inflight_packets.remove(&old_pn) else {
+                continue;
+            };
+            if old_pn > self.recovery_end_pn {
+                entered_recovery = true;
+            }
+            let stream_frames: Vec<Frame> = frames
+                .into_iter()
+                .filter(|f| matches!(f, Frame::Stream { .. }))
+                .collect();
+            if stream_frames.is_empty() {
+                continue;
+            }
+
+            let new_pn = self.alloc_pn();
+            self.inflight_packets
+                .insert(new_pn, (now, stream_frames.clone()));
+            packets.push(Packet {
+                header: PacketHeader { cid, pn: new_pn },
+                frames: stream_frames,
+            });
+        }
+
+        if entered_recovery && !is_pto {
+            if self.is_congested() {
+                self.cwnd = (self.cwnd / 2).max(self.min_cwnd);
+            } else {
+                self.cwnd = (self.cwnd * 3 / 4).max((self.max_cwnd / 2).max(self.min_cwnd));
+            }
             self.recovery_end_pn = self.next_pn.saturating_sub(1);
         }
 
@@ -747,6 +857,7 @@ impl ConnectionActor {
 
         let loss_timer = time::sleep(Duration::from_secs(3600));
         tokio::pin!(loss_timer);
+        let mut armed_loss_deadline: Option<Instant> = None;
 
         loop {
             if !self.reliability.has_pending_acks() {
@@ -765,11 +876,25 @@ impl ConnectionActor {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            if let Some(deadline) = next_deadline {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                loss_timer.as_mut().reset(time::Instant::now() + rem);
+            match next_deadline {
+                Some(deadline) => {
+                    let should_reset = match armed_loss_deadline {
+                        None => true,
+                        Some(armed) => {
+                            armed.saturating_duration_since(deadline) > Duration::from_micros(100)
+                        }
+                    };
+                    if should_reset {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        loss_timer.as_mut().reset(time::Instant::now() + rem);
+                        armed_loss_deadline = Some(deadline);
+                    }
+                }
+                None => {
+                    armed_loss_deadline = None;
+                }
             }
-            let loss_timer_armed = next_deadline.is_some();
+            let loss_timer_armed = armed_loss_deadline.is_some();
 
             tokio::select! {
                 biased;
@@ -865,6 +990,7 @@ impl ConnectionActor {
                 }
 
                 _ = &mut loss_timer, if loss_timer_armed => {
+                    armed_loss_deadline = None;
                     let now = Instant::now();
                     if let Some(timeout) = self.config.idle_timeout
                         && now.saturating_duration_since(self.last_activity) >= timeout
@@ -1147,7 +1273,7 @@ impl ConnectionActor {
         let avail = max_udp_payload.saturating_sub(used);
         if avail >= 19 {
             let max_pns = ((avail - 11) / 8).min(MAX_ACK_PNS_PER_FRAME);
-            if let Some(ack_frame) = self.reliability.take_ack_frame(max_pns) {
+            if let Some(ack_frame) = self.reliability.take_ack_frame_with_redundancy(max_pns) {
                 frames.push(ack_frame);
             }
         }
@@ -1162,7 +1288,10 @@ impl ConnectionActor {
     }
 
     async fn flush_pending_acks(&mut self, now: Instant) {
-        while let Some(ack_frame) = self.reliability.take_ack_frame(MAX_ACK_PNS_PER_FRAME) {
+        while let Some(ack_frame) = self
+            .reliability
+            .take_ack_frame_with_redundancy(MAX_ACK_PNS_PER_FRAME)
+        {
             let pn = self.reliability.alloc_pn();
             let pkt = Packet {
                 header: PacketHeader { cid: self.cid, pn },

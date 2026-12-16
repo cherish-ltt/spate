@@ -1,3 +1,24 @@
+<div align="center">
+<img src="docs/logo.png" alt="Spate logo" width="280"/>
+<p>
+  <a href="https://github.com/cherish-ltt/spate/actions/workflows/rust-ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/cherish-ltt/spate/rust-ci.yml?branch=main" alt="Build Status"/>
+  </a>
+  <a href="https://crates.io/crates/spate-udp">
+    <img src="https://img.shields.io/crates/v/spate-udp.svg" alt="crates.io version"/>
+  </a>
+  <a href="https://docs.rs/spate-udp">
+    <img src="https://docs.rs/spate-udp/badge.svg" alt="documentation"/>
+  </a>
+  <a href="https://github.com/cherish-ltt/lynn_tcp/blob/main/LICENSE-MIT">
+    <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license: MIT OR Apache-2.0"/>
+  </a>
+  <a href="https://www.rust-lang.org">
+    <img src="https://img.shields.io/badge/rust-1.100.1+-orange.svg" alt="rust version"/>
+  </a>
+</p>
+</div>
+
 # Spate
 
 **Spate** 是一个基于 Rust 与 Tokio 的高性能、零拷贝可靠 UDP 流传输库。其核心传输机制主要参考 **QUIC（RFC 9000 / RFC 9002）** 设计，裁剪了 TLS 1.3 握手与 VarInt 变长编码开销，专注于高吞吐低延迟的内部服务通信、RPC、游戏状态同步与可信专线传输。
@@ -89,3 +110,9 @@ async fn main() -> std::io::Result<()> {
 ## 许可证
 
 本项目采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双重许可证授权。
+
+------
+
+<div align="center">
+  <p>Built with ❤️ by the Spate team</p>
+</div>

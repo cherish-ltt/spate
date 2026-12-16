@@ -10,23 +10,23 @@ cargo test
 cargo llvm-cov --fail-under-lines 80
 
 # 运行 Criterion 吞吐基准测试（0%、0.1%、1%、5%、10% 丢包）
-cargo bench --bench slipstream_bench
+cargo bench --bench spate_bench
 ```
 
 ## 2. 实测数据（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD，`64/128` 窗口）
 
-测试环境：Apple M1 Pro、macOS localhost (`127.0.0.1` loopback)、Tokio 多线程运行时、`benches/slipstream_bench.rs`（默认 `max_chunk_size = 1337` 安全起步 + RFC 8899 DPLPMTUD `4096 → 8960`、`initial_cwnd = 64`、`max_cwnd = 128`；`0%` 场景单次传输 `50 MiB`，丢包模拟场景通过无锁 `AtomicU64` xorshift64* 过滤单次传输 `10 MiB`）。
+测试环境：Apple M1 Pro、macOS localhost (`127.0.0.1` loopback)、Tokio 多线程运行时、`benches/spate_bench.rs`（默认 `max_chunk_size = 1337` 安全起步 + RFC 8899 DPLPMTUD `4096 → 8960`、`initial_cwnd = 64`、`max_cwnd = 128`；`0%` 场景单次传输 `50 MiB`，丢包模拟场景通过无锁 `AtomicU64` xorshift64* 过滤单次传输 `10 MiB`）。
 
 | 基准项 | 传输量 | 平均耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
 | :--- | :--- | :--- | :--- | :--- |
-| `slipstream_throughput/single_stream_50mb_loopback` | 50 MiB | 43.21 ms | **1,157.12 MiB/s (`1.13 GiB/s`)** | ~9,707 Mbps |
-| `slipstream_loss_throughput/0.1pct` | 10 MiB | 11.29 ms | **885.69 MiB/s** | ~7,430 Mbps |
-| `slipstream_loss_throughput/1pct` | 10 MiB | 14.55 ms | **687.14 MiB/s** | ~5,764 Mbps |
-| `slipstream_loss_throughput/5pct` | 10 MiB | 11.99 ms | **834.05 MiB/s** | ~6,997 Mbps |
-| `slipstream_loss_throughput/10pct` | 10 MiB | 12.73 ms | **785.72 MiB/s** | ~6,591 Mbps |
-| `slipstream_loss_throughput/30pct` | 10 MiB | 15.04 ms | **665.07 MiB/s** | ~5,579 Mbps |
-| `slipstream_loss_throughput/50pct` | 5 MiB | 16.09 ms | **310.76 MiB/s** | ~2,607 Mbps |
-| `slipstream_loss_throughput/70pct` | 1 MiB | 56.17 ms | **17.80 MiB/s** | ~149 Mbps |
+| `spate_throughput/single_stream_50mb_loopback` | 50 MiB | 43.21 ms | **1,157.12 MiB/s (`1.13 GiB/s`)** | ~9,707 Mbps |
+| `spate_loss_throughput/0.1pct` | 10 MiB | 11.29 ms | **885.69 MiB/s** | ~7,430 Mbps |
+| `spate_loss_throughput/1pct` | 10 MiB | 14.55 ms | **687.14 MiB/s** | ~5,764 Mbps |
+| `spate_loss_throughput/5pct` | 10 MiB | 11.99 ms | **834.05 MiB/s** | ~6,997 Mbps |
+| `spate_loss_throughput/10pct` | 10 MiB | 12.73 ms | **785.72 MiB/s** | ~6,591 Mbps |
+| `spate_loss_throughput/30pct` | 10 MiB | 15.04 ms | **665.07 MiB/s** | ~5,579 Mbps |
+| `spate_loss_throughput/50pct` | 5 MiB | 16.09 ms | **310.76 MiB/s** | ~2,607 Mbps |
+| `spate_loss_throughput/70pct` | 1 MiB | 56.17 ms | **17.80 MiB/s** | ~149 Mbps |
 
 > **同 VPC 巨帧模式参考（`max_chunk_size = 8192`，`cwnd = 48/64`）**：若部署环境全链路支持 9000+ 巨帧（Jumbo Frames），单流吞吐可达 **695.27 MiB/s**（无丢包）与 **463.36 MiB/s**（10% 丢包）。
 
@@ -43,6 +43,6 @@ cargo bench --bench slipstream_bench
 
 ## 4. 质量与覆盖率
 
-- 单元测试：21/21 通过
-- 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（新增 `e2e_ooo_quota_overflow_retransmits_instead_of_truncating` 验证 OOO 配额满载不截断；另含 30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
-- 代码行覆盖率：本次重构后未重新运行 `cargo llvm-cov`；历史 `main` 基线为 **95.75%**（1871/1954 行）
+- 单元测试：39/39 通过
+- 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（含 30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
+- 代码行覆盖率：实测 **99.08%**（2922/2949 行，`cargo llvm-cov --fail-under-lines 80` 通过；历史 `main` 基线为 95.75%）

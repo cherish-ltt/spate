@@ -1,6 +1,6 @@
 # 协议格式与 QUIC 对照说明
 
-Slipstream 采用大端序定长包头 + TLV（Type-Length-Value）帧结构，完全基于 `bytes`（`Bytes` / `BytesMut`）手工编解码，避免宏派生序列化引入的拷贝与内存开销。
+Spate 采用大端序定长包头 + TLV（Type-Length-Value）帧结构，完全基于 `bytes`（`Bytes` / `BytesMut`）手工编解码，避免宏派生序列化引入的拷贝与内存开销。
 
 ## 1. Packet 格式
 
@@ -35,7 +35,7 @@ Slipstream 采用大端序定长包头 + TLV（Type-Length-Value）帧结构，�
 
 ## 3. 与 QUIC（RFC 9000 / RFC 9002）的对照取舍
 
-| 特性维度 | QUIC (RFC 9000/9002) | Slipstream | 取舍原因 |
+| 特性维度 | QUIC (RFC 9000/9002) | Spate | 取舍原因 |
 | :--- | :--- | :--- | :--- |
 | 单调递增 PN | 支持，重传分配新 PN | 完全一致 | 保证 RTT 采样准确，避免 Karn 算法歧义 |
 | 基于 CID 的连接迁移 | 支持 | 完全一致 | 客户端切网/切端口时服务端自动更新 `peer_addr` |

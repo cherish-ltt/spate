@@ -233,3 +233,61 @@ async fn e2e_extreme_loss_30_50_70_integrity() {
         );
     }
 }
+
+#[tokio::test]
+async fn e2e_ooo_quota_overflow_retransmits_instead_of_truncating() {
+    const SIZE: usize = 512 * 1024;
+
+    let server_cfg = EndpointConfig {
+        rto: Duration::from_millis(80),
+        ack_delay: Duration::from_millis(2),
+        max_stream_ooo_bytes: 64 * 1024,
+        idle_timeout: Some(Duration::from_secs(2)),
+        log_migrations: false,
+        ..EndpointConfig::default()
+    };
+    let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg)
+        .await
+        .unwrap();
+    let server_addr = server.local_addr().unwrap();
+
+    let rng = Arc::new(Mutex::new(StdRng::seed_from_u64(0x0D3D_2201)));
+    let client_cfg = EndpointConfig {
+        rto: Duration::from_millis(80),
+        ack_delay: Duration::from_millis(2),
+        idle_timeout: Some(Duration::from_secs(2)),
+        outbound_filter: Some(Arc::new(move |_pkt, _addr| {
+            let mut guard = rng.lock().unwrap();
+            !guard.gen_bool(0.30)
+        })),
+        ..EndpointConfig::default()
+    };
+    let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg)
+        .await
+        .unwrap();
+
+    let payload = make_test_payload(0x0D3D_2201, SIZE);
+    let expected_sha = Sha256::digest(&payload).to_vec();
+
+    let server_task = tokio::spawn(async move {
+        let srv_conn = server.accept().await.unwrap();
+        let mut srv_stream = srv_conn.accept_stream().await.unwrap();
+        let mut received = Vec::with_capacity(SIZE);
+        srv_stream.read_to_end(&mut received).await.unwrap();
+        (server, srv_conn, received)
+    });
+
+    let client_conn = client.connect(server_addr, 0x0D3D_2201).await.unwrap();
+    let mut stream = client_conn.open_stream(1).await.unwrap();
+    stream.write_all(&payload).await.unwrap();
+    stream.shutdown().await.unwrap();
+    client_conn.flush().await.unwrap();
+
+    let (_server, _srv_conn, received) = tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .expect("transfer timed out")
+        .unwrap();
+
+    assert_eq!(received.len(), SIZE);
+    assert_eq!(Sha256::digest(&received).to_vec(), expected_sha);
+}

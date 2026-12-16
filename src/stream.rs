@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -80,18 +82,23 @@ impl StreamRecvBuffer {
     /// An empty `data` slice indicates FIN at `offset`.
     /// Returns the number of newly contiguous bytes appended to the ready queue.
     pub fn insert(&mut self, offset: u64, data: Bytes) -> usize {
+        self.insert_tracked(offset, data).0
+    }
+
+    /// Inserts a frame and reports whether out-of-order bytes were rejected due to the memory quota.
+    pub(crate) fn insert_tracked(&mut self, offset: u64, data: Bytes) -> (usize, bool) {
         if data.is_empty() {
             self.fin_offset = Some(match self.fin_offset {
                 Some(prev) => prev.min(offset),
                 None => offset,
             });
-            return 0;
+            return (0, false);
         }
 
         let end = offset.saturating_add(data.len() as u64);
         if end <= self.next_offset {
             // Fully duplicate old bytes.
-            return 0;
+            return (0, false);
         }
 
         // Trim any already-delivered prefix when partially overlapping `next_offset`.
@@ -107,10 +114,11 @@ impl StreamRecvBuffer {
             self.next_offset += delivered as u64;
             self.ready.push_back(adj_data);
             delivered += self.drain_contiguous();
-            return delivered;
+            return (delivered, false);
         }
 
         // Out-of-order chunk: store in BTreeMap within memory quota, keeping the longer slice on collision.
+        let mut dropped = false;
         match self.ooo_buffer.get_mut(&adj_offset) {
             Some(existing) if existing.len() >= adj_data.len() => {}
             Some(existing) => {
@@ -118,16 +126,20 @@ impl StreamRecvBuffer {
                 if self.ooo_bytes.saturating_add(delta) <= self.max_ooo_bytes {
                     *existing = adj_data;
                     self.ooo_bytes += delta;
+                } else {
+                    dropped = true;
                 }
             }
             None => {
                 if self.ooo_bytes.saturating_add(adj_data.len()) <= self.max_ooo_bytes {
                     self.ooo_bytes += adj_data.len();
                     self.ooo_buffer.insert(adj_offset, adj_data);
+                } else {
+                    dropped = true;
                 }
             }
         }
-        0
+        (0, dropped)
     }
 
     fn drain_contiguous(&mut self) -> usize {
@@ -168,7 +180,7 @@ pub struct Stream {
     write_tx: mpsc::Sender<StreamWriteCmd>,
     reserve_fut: Option<ReserveFuture>,
     write_slab: BytesMut,
-    max_chunk_size: usize,
+    effective_chunk_size: Arc<AtomicUsize>,
     shutdown_sent: bool,
 }
 
@@ -177,7 +189,10 @@ impl std::fmt::Debug for Stream {
         f.debug_struct("Stream")
             .field("stream_id", &self.stream_id)
             .field("read_buf_len", &self.read_buf.len())
-            .field("max_chunk_size", &self.max_chunk_size)
+            .field(
+                "max_chunk_size",
+                &self.effective_chunk_size.load(Ordering::Relaxed),
+            )
             .field("shutdown_sent", &self.shutdown_sent)
             .finish()
     }
@@ -197,9 +212,20 @@ impl Stream {
             write_tx,
             reserve_fut: None,
             write_slab: BytesMut::new(),
-            max_chunk_size: max_chunk_size.max(1),
+            effective_chunk_size: Arc::new(AtomicUsize::new(max_chunk_size.max(1))),
             shutdown_sent: false,
         }
+    }
+
+    pub(crate) fn with_shared_chunk_size(
+        stream_id: u64,
+        rx: mpsc::UnboundedReceiver<Bytes>,
+        write_tx: mpsc::Sender<StreamWriteCmd>,
+        effective_chunk_size: Arc<AtomicUsize>,
+    ) -> Self {
+        let mut stream = Self::new(stream_id, rx, write_tx, 1);
+        stream.effective_chunk_size = effective_chunk_size;
+        stream
     }
 
     fn alloc_write_chunk(write_slab: &mut BytesMut, src: &[u8]) -> Bytes {
@@ -305,9 +331,10 @@ impl AsyncWrite for Stream {
             return Poll::Ready(Ok(0));
         }
 
-        let chunk_len = buf.len().min(self.max_chunk_size);
-        let stream_id = self.stream_id;
         let this = self.get_mut();
+        let chunk_limit = this.effective_chunk_size.load(Ordering::Relaxed).max(1);
+        let chunk_len = buf.len().min(chunk_limit);
+        let stream_id = this.stream_id;
 
         if this.reserve_fut.is_none() {
             match this.write_tx.try_reserve() {

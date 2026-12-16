@@ -10,7 +10,7 @@ use tokio::net::{ToSocketAddrs, UdpSocket};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::connection::{Connection, spawn_client_connection, spawn_server_connection};
+use crate::connection::{Connection, spawn_connection};
 use crate::protocol::{MAX_DATAGRAM_SIZE, Packet};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 2048;
@@ -84,7 +84,8 @@ impl Default for EndpointConfig {
 impl EndpointConfig {
     /// Validates configuration invariants before binding a socket.
     pub fn validate(&self) -> io::Result<()> {
-        if self.max_chunk_size == 0 || self.max_chunk_size + PACKET_OVERHEAD_BYTES > MAX_DATAGRAM_SIZE
+        if self.max_chunk_size == 0
+            || self.max_chunk_size + PACKET_OVERHEAD_BYTES > MAX_DATAGRAM_SIZE
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -94,39 +95,32 @@ impl EndpointConfig {
                 ),
             ));
         }
-        if self.min_cwnd == 0 || self.max_cwnd < self.min_cwnd {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cwnd bounds require 0 < min_cwnd <= max_cwnd",
-            ));
-        }
-        if self.rto.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "rto must be greater than zero",
-            ));
-        }
-        if self.ack_batch_threshold == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "ack_batch_threshold must be greater than zero",
-            ));
-        }
-        if self.max_connections == 0
-            || self.max_concurrent_streams == 0
-            || self.max_stream_ooo_bytes == 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "connection, stream, and OOO memory limits must be greater than zero",
-            ));
-        }
-        if self.idle_timeout.is_some_and(|d| d.is_zero()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "idle_timeout must be greater than zero when enabled",
-            ));
-        }
+        let check = |ok: bool, msg: &'static str| {
+            if ok {
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
+            }
+        };
+        check(
+            self.min_cwnd > 0 && self.max_cwnd >= self.min_cwnd,
+            "cwnd bounds require 0 < min_cwnd <= max_cwnd",
+        )?;
+        check(!self.rto.is_zero(), "rto must be greater than zero")?;
+        check(
+            self.ack_batch_threshold > 0,
+            "ack_batch_threshold must be greater than zero",
+        )?;
+        check(
+            self.max_connections > 0
+                && self.max_concurrent_streams > 0
+                && self.max_stream_ooo_bytes > 0,
+            "connection, stream, and OOO memory limits must be greater than zero",
+        )?;
+        check(
+            !self.idle_timeout.is_some_and(|d| d.is_zero()),
+            "idle_timeout must be greater than zero when enabled",
+        )?;
         Ok(())
     }
 }
@@ -197,17 +191,16 @@ impl Endpoint {
 
     /// Creates an outbound [`Connection`] associated with `cid` targeting `addr`.
     pub async fn connect(&self, addr: SocketAddr, cid: u64) -> io::Result<Connection> {
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(DemuxCmd::RegisterClient {
                 cid,
                 peer_addr: addr,
-                reply: reply_tx,
+                reply,
             })
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "endpoint closed"))?;
-        reply_rx
-            .await
+        rx.await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "demux task stopped"))?
     }
 
@@ -219,14 +212,9 @@ impl Endpoint {
 
     /// Gracefully stops the endpoint's UDP demultiplexer loop.
     pub async fn close(&self) {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .cmd_tx
-            .send(DemuxCmd::Shutdown { reply: reply_tx })
-            .await
-            .is_ok()
-        {
-            let _ = reply_rx.await;
+        let (reply, rx) = oneshot::channel();
+        if self.cmd_tx.send(DemuxCmd::Shutdown { reply }).await.is_ok() {
+            let _ = rx.await;
         }
     }
 }
@@ -243,35 +231,33 @@ fn dispatch_datagram(
         return false;
     };
     let cid = pkt.header.cid;
-
     let pkt = if let Some(tx) = routes.get(&cid) {
         match tx.try_send((src_addr, pkt)) {
-            Ok(()) => return false,
-            Err(mpsc::error::TrySendError::Full(_)) => return false,
-            Err(mpsc::error::TrySendError::Closed((_, returned_pkt))) => {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return false,
+            Err(mpsc::error::TrySendError::Closed((_, returned))) => {
                 routes.remove(&cid);
-                returned_pkt
+                returned
             }
         }
     } else {
         pkt
     };
-
     if routes.len() >= config.max_connections {
         routes.retain(|_, tx| !tx.is_closed());
         if routes.len() >= config.max_connections {
             return false;
         }
     }
-
     let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
-    let conn = spawn_server_connection(
+    let conn = spawn_connection(
         cid,
         socket.clone(),
         src_addr,
         pkt_rx,
         pkt_tx.clone(),
         config.clone(),
+        true,
+        false,
     );
     let _ = pkt_tx.try_send((src_addr, pkt));
     routes.insert(cid, pkt_tx);
@@ -284,16 +270,13 @@ async fn recv_datagram(
     slab: &mut BytesMut,
     connected_peer: Option<SocketAddr>,
 ) -> io::Result<SocketAddr> {
-    match connected_peer {
+    Ok(match connected_peer {
         Some(peer) => {
             socket.recv_buf(slab).await?;
-            Ok(peer)
+            peer
         }
-        None => {
-            let (_, src_addr) = socket.recv_buf_from(slab).await?;
-            Ok(src_addr)
-        }
-    }
+        None => socket.recv_buf_from(slab).await?.1,
+    })
 }
 
 fn try_recv_datagram(
@@ -301,16 +284,13 @@ fn try_recv_datagram(
     slab: &mut BytesMut,
     connected_peer: Option<SocketAddr>,
 ) -> io::Result<SocketAddr> {
-    match connected_peer {
+    Ok(match connected_peer {
         Some(peer) => {
             socket.try_recv_buf(slab)?;
-            Ok(peer)
+            peer
         }
-        None => {
-            let (_, src_addr) = socket.try_recv_buf_from(slab)?;
-            Ok(src_addr)
-        }
-    }
+        None => socket.try_recv_buf_from(slab)?.1,
+    })
 }
 
 async fn run_demux(
@@ -329,64 +309,37 @@ async fn run_demux(
         if slab.capacity() < MAX_DATAGRAM_SIZE {
             slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
         }
-
         tokio::select! {
             recv_res = recv_datagram(&socket, &mut slab, connected_peer) => {
-                let Ok(src_addr) = recv_res else {
-                    break;
-                };
-                let datagram = slab.split().freeze();
-                if dispatch_datagram(src_addr, datagram, &mut routes, &socket, &accept_tx, &config) {
-                    has_accepted_inbound = true;
-                }
-
-                for _ in 0..63 {
+                let Ok(mut src_addr) = recv_res else { break; };
+                for i in 0..64 {
+                    let datagram = slab.split().freeze();
+                    has_accepted_inbound |= dispatch_datagram(src_addr, datagram, &mut routes, &socket, &accept_tx, &config);
+                    if i == 63 { break; }
                     if slab.capacity() < MAX_DATAGRAM_SIZE {
                         slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
                     }
                     match try_recv_datagram(&socket, &mut slab, connected_peer) {
-                        Ok(addr) => {
-                            let datagram = slab.split().freeze();
-                            if dispatch_datagram(addr, datagram, &mut routes, &socket, &accept_tx, &config) {
-                                has_accepted_inbound = true;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Ok(addr) => src_addr = addr,
                         Err(_) => break,
                     }
                 }
             }
 
             maybe_cmd = cmd_rx.recv() => {
-                let Some(cmd) = maybe_cmd else {
-                    break;
-                };
+                let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
                     DemuxCmd::RegisterClient { cid, peer_addr, reply } => {
                         if routes.get(&cid).is_some_and(|tx| !tx.is_closed()) {
-                            let _ = reply.send(Err(io::Error::new(
-                                io::ErrorKind::AlreadyExists,
-                                format!("CID {cid} already registered on endpoint"),
-                            )));
+                            let _ = reply.send(Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("CID {cid} already registered on endpoint"))));
                             continue;
                         }
-                        if !has_accepted_inbound
-                            && routes.is_empty()
-                            && socket.connect(peer_addr).await.is_ok()
-                        {
+                        if !has_accepted_inbound && routes.is_empty() && socket.connect(peer_addr).await.is_ok() {
                             connected_peer = Some(peer_addr);
                         }
                         let is_connected = connected_peer == Some(peer_addr);
                         let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
-                        let conn = spawn_client_connection(
-                            cid,
-                            socket.clone(),
-                            peer_addr,
-                            pkt_rx,
-                            pkt_tx.clone(),
-                            config.clone(),
-                            is_connected,
-                        );
+                        let conn = spawn_connection(cid, socket.clone(), peer_addr, pkt_rx, pkt_tx.clone(), config.clone(), false, is_connected);
                         routes.insert(cid, pkt_tx);
                         let _ = reply.send(Ok(conn));
                     }
@@ -523,7 +476,10 @@ mod tests {
             },
         ];
         for cfg in invalid_cases {
-            assert_eq!(cfg.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                cfg.validate().unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
         }
 
         // Server allows at most 1 active connection

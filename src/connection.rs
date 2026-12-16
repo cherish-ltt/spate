@@ -17,12 +17,17 @@ use crate::stream::{Stream, StreamRecvBuffer, StreamWriteCmd};
 
 const MAX_ACK_PNS_PER_FRAME: usize = 128;
 const WRITE_CHANNEL_CAPACITY: usize = 512;
-const PMTU_PROBE_CANDIDATES: [usize; 2] = [4096, 8960];
+const PMTU_MAX_CANDIDATE: usize = 8960;
+const PMTU_PROBE_CANDIDATES: [usize; 2] = [4096, PMTU_MAX_CANDIDATE];
 const PMTU_WARMUP_ACKS: u64 = 32;
 const PMTU_MAX_PROBE_ATTEMPTS: u8 = 8;
 
+fn broken_pipe(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, msg)
+}
+
 /// Pure deterministic reliability, congestion-window, and ACK state machine.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ReliabilityState {
     next_pn: u64,
     pub inflight_packets: BTreeMap<u64, (Instant, Vec<Frame>)>,
@@ -52,71 +57,52 @@ impl ReliabilityState {
     ) -> Self {
         let min_cwnd = min_cwnd.max(1);
         let max_cwnd = max_cwnd.max(min_cwnd);
-        let cwnd = initial_cwnd.clamp(min_cwnd, max_cwnd);
         Self {
             next_pn: 1,
-            inflight_packets: BTreeMap::new(),
-            pending_acks: BTreeSet::new(),
-            largest_received_pn: 0,
-            largest_acked_pn: 0,
-            recovery_end_pn: 0,
-            cwnd,
+            cwnd: initial_cwnd.clamp(min_cwnd, max_cwnd),
             min_cwnd,
             max_cwnd,
             fast_loss_threshold,
-            srtt: None,
-            latest_rtt: None,
-            min_rtt: None,
-            rttvar: Duration::ZERO,
-            pto_backoff: 0,
             recent_acks: VecDeque::with_capacity(64),
+            ..Self::default()
         }
     }
 
-    /// Allocates a strictly monotonically increasing packet number (never reused).
     pub fn alloc_pn(&mut self) -> u64 {
         let pn = self.next_pn;
         self.next_pn += 1;
         pn
     }
-
-    /// Returns the current congestion window (in packets).
     pub fn cwnd(&self) -> usize {
         self.cwnd
     }
-
-    /// Returns the number of currently unacknowledged ack-eliciting packets.
     pub fn inflight_len(&self) -> usize {
         self.inflight_packets.len()
     }
-
-    /// Returns `true` if the congestion window allows sending another ack-eliciting packet.
     pub fn can_send(&self) -> bool {
         self.inflight_packets.len() < self.cwnd
     }
-
-    /// Returns `true` if there are unacknowledged received packet numbers waiting to be sent.
     pub fn has_pending_acks(&self) -> bool {
         !self.pending_acks.is_empty()
     }
-
-    /// Returns the number of queued received packet numbers pending acknowledgment.
     pub fn pending_ack_count(&self) -> usize {
         self.pending_acks.len()
     }
 
     /// Records a sent packet into `inflight_packets` if and only if it carries at least one `Frame::Stream`.
     pub fn on_packet_sent(&mut self, pn: u64, now: Instant, frames: Vec<Frame>) {
-        let has_stream = frames.iter().any(|f| matches!(f, Frame::Stream { .. }));
-        if has_stream {
+        if frames.iter().any(|f| matches!(f, Frame::Stream { .. })) {
             self.inflight_packets.insert(pn, (now, frames));
         }
     }
 
     /// Records receipt of an ack-eliciting packet number and returns `true` if a gap or reordering was detected.
     pub fn on_ack_eliciting_received(&mut self, pn: u64) -> bool {
-        let is_ooo_or_gap = (self.largest_received_pn == 0 && pn > 1)
-            || (self.largest_received_pn > 0 && pn != self.largest_received_pn + 1);
+        let is_ooo_or_gap = if self.largest_received_pn == 0 {
+            pn > 1
+        } else {
+            pn != self.largest_received_pn + 1
+        };
         self.pending_acks.insert(pn);
         if self.recent_acks.back() != Some(&pn) {
             if self.recent_acks.len() == 64 {
@@ -124,9 +110,7 @@ impl ReliabilityState {
             }
             self.recent_acks.push_back(pn);
         }
-        if pn > self.largest_received_pn {
-            self.largest_received_pn = pn;
-        }
+        self.largest_received_pn = self.largest_received_pn.max(pn);
         is_ooo_or_gap
     }
 
@@ -139,14 +123,12 @@ impl ReliabilityState {
                 self.rttvar = sample / 2;
             }
             Some(srtt) => {
-                let abs_diff = srtt.abs_diff(sample);
-                self.rttvar = (self.rttvar.saturating_mul(3) + abs_diff) / 4;
+                self.rttvar = (self.rttvar.saturating_mul(3) + srtt.abs_diff(sample)) / 4;
                 self.srtt = Some((srtt.saturating_mul(7) + sample) / 8);
             }
         }
     }
 
-    /// Returns the smoothed RTT estimate if at least one RTT sample has been observed.
     pub fn srtt(&self) -> Option<Duration> {
         self.srtt
     }
@@ -159,8 +141,10 @@ impl ReliabilityState {
         let rto = srtt
             .saturating_add(self.rttvar.saturating_mul(4))
             .saturating_add(Duration::from_millis(5));
-        let floor = Duration::from_millis(10).min(configured_rto);
-        rto.clamp(floor, configured_rto)
+        rto.clamp(
+            Duration::from_millis(10).min(configured_rto),
+            configured_rto,
+        )
     }
 
     /// Drains up to `max_pns` packet numbers into a [`Frame::Ack`], or returns `None` if empty.
@@ -190,7 +174,6 @@ impl ReliabilityState {
         else {
             return None;
         };
-
         let pad_limit = max_pns.min(16);
         if acked_pns.len() < pad_limit
             && self.pending_acks.is_empty()
@@ -209,7 +192,6 @@ impl ReliabilityState {
                 acked_pns.sort_unstable();
             }
         }
-
         Some(Frame::Ack {
             largest_acked,
             acked_pns,
@@ -225,49 +207,8 @@ impl ReliabilityState {
         acked_pns: &[u64],
         now: Instant,
     ) -> Vec<Packet> {
-        if largest_acked > self.largest_acked_pn {
-            self.largest_acked_pn = largest_acked;
-        }
-
-        let mut newly_acked = 0usize;
-        if let Some((sent_at, _)) = self.inflight_packets.remove(&largest_acked) {
-            self.update_rtt(now.saturating_duration_since(sent_at));
-            newly_acked += 1;
-        }
-        for &pn in acked_pns {
-            if self.inflight_packets.remove(&pn).is_some() {
-                newly_acked += 1;
-            }
-        }
-
-        if newly_acked > 0 && self.cwnd < self.max_cwnd {
-            self.cwnd = (self.cwnd + newly_acked).min(self.max_cwnd);
-        }
-
-        let Some(threshold) = self.fast_loss_threshold else {
-            return Vec::new();
-        };
-
-        if self
-            .inflight_packets
-            .first_key_value()
-            .is_none_or(|(&pn, _)| pn.saturating_add(threshold) > self.largest_acked_pn)
-        {
-            return Vec::new();
-        }
-
-        let lost_pns: Vec<u64> = self
-            .inflight_packets
-            .keys()
-            .copied()
-            .filter(|&pn| pn.saturating_add(threshold) <= self.largest_acked_pn)
-            .collect();
-
-        if lost_pns.is_empty() {
-            return Vec::new();
-        }
-
-        self.retransmit_pns(cid, &lost_pns, now)
+        self.on_ack_inner(cid, largest_acked, acked_pns, now, false)
+            .0
     }
 
     pub(crate) fn on_ack_received_fast(
@@ -277,10 +218,20 @@ impl ReliabilityState {
         acked_pns: &[u64],
         now: Instant,
     ) -> (Vec<Packet>, usize) {
+        self.on_ack_inner(cid, largest_acked, acked_pns, now, true)
+    }
+
+    fn on_ack_inner(
+        &mut self,
+        cid: u64,
+        largest_acked: u64,
+        acked_pns: &[u64],
+        now: Instant,
+        adaptive: bool,
+    ) -> (Vec<Packet>, usize) {
         if largest_acked > self.largest_acked_pn {
             self.largest_acked_pn = largest_acked;
         }
-
         let mut newly_acked = 0usize;
         if let Some((sent_at, _)) = self.inflight_packets.remove(&largest_acked) {
             self.update_rtt(now.saturating_duration_since(sent_at));
@@ -291,66 +242,67 @@ impl ReliabilityState {
                 newly_acked += 1;
             }
         }
-
         if newly_acked > 0 {
-            self.pto_backoff = 0;
+            if adaptive {
+                self.pto_backoff = 0;
+            }
             if self.cwnd < self.max_cwnd {
-                let growth = if self.is_congested() {
-                    newly_acked
-                } else {
+                let growth = if adaptive && !self.is_congested() {
                     newly_acked * 2
+                } else {
+                    newly_acked
                 };
                 self.cwnd = (self.cwnd + growth).min(self.max_cwnd);
             }
         }
-
-        let loss_delay = self.srtt.map(|srtt| {
-            let max_rtt = srtt.max(self.latest_rtt.unwrap_or(srtt));
-            (max_rtt + max_rtt / 8).max(Duration::from_millis(1))
-        });
-
-        let Some((&first_pn, &(first_sent_at, _))) = self.inflight_packets.first_key_value()
-        else {
+        let loss_delay = adaptive
+            .then(|| {
+                self.srtt.map(|srtt| {
+                    let max_rtt = srtt.max(self.latest_rtt.unwrap_or(srtt));
+                    (max_rtt + max_rtt / 8).max(Duration::from_millis(1))
+                })
+            })
+            .flatten();
+        let Some((&first_pn, &(first_sent_at, _))) = self.inflight_packets.first_key_value() else {
             return (Vec::new(), newly_acked);
         };
         let fast_triggered = self
             .fast_loss_threshold
             .is_some_and(|t| first_pn.saturating_add(t) <= self.largest_acked_pn);
-        let time_triggered = first_pn < self.largest_acked_pn
-            && loss_delay
-                .is_some_and(|d| now.saturating_duration_since(first_sent_at) >= d);
+        let time_triggered = adaptive
+            && first_pn < self.largest_acked_pn
+            && loss_delay.is_some_and(|d| now.saturating_duration_since(first_sent_at) >= d);
         if !fast_triggered && !time_triggered {
             return (Vec::new(), newly_acked);
         }
-
         let lost_pns: Vec<u64> = self
             .inflight_packets
             .iter()
             .filter(|&(pn, (sent_at, _))| {
                 self.fast_loss_threshold
                     .is_some_and(|t| pn.saturating_add(t) <= self.largest_acked_pn)
-                    || (*pn < self.largest_acked_pn
-                        && loss_delay
-                            .is_some_and(|d| now.saturating_duration_since(*sent_at) >= d))
+                    || (adaptive
+                        && *pn < self.largest_acked_pn
+                        && loss_delay.is_some_and(|d| now.saturating_duration_since(*sent_at) >= d))
             })
             .map(|(&pn, _)| pn)
             .collect();
-
         if lost_pns.is_empty() {
             return (Vec::new(), newly_acked);
         }
-
         (
-            self.retransmit_pns_adaptive(cid, &lost_pns, now, false),
+            self.retransmit_pns_inner(cid, &lost_pns, now, adaptive, false),
             newly_acked,
         )
     }
 
     fn is_congested(&self) -> bool {
-        let (Some(srtt), Some(min_rtt)) = (self.srtt, self.min_rtt) else {
-            return false;
-        };
-        srtt > min_rtt.saturating_mul(2) + Duration::from_millis(2)
+        match (self.srtt, self.min_rtt) {
+            (Some(srtt), Some(min_rtt)) => {
+                srtt > min_rtt.saturating_mul(2) + Duration::from_millis(2)
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn earliest_inflight_sent_at(&self) -> Option<Instant> {
@@ -362,20 +314,32 @@ impl ReliabilityState {
     pub(crate) fn pto_timeout(&self, configured_rto: Duration) -> Duration {
         if let Some(srtt) = self.srtt {
             let base = srtt
-                .saturating_add(self.rttvar.saturating_mul(4).max(Duration::from_micros(500)))
+                .saturating_add(
+                    self.rttvar
+                        .saturating_mul(4)
+                        .max(Duration::from_micros(500)),
+                )
                 .saturating_add(Duration::from_micros(500));
-            let max_shift = if self.is_congested() { 6 } else { 2 };
-            let shift = self.pto_backoff.min(max_shift);
-            let backed = base.saturating_mul(1u32 << shift);
+            let shift = self
+                .pto_backoff
+                .min(if self.is_congested() { 6 } else { 2 });
             let floor = Duration::from_millis(1).min(configured_rto);
-            backed.clamp(floor, configured_rto)
+            base.saturating_mul(1u32 << shift)
+                .clamp(floor, configured_rto)
         } else {
-            let shift = self.pto_backoff.min(4);
             configured_rto
                 .min(Duration::from_millis(15))
-                .saturating_mul(1u32 << shift)
+                .saturating_mul(1u32 << self.pto_backoff.min(4))
                 .min(configured_rto)
         }
+    }
+
+    fn collect_expired_pns(&self, now: Instant, timeout: Duration) -> Vec<u64> {
+        self.inflight_packets
+            .iter()
+            .filter(|(_, (sent_at, _))| now.saturating_duration_since(*sent_at) >= timeout)
+            .map(|(&pn, _)| pn)
+            .collect()
     }
 
     pub(crate) fn collect_pto_retransmissions(
@@ -384,36 +348,25 @@ impl ReliabilityState {
         now: Instant,
         pto: Duration,
     ) -> Vec<Packet> {
-        let expired_pns: Vec<u64> = self
-            .inflight_packets
-            .iter()
-            .filter_map(|(&pn, (sent_at, _))| {
-                if now.saturating_duration_since(*sent_at) >= pto {
-                    Some(pn)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if expired_pns.is_empty() {
+        let expired = self.collect_expired_pns(now, pto);
+        if expired.is_empty() {
             return Vec::new();
         }
-
-        let duplicate_tail = !self.is_congested() && self.pto_backoff >= 1 && expired_pns.len() <= 2;
+        let duplicate_tail = !self.is_congested() && self.pto_backoff >= 1 && expired.len() <= 2;
         self.pto_backoff = self.pto_backoff.saturating_add(1).min(6);
-        let mut packets = self.retransmit_pns_adaptive(cid, &expired_pns, now, true);
+        let mut packets = self.retransmit_pns_inner(cid, &expired, now, true, true);
         if duplicate_tail {
-            let mut duplicates = Vec::with_capacity(packets.len());
-            for pkt in &packets {
-                let new_pn = self.alloc_pn();
-                self.inflight_packets
-                    .insert(new_pn, (now, pkt.frames.clone()));
-                duplicates.push(Packet {
-                    header: PacketHeader { cid, pn: new_pn },
-                    frames: pkt.frames.clone(),
-                });
-            }
+            let duplicates: Vec<Packet> = packets
+                .iter()
+                .map(|pkt| {
+                    let pn = self.alloc_pn();
+                    self.inflight_packets.insert(pn, (now, pkt.frames.clone()));
+                    Packet {
+                        header: PacketHeader { cid, pn },
+                        frames: pkt.frames.clone(),
+                    }
+                })
+                .collect();
             packets.extend(duplicates);
         }
         packets
@@ -427,78 +380,29 @@ impl ReliabilityState {
         now: Instant,
         rto: Duration,
     ) -> Vec<Packet> {
-        let expired_pns: Vec<u64> = self
-            .inflight_packets
-            .iter()
-            .filter_map(|(&pn, (sent_at, _))| {
-                if now.saturating_duration_since(*sent_at) >= rto {
-                    Some(pn)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if expired_pns.is_empty() {
-            return Vec::new();
+        let expired = self.collect_expired_pns(now, rto);
+        if expired.is_empty() {
+            Vec::new()
+        } else {
+            self.retransmit_pns_inner(cid, &expired, now, false, false)
         }
-
-        self.retransmit_pns(cid, &expired_pns, now)
     }
 
-    fn retransmit_pns(&mut self, cid: u64, lost_pns: &[u64], now: Instant) -> Vec<Packet> {
-        let mut packets = Vec::with_capacity(lost_pns.len());
-        let mut entered_recovery = false;
-
-        for &old_pn in lost_pns {
-            let Some((_, frames)) = self.inflight_packets.remove(&old_pn) else {
-                continue;
-            };
-            if old_pn > self.recovery_end_pn {
-                entered_recovery = true;
-            }
-            let stream_frames: Vec<Frame> = frames
-                .into_iter()
-                .filter(|f| matches!(f, Frame::Stream { .. }))
-                .collect();
-            if stream_frames.is_empty() {
-                continue;
-            }
-
-            let new_pn = self.alloc_pn();
-            self.inflight_packets
-                .insert(new_pn, (now, stream_frames.clone()));
-            packets.push(Packet {
-                header: PacketHeader { cid, pn: new_pn },
-                frames: stream_frames,
-            });
-        }
-
-        if entered_recovery {
-            self.cwnd = (self.cwnd / 2).max(self.min_cwnd);
-            self.recovery_end_pn = self.next_pn.saturating_sub(1);
-        }
-
-        packets
-    }
-
-    fn retransmit_pns_adaptive(
+    fn retransmit_pns_inner(
         &mut self,
         cid: u64,
         lost_pns: &[u64],
         now: Instant,
+        adaptive: bool,
         is_pto: bool,
     ) -> Vec<Packet> {
         let mut packets = Vec::with_capacity(lost_pns.len());
         let mut entered_recovery = false;
-
         for &old_pn in lost_pns {
             let Some((_, frames)) = self.inflight_packets.remove(&old_pn) else {
                 continue;
             };
-            if old_pn > self.recovery_end_pn {
-                entered_recovery = true;
-            }
+            entered_recovery |= old_pn > self.recovery_end_pn;
             let stream_frames: Vec<Frame> = frames
                 .into_iter()
                 .filter(|f| matches!(f, Frame::Stream { .. }))
@@ -506,7 +410,6 @@ impl ReliabilityState {
             if stream_frames.is_empty() {
                 continue;
             }
-
             let new_pn = self.alloc_pn();
             self.inflight_packets
                 .insert(new_pn, (now, stream_frames.clone()));
@@ -515,16 +418,14 @@ impl ReliabilityState {
                 frames: stream_frames,
             });
         }
-
-        if entered_recovery && !is_pto {
-            if self.is_congested() {
-                self.cwnd = (self.cwnd / 2).max(self.min_cwnd);
+        if entered_recovery && !(adaptive && is_pto) {
+            self.cwnd = if adaptive && !self.is_congested() {
+                (self.cwnd * 3 / 4).max((self.max_cwnd / 2).max(self.min_cwnd))
             } else {
-                self.cwnd = (self.cwnd * 3 / 4).max((self.max_cwnd / 2).max(self.min_cwnd));
-            }
+                (self.cwnd / 2).max(self.min_cwnd)
+            };
             self.recovery_end_pn = self.next_pn.saturating_sub(1);
         }
-
         packets
     }
 }
@@ -603,7 +504,7 @@ enum ConnCmd {
     Close {
         error_code: u16,
         reason: Bytes,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<io::Result<()>>,
     },
 }
 
@@ -648,42 +549,38 @@ impl Connection {
         *self.inner.peer_addr_rx.borrow()
     }
 
-    /// Opens a new bidirectional stream with the given `stream_id`.
-    pub async fn open_stream(&self, stream_id: u64) -> io::Result<Stream> {
-        let (reply_tx, reply_rx) = oneshot::channel();
+    async fn request<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<io::Result<T>>) -> ConnCmd,
+    ) -> io::Result<T> {
+        let (tx, rx) = oneshot::channel();
         self.inner
             .cmd_tx
-            .send(ConnCmd::OpenStream {
-                stream_id,
-                reply: reply_tx,
-            })
+            .send(build(tx))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection closed"))?;
-        reply_rx
+            .map_err(|_| broken_pipe("connection closed"))?;
+        rx.await
+            .map_err(|_| broken_pipe("connection actor stopped"))?
+    }
+
+    /// Opens a new bidirectional stream with the given `stream_id`.
+    pub async fn open_stream(&self, stream_id: u64) -> io::Result<Stream> {
+        self.request(|reply| ConnCmd::OpenStream { stream_id, reply })
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection actor stopped"))?
     }
 
     /// Accepts the next incoming peer-initiated stream, or returns `None` when the connection closes.
     pub async fn accept_stream(&self) -> Option<Stream> {
-        let mut rx = self.inner.accept_stream_rx.lock().await;
-        rx.recv().await
+        self.inner.accept_stream_rx.lock().await.recv().await
     }
 
     /// Switches the client's local UDP socket to `new_socket` while keeping the same `CID`.
     pub async fn migrate_socket(&self, new_socket: UdpSocket) -> io::Result<()> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.inner
-            .cmd_tx
-            .send(ConnCmd::MigrateSocket {
-                new_socket: Arc::new(new_socket),
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection closed"))?;
-        reply_rx
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection actor stopped"))?
+        self.request(|reply| ConnCmd::MigrateSocket {
+            new_socket: Arc::new(new_socket),
+            reply,
+        })
+        .await
     }
 
     /// Binds a new local UDP socket at `bind_addr` and migrates this connection to it.
@@ -696,15 +593,7 @@ impl Connection {
 
     /// Waits until all queued outbound stream data and finishes have been acknowledged by the peer.
     pub async fn flush(&self) -> io::Result<()> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.inner
-            .cmd_tx
-            .send(ConnCmd::Flush { reply: reply_tx })
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection closed"))?;
-        reply_rx
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection actor stopped"))?
+        self.request(|reply| ConnCmd::Flush { reply }).await
     }
 
     /// Returns a lock-free snapshot of real-time connection metrics.
@@ -719,66 +608,18 @@ impl Connection {
 
     /// Gracefully closes the connection by sending a `ConnectionClose` frame to the peer.
     pub async fn close(&self, error_code: u16, reason: impl Into<Bytes>) -> io::Result<()> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .inner
-            .cmd_tx
-            .send(ConnCmd::Close {
+        let _ = self
+            .request(|reply| ConnCmd::Close {
                 error_code,
                 reason: reason.into(),
-                reply: reply_tx,
+                reply,
             })
-            .await
-            .is_ok()
-        {
-            let _ = reply_rx.await;
-        }
+            .await;
         Ok(())
     }
 }
 
-pub(crate) fn spawn_client_connection(
-    cid: u64,
-    socket: Arc<UdpSocket>,
-    peer_addr: SocketAddr,
-    pkt_rx: mpsc::Receiver<(SocketAddr, Packet)>,
-    pkt_tx_self: mpsc::Sender<(SocketAddr, Packet)>,
-    config: EndpointConfig,
-    is_connected: bool,
-) -> Connection {
-    spawn_connection_actor(
-        cid,
-        socket,
-        peer_addr,
-        pkt_rx,
-        pkt_tx_self,
-        config,
-        false,
-        is_connected,
-    )
-}
-
-pub(crate) fn spawn_server_connection(
-    cid: u64,
-    socket: Arc<UdpSocket>,
-    peer_addr: SocketAddr,
-    pkt_rx: mpsc::Receiver<(SocketAddr, Packet)>,
-    pkt_tx_self: mpsc::Sender<(SocketAddr, Packet)>,
-    config: EndpointConfig,
-) -> Connection {
-    spawn_connection_actor(
-        cid,
-        socket,
-        peer_addr,
-        pkt_rx,
-        pkt_tx_self,
-        config,
-        true,
-        false,
-    )
-}
-
-fn spawn_connection_actor(
+pub(crate) fn spawn_connection(
     cid: u64,
     socket: Arc<UdpSocket>,
     peer_addr: SocketAddr,
@@ -794,7 +635,6 @@ fn spawn_connection_actor(
     let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
     let metrics = Arc::new(ConnectionMetrics::default());
     metrics.cwnd.store(config.initial_cwnd, Ordering::Relaxed);
-
     let actor = ConnectionActor {
         cid,
         socket,
@@ -824,13 +664,12 @@ fn spawn_connection_actor(
         pmtu_stage: 0,
         pmtu_probe: None,
         pmtu_attempts: 0,
-        pmtu_done: config.max_chunk_size >= PMTU_PROBE_CANDIDATES[PMTU_PROBE_CANDIDATES.len() - 1],
+        pmtu_done: config.max_chunk_size >= PMTU_MAX_CANDIDATE,
         pending_write_cmds: VecDeque::new(),
         config,
         is_server,
         is_connected,
     };
-
     let actor_handle = tokio::spawn(actor.run());
     Connection {
         inner: Arc::new(ConnectionInner {
@@ -889,7 +728,6 @@ impl ConnectionActor {
         let ack_timer = time::sleep(ack_delay);
         tokio::pin!(ack_timer);
         let mut ack_timer_armed = false;
-
         let loss_timer = time::sleep(Duration::from_secs(3600));
         tokio::pin!(loss_timer);
         let mut armed_loss_deadline: Option<Instant> = None;
@@ -897,7 +735,10 @@ impl ConnectionActor {
         loop {
             let mut drained_pending = false;
             while !self.pending_write_cmds.is_empty() && self.reliability.can_send() {
-                let cmd = self.pending_write_cmds.pop_front().expect("checked non-empty");
+                let cmd = self
+                    .pending_write_cmds
+                    .pop_front()
+                    .expect("checked non-empty");
                 self.send_stream_cmd(cmd, Instant::now()).await;
                 drained_pending = true;
             }
@@ -918,27 +759,18 @@ impl ConnectionActor {
                 .earliest_inflight_sent_at()
                 .map(|sent_at| sent_at + self.reliability.pto_timeout(self.config.rto));
             let idle_deadline = self.config.idle_timeout.map(|t| self.last_activity + t);
-            let next_deadline = match (pto_deadline, idle_deadline) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            match next_deadline {
-                Some(deadline) => {
-                    let should_reset = match armed_loss_deadline {
-                        None => true,
-                        Some(armed) => {
-                            armed.saturating_duration_since(deadline) > Duration::from_micros(100)
-                        }
-                    };
-                    if should_reset {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        loss_timer.as_mut().reset(time::Instant::now() + rem);
-                        armed_loss_deadline = Some(deadline);
-                    }
+            let next_deadline = pto_deadline.into_iter().chain(idle_deadline).min();
+            if let Some(deadline) = next_deadline {
+                let should_reset = armed_loss_deadline.is_none_or(|armed| {
+                    armed.saturating_duration_since(deadline) > Duration::from_micros(100)
+                });
+                if should_reset {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    loss_timer.as_mut().reset(time::Instant::now() + rem);
+                    armed_loss_deadline = Some(deadline);
                 }
-                None => {
-                    armed_loss_deadline = None;
-                }
+            } else {
+                armed_loss_deadline = None;
             }
             let loss_timer_armed = armed_loss_deadline.is_some();
 
@@ -946,41 +778,18 @@ impl ConnectionActor {
                 biased;
 
                 maybe_pkt = self.pkt_rx.recv() => {
-                    let Some((src_addr, pkt)) = maybe_pkt else {
-                        break;
-                    };
+                    let Some((src_addr, pkt)) = maybe_pkt else { break; };
                     let mut eof_streams = Vec::new();
                     let mut saw_ooo = false;
                     let mut peer_closed = false;
                     let now = Instant::now();
-
-                    let (ooo, closed) = self
-                        .handle_incoming_packet(src_addr, pkt, &mut eof_streams, now)
-                        .await;
-                    saw_ooo |= ooo;
-                    peer_closed |= closed;
-
-                    if !peer_closed {
-                        for _ in 0..63 {
-                            match self.pkt_rx.try_recv() {
-                                Ok((src_addr, pkt)) => {
-                                    let (ooo, closed) = self
-                                        .handle_incoming_packet(
-                                            src_addr,
-                                            pkt,
-                                            &mut eof_streams,
-                                            now,
-                                        )
-                                        .await;
-                                    saw_ooo |= ooo;
-                                    peer_closed |= closed;
-                                    if peer_closed {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
+                    let mut pending = Some((src_addr, pkt));
+                    for i in 0..64 {
+                        let Some((addr, pkt)) = pending.take().or_else(|| self.pkt_rx.try_recv().ok()) else { break; };
+                        let (ooo, closed) = self.handle_incoming_packet(addr, pkt, &mut eof_streams, now).await;
+                        saw_ooo |= ooo;
+                        peer_closed |= closed;
+                        if peer_closed || i == 63 { break; }
                     }
                     let has_ooo = self.streams.values().any(|s| s.recv_buf.ooo_bytes() > 0);
                     if !peer_closed
@@ -992,9 +801,7 @@ impl ConnectionActor {
                         self.flush_pending_acks(now).await;
                         ack_timer_armed = false;
                     }
-                    for sid in eof_streams {
-                        self.retire_if_done(sid);
-                    }
+                    for sid in eof_streams { self.retire_if_done(sid); }
                     self.sync_reliability_metrics();
                     self.maybe_notify_flush_waiters();
                     if peer_closed {
@@ -1004,12 +811,8 @@ impl ConnectionActor {
                 }
 
                 maybe_cmd = self.cmd_rx.recv() => {
-                    let Some(cmd) = maybe_cmd else {
-                        break;
-                    };
-                    if self.handle_cmd(cmd).await {
-                        break;
-                    }
+                    let Some(cmd) = maybe_cmd else { break; };
+                    if self.handle_cmd(cmd).await { break; }
                 }
 
                 Some(write_cmd) = self.write_rx.recv(), if self.reliability.can_send() && self.pending_write_cmds.is_empty() => {
@@ -1017,9 +820,7 @@ impl ConnectionActor {
                     self.send_stream_cmd(write_cmd, now).await;
                     let budget = self.config.max_cwnd;
                     for _ in 1..budget {
-                        if !self.reliability.can_send() || !self.pending_write_cmds.is_empty() {
-                            break;
-                        }
+                        if !self.reliability.can_send() || !self.pending_write_cmds.is_empty() { break; }
                         match self.write_rx.try_recv() {
                             Ok(cmd) => self.send_stream_cmd(cmd, now).await,
                             Err(_) => break,
@@ -1046,11 +847,7 @@ impl ConnectionActor {
                     }
                     if self.reliability.inflight_len() > 0 {
                         let pto = self.reliability.pto_timeout(self.config.rto);
-                        let retransmissions = self.reliability.collect_pto_retransmissions(
-                            self.cid,
-                            now,
-                            pto,
-                        );
+                        let retransmissions = self.reliability.collect_pto_retransmissions(self.cid, now, pto);
                         for pkt in retransmissions {
                             self.send_retransmission(pkt, now).await;
                         }
@@ -1064,8 +861,7 @@ impl ConnectionActor {
     async fn handle_cmd(&mut self, cmd: ConnCmd) -> bool {
         match cmd {
             ConnCmd::OpenStream { stream_id, reply } => {
-                if self.streams.contains_key(&stream_id)
-                    || self.closed_streams.contains(&stream_id)
+                if self.streams.contains_key(&stream_id) || self.closed_streams.contains(&stream_id)
                 {
                     let _ = reply.send(Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -1077,17 +873,7 @@ impl ConnectionActor {
                     let _ = reply.send(Err(io::Error::other("max concurrent streams exceeded")));
                     return false;
                 }
-                let (app_tx, app_rx) = mpsc::unbounded_channel();
-                self.streams.insert(
-                    stream_id,
-                    StreamState::new(app_tx, self.config.max_stream_ooo_bytes),
-                );
-                let stream = Stream::with_shared_chunk_size(
-                    stream_id,
-                    app_rx,
-                    self.write_tx.clone(),
-                    self.effective_chunk_size.clone(),
-                );
+                let stream = self.add_stream(stream_id);
                 let _ = reply.send(Ok(stream));
                 false
             }
@@ -1098,9 +884,7 @@ impl ConnectionActor {
                 if let Some(prev) = self.migrated_reader.take() {
                     prev.abort();
                 }
-                let cid = self.cid;
-                let peer_addr = self.peer_addr;
-                let pkt_tx = self.pkt_tx_self.clone();
+                let (cid, peer_addr, pkt_tx) = (self.cid, self.peer_addr, self.pkt_tx_self.clone());
                 self.migrated_reader = Some(tokio::spawn(async move {
                     let mut slab = BytesMut::with_capacity(64 * 1024);
                     loop {
@@ -1110,18 +894,19 @@ impl ConnectionActor {
                         let recv_res = if connected {
                             new_socket.recv_buf(&mut slab).await.map(|_| peer_addr)
                         } else {
-                            new_socket.recv_buf_from(&mut slab).await.map(|(_, addr)| addr)
+                            new_socket
+                                .recv_buf_from(&mut slab)
+                                .await
+                                .map(|(_, addr)| addr)
                         };
-                        match recv_res {
-                            Ok(src_addr) => {
-                                let datagram = slab.split().freeze();
-                                if let Ok(pkt) = Packet::decode_bytes(datagram)
-                                    && pkt.header.cid == cid
-                                {
-                                    let _ = pkt_tx.send((src_addr, pkt)).await;
-                                }
-                            }
-                            Err(_) => break,
+                        let Ok(src_addr) = recv_res else {
+                            break;
+                        };
+                        let datagram = slab.split().freeze();
+                        if let Ok(pkt) = Packet::decode_bytes(datagram)
+                            && pkt.header.cid == cid
+                        {
+                            let _ = pkt_tx.send((src_addr, pkt)).await;
                         }
                     }
                 }));
@@ -1130,10 +915,7 @@ impl ConnectionActor {
                 false
             }
             ConnCmd::Flush { reply } => {
-                if self.reliability.inflight_len() == 0
-                    && self.write_rx.is_empty()
-                    && self.pending_write_cmds.is_empty()
-                {
+                if self.is_flushed() {
                     let _ = reply.send(Ok(()));
                 } else {
                     self.flush_waiters.push(reply);
@@ -1145,18 +927,28 @@ impl ConnectionActor {
                 reason,
                 reply,
             } => {
-                let pn = self.reliability.alloc_pn();
-                let pkt = Packet {
-                    header: PacketHeader { cid: self.cid, pn },
-                    frames: vec![Frame::ConnectionClose { error_code, reason }],
-                };
                 let now = Instant::now();
-                self.send_raw_packet(&pkt, now).await;
+                self.emit_packet(vec![Frame::ConnectionClose { error_code, reason }], now)
+                    .await;
                 self.terminate_actor();
-                let _ = reply.send(());
+                let _ = reply.send(Ok(()));
                 true
             }
         }
+    }
+
+    fn add_stream(&mut self, stream_id: u64) -> Stream {
+        let (app_tx, app_rx) = mpsc::unbounded_channel();
+        self.streams.insert(
+            stream_id,
+            StreamState::new(app_tx, self.config.max_stream_ooo_bytes),
+        );
+        Stream::with_shared_chunk_size(
+            stream_id,
+            app_rx,
+            self.write_tx.clone(),
+            self.effective_chunk_size.clone(),
+        )
     }
 
     async fn handle_incoming_packet(
@@ -1167,11 +959,12 @@ impl ConnectionActor {
         now: Instant,
     ) -> (bool, bool) {
         self.last_activity = now;
-        self.metrics.packets_received.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .packets_received
+            .fetch_add(1, Ordering::Relaxed);
         self.metrics
             .bytes_received
             .fetch_add(pkt.encoded_len() as u64, Ordering::Relaxed);
-
         if src_addr != self.peer_addr {
             let old_addr = self.peer_addr;
             self.peer_addr = src_addr;
@@ -1190,7 +983,6 @@ impl ConnectionActor {
         let pn = pkt.header.pn;
         let mut peer_closed = false;
         let mut data_dropped = false;
-
         for frame in pkt.frames {
             match frame {
                 Frame::Ack {
@@ -1206,12 +998,9 @@ impl ConnectionActor {
                         &acked_pns,
                         now,
                     );
-                    self.pmtu_acked_packets = self
-                        .pmtu_acked_packets
-                        .saturating_add(newly_acked as u64);
-                    if probe_acked
-                        && let Some((_, target)) = self.pmtu_probe.take()
-                    {
+                    self.pmtu_acked_packets =
+                        self.pmtu_acked_packets.saturating_add(newly_acked as u64);
+                    if probe_acked && let Some((_, target)) = self.pmtu_probe.take() {
                         self.effective_chunk_size.store(target, Ordering::Relaxed);
                         self.pmtu_attempts = 0;
                         self.pmtu_stage += 1;
@@ -1239,9 +1028,7 @@ impl ConnectionActor {
                     }
                     data_dropped |= dropped;
                 }
-                Frame::ConnectionClose { .. } => {
-                    peer_closed = true;
-                }
+                Frame::ConnectionClose { .. } => peer_closed = true,
             }
         }
 
@@ -1261,24 +1048,12 @@ impl ConnectionActor {
             if self.streams.len() >= self.config.max_concurrent_streams {
                 return (false, false);
             }
-            let (app_tx, app_rx) = mpsc::unbounded_channel();
-            self.streams.insert(
-                stream_id,
-                StreamState::new(app_tx, self.config.max_stream_ooo_bytes),
-            );
-            let stream = Stream::with_shared_chunk_size(
-                stream_id,
-                app_rx,
-                self.write_tx.clone(),
-                self.effective_chunk_size.clone(),
-            );
+            let stream = self.add_stream(stream_id);
             let _ = self.accept_stream_tx.send(stream);
         }
-
         let Some(state) = self.streams.get_mut(&stream_id) else {
             return (false, false);
         };
-
         let (_, dropped) = state.recv_buf.insert_tracked(offset, data);
         while let Some(ready) = state.recv_buf.pop_ready() {
             if let Some(tx) = state.app_tx.as_ref()
@@ -1292,13 +1067,11 @@ impl ConnectionActor {
     }
 
     fn retire_if_done(&mut self, stream_id: u64) {
-        let should_remove = if let Some(state) = self.streams.get_mut(&stream_id) {
+        let done = self.streams.get_mut(&stream_id).is_some_and(|state| {
             state.app_tx = None;
             state.fin_sent && state.recv_buf.is_eof()
-        } else {
-            false
-        };
-        if should_remove {
+        });
+        if done {
             self.streams.remove(&stream_id);
             self.closed_streams.insert(stream_id);
         }
@@ -1317,8 +1090,8 @@ impl ConnectionActor {
         {
             return None;
         }
-        let target = PMTU_PROBE_CANDIDATES[self.pmtu_stage]
-            .min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19);
+        let target =
+            PMTU_PROBE_CANDIDATES[self.pmtu_stage].min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19);
         Some(target)
     }
 
@@ -1328,8 +1101,7 @@ impl ConnectionActor {
         self.pmtu_stage = 0;
         self.pmtu_probe = None;
         self.pmtu_attempts = 0;
-        self.pmtu_done =
-            self.config.max_chunk_size >= PMTU_PROBE_CANDIDATES[PMTU_PROBE_CANDIDATES.len() - 1];
+        self.pmtu_done = self.config.max_chunk_size >= PMTU_MAX_CANDIDATE;
     }
 
     fn coalesce_write_data(
@@ -1343,23 +1115,20 @@ impl ConnectionActor {
         let take = remaining.min(initial.len());
         merged.extend_from_slice(&initial[..take]);
         remaining -= take;
-
-        let mut deferred: VecDeque<StreamWriteCmd> = VecDeque::new();
+        let mut deferred = VecDeque::new();
         if initial.len() > take {
             deferred.push_back(StreamWriteCmd::Data {
                 stream_id,
                 data: initial.slice(take..),
             });
         }
-
         while remaining > 0 {
-            let next = if let Some(cmd) = self.pending_write_cmds.pop_front() {
-                cmd
-            } else {
-                match self.write_rx.try_recv() {
-                    Ok(cmd) => cmd,
-                    Err(_) => break,
-                }
+            let Some(next) = self
+                .pending_write_cmds
+                .pop_front()
+                .or_else(|| self.write_rx.try_recv().ok())
+            else {
+                break;
             };
             match next {
                 StreamWriteCmd::Data {
@@ -1379,36 +1148,29 @@ impl ConnectionActor {
                 other => deferred.push_back(other),
             }
         }
-
         if !deferred.is_empty() {
             deferred.append(&mut self.pending_write_cmds);
             self.pending_write_cmds = deferred;
         }
-
         (merged.freeze(), remaining == 0)
     }
 
     async fn send_stream_cmd(&mut self, cmd: StreamWriteCmd, now: Instant) {
         let (frame, probe_target) = match cmd {
-            StreamWriteCmd::Data { stream_id, data } => {
-                if !self
-                    .streams
-                    .get(&stream_id)
-                    .is_some_and(|state| !state.fin_sent)
-                {
+            StreamWriteCmd::Data {
+                stream_id,
+                mut data,
+            } => {
+                if !self.streams.get(&stream_id).is_some_and(|s| !s.fin_sent) {
                     return;
                 }
-                let mut data = data;
                 let mut probe_target = None;
                 if let Some(target) = self.next_pmtu_target()
                     && data.len() < target
                 {
-                    let (merged, reached_target) =
-                        self.coalesce_write_data(stream_id, data, target);
+                    let (merged, reached) = self.coalesce_write_data(stream_id, data, target);
                     data = merged;
-                    if reached_target {
-                        probe_target = Some(target);
-                    }
+                    probe_target = reached.then_some(target);
                 }
                 let Some(state) = self.streams.get_mut(&stream_id) else {
                     return;
@@ -1445,8 +1207,8 @@ impl ConnectionActor {
                 )
             }
         };
-
-        self.send_stream_frame_packet(frame, probe_target, now).await;
+        self.send_stream_frame_packet(frame, probe_target, now)
+            .await;
     }
 
     async fn send_stream_frame_packet(
@@ -1476,18 +1238,11 @@ impl ConnectionActor {
                 frames.push(ack_frame);
             }
         }
-
-        let pn = self.reliability.alloc_pn();
+        let pn = self.emit_packet(frames, now).await;
         if let Some(target) = probe_target {
             self.pmtu_probe = Some((pn, target));
             self.pmtu_attempts = self.pmtu_attempts.saturating_add(1);
         }
-        let pkt = Packet {
-            header: PacketHeader { cid: self.cid, pn },
-            frames,
-        };
-        self.send_raw_packet(&pkt, now).await;
-        self.reliability.on_packet_sent(pn, now, pkt.frames);
     }
 
     async fn send_retransmission(&mut self, retransmit: Packet, now: Instant) {
@@ -1503,7 +1258,6 @@ impl ConnectionActor {
             self.send_raw_packet(&retransmit, now).await;
             return;
         }
-
         let retransmit_pn = retransmit.header.pn;
         self.reliability.inflight_packets.remove(&retransmit_pn);
         self.pmtu_probe = None;
@@ -1526,33 +1280,31 @@ impl ConnectionActor {
                             offset: offset + start as u64,
                             data: data.slice(start..end),
                         };
-                        let pn = self.reliability.alloc_pn();
-                        let pkt = Packet {
-                            header: PacketHeader { cid: self.cid, pn },
-                            frames: vec![frame],
-                        };
-                        self.metrics
-                            .packets_retransmitted
-                            .fetch_add(1, Ordering::Relaxed);
-                        self.send_raw_packet(&pkt, now).await;
-                        self.reliability.on_packet_sent(pn, now, pkt.frames);
+                        self.emit_retransmit(vec![frame], now).await;
                         start = end;
                     }
                 }
-                other => {
-                    let pn = self.reliability.alloc_pn();
-                    let pkt = Packet {
-                        header: PacketHeader { cid: self.cid, pn },
-                        frames: vec![other],
-                    };
-                    self.metrics
-                        .packets_retransmitted
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.send_raw_packet(&pkt, now).await;
-                    self.reliability.on_packet_sent(pn, now, pkt.frames);
-                }
+                other => self.emit_retransmit(vec![other], now).await,
             }
         }
+    }
+
+    async fn emit_retransmit(&mut self, frames: Vec<Frame>, now: Instant) {
+        self.metrics
+            .packets_retransmitted
+            .fetch_add(1, Ordering::Relaxed);
+        self.emit_packet(frames, now).await;
+    }
+
+    async fn emit_packet(&mut self, frames: Vec<Frame>, now: Instant) -> u64 {
+        let pn = self.reliability.alloc_pn();
+        let pkt = Packet {
+            header: PacketHeader { cid: self.cid, pn },
+            frames,
+        };
+        self.send_raw_packet(&pkt, now).await;
+        self.reliability.on_packet_sent(pn, now, pkt.frames);
+        pn
     }
 
     async fn flush_pending_acks(&mut self, now: Instant) {
@@ -1560,12 +1312,7 @@ impl ConnectionActor {
             .reliability
             .take_ack_frame_with_redundancy(MAX_ACK_PNS_PER_FRAME)
         {
-            let pn = self.reliability.alloc_pn();
-            let pkt = Packet {
-                header: PacketHeader { cid: self.cid, pn },
-                frames: vec![ack_frame],
-            };
-            self.send_raw_packet(&pkt, now).await;
+            self.emit_packet(vec![ack_frame], now).await;
         }
     }
 
@@ -1590,12 +1337,11 @@ impl ConnectionActor {
         } else {
             match self.socket.try_send_to(&self.send_buf, self.peer_addr) {
                 Ok(_) => true,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.socket
-                        .send_to(&self.send_buf, self.peer_addr)
-                        .await
-                        .is_ok()
-                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self
+                    .socket
+                    .send_to(&self.send_buf, self.peer_addr)
+                    .await
+                    .is_ok(),
                 Err(_) => false,
             }
         };
@@ -1619,6 +1365,12 @@ impl ConnectionActor {
         }
     }
 
+    fn is_flushed(&self) -> bool {
+        self.reliability.inflight_len() == 0
+            && self.write_rx.is_empty()
+            && self.pending_write_cmds.is_empty()
+    }
+
     fn terminate_actor(&mut self) {
         self.metrics.closed.store(true, Ordering::Release);
         for waiter in self.flush_waiters.drain(..) {
@@ -1627,16 +1379,13 @@ impl ConnectionActor {
                 "connection closed",
             )));
         }
-        for (_, state) in self.streams.iter_mut() {
+        for state in self.streams.values_mut() {
             state.app_tx = None;
         }
     }
 
     fn maybe_notify_flush_waiters(&mut self) {
-        if self.reliability.inflight_len() == 0
-            && self.write_rx.is_empty()
-            && self.pending_write_cmds.is_empty()
-        {
+        if self.is_flushed() {
             for waiter in self.flush_waiters.drain(..) {
                 let _ = waiter.send(Ok(()));
             }

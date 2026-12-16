@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -18,6 +18,10 @@ pub(crate) enum StreamWriteCmd {
 }
 
 const DEFAULT_MAX_OOO_BYTES: usize = 4 * 1024 * 1024;
+
+fn broken_pipe(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, msg)
+}
 
 /// Per-stream reassembly buffer handling out-of-order and overlapping byte ranges.
 #[derive(Debug)]
@@ -66,10 +70,7 @@ impl StreamRecvBuffer {
 
     /// Returns `true` when all bytes up to the FIN offset have been delivered and queued data is empty.
     pub fn is_eof(&self) -> bool {
-        self.ready.is_empty()
-            && self
-                .fin_offset
-                .is_some_and(|fin| self.next_offset >= fin)
+        self.ready.is_empty() && self.fin_offset.is_some_and(|fin| self.next_offset >= fin)
     }
 
     /// Pops the next contiguous chunk ready for delivery to the application.
@@ -118,28 +119,28 @@ impl StreamRecvBuffer {
         }
 
         // Out-of-order chunk: store in BTreeMap within memory quota, keeping the longer slice on collision.
-        let mut dropped = false;
-        match self.ooo_buffer.get_mut(&adj_offset) {
-            Some(existing) if existing.len() >= adj_data.len() => {}
-            Some(existing) => {
-                let delta = adj_data.len() - existing.len();
-                if self.ooo_bytes.saturating_add(delta) <= self.max_ooo_bytes {
-                    *existing = adj_data;
-                    self.ooo_bytes += delta;
-                } else {
-                    dropped = true;
-                }
+        let entry = self.ooo_buffer.entry(adj_offset);
+        let old_len = match &entry {
+            Entry::Occupied(e) => e.get().len(),
+            Entry::Vacant(_) => 0,
+        };
+        if old_len >= adj_data.len() {
+            return (0, false);
+        }
+        let delta = adj_data.len() - old_len;
+        if self.ooo_bytes.saturating_add(delta) > self.max_ooo_bytes {
+            return (0, true);
+        }
+        self.ooo_bytes += delta;
+        match entry {
+            Entry::Occupied(mut e) => {
+                e.insert(adj_data);
             }
-            None => {
-                if self.ooo_bytes.saturating_add(adj_data.len()) <= self.max_ooo_bytes {
-                    self.ooo_bytes += adj_data.len();
-                    self.ooo_buffer.insert(adj_offset, adj_data);
-                } else {
-                    dropped = true;
-                }
+            Entry::Vacant(e) => {
+                e.insert(adj_data);
             }
         }
-        (0, dropped)
+        (0, false)
     }
 
     fn drain_contiguous(&mut self) -> usize {
@@ -169,7 +170,9 @@ impl StreamRecvBuffer {
 }
 
 type ReserveFuture = Pin<
-    Box<dyn Future<Output = Result<OwnedPermit<StreamWriteCmd>, mpsc::error::SendError<()>>> + Send>,
+    Box<
+        dyn Future<Output = Result<OwnedPermit<StreamWriteCmd>, mpsc::error::SendError<()>>> + Send,
+    >,
 >;
 
 /// Bidirectional multiplexed QUIC-like stream implementing [`AsyncRead`] and [`AsyncWrite`].
@@ -199,11 +202,11 @@ impl std::fmt::Debug for Stream {
 }
 
 impl Stream {
-    pub(crate) fn new(
+    fn from_parts(
         stream_id: u64,
         rx: mpsc::UnboundedReceiver<Bytes>,
         write_tx: mpsc::Sender<StreamWriteCmd>,
-        max_chunk_size: usize,
+        effective_chunk_size: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             stream_id,
@@ -212,7 +215,7 @@ impl Stream {
             write_tx,
             reserve_fut: None,
             write_slab: BytesMut::new(),
-            effective_chunk_size: Arc::new(AtomicUsize::new(max_chunk_size.max(1))),
+            effective_chunk_size,
             shutdown_sent: false,
         }
     }
@@ -223,9 +226,7 @@ impl Stream {
         write_tx: mpsc::Sender<StreamWriteCmd>,
         effective_chunk_size: Arc<AtomicUsize>,
     ) -> Self {
-        let mut stream = Self::new(stream_id, rx, write_tx, 1);
-        stream.effective_chunk_size = effective_chunk_size;
-        stream
+        Self::from_parts(stream_id, rx, write_tx, effective_chunk_size)
     }
 
     fn alloc_write_chunk(write_slab: &mut BytesMut, src: &[u8]) -> Bytes {
@@ -247,7 +248,10 @@ impl Stream {
         self.shutdown().await
     }
 
-    fn poll_reserve_permit(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<OwnedPermit<StreamWriteCmd>>> {
+    fn poll_reserve_permit(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<OwnedPermit<StreamWriteCmd>>> {
         loop {
             if let Some(fut) = self.reserve_fut.as_mut() {
                 match fut.as_mut().poll(cx) {
@@ -257,26 +261,18 @@ impl Stream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.reserve_fut = None;
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "connection closed",
-                        )));
+                        return Poll::Ready(Err(broken_pipe("connection closed")));
                     }
                     Poll::Pending => return Poll::Pending,
                 }
             }
-
-            let tx = self.write_tx.clone();
-            match tx.try_reserve_owned() {
+            match self.write_tx.clone().try_reserve_owned() {
                 Ok(permit) => return Poll::Ready(Ok(permit)),
                 Err(TrySendError::Full(tx)) => {
-                    self.reserve_fut = Some(Box::pin(tx.reserve_owned()));
+                    self.reserve_fut = Some(Box::pin(tx.reserve_owned()))
                 }
                 Err(TrySendError::Closed(_)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "connection closed",
-                    )));
+                    return Poll::Ready(Err(broken_pipe("connection closed")));
                 }
             }
         }
@@ -321,21 +317,16 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.shutdown_sent {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "stream already finished",
-            )));
+        let this = self.get_mut();
+        if this.shutdown_sent {
+            return Poll::Ready(Err(broken_pipe("stream already finished")));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-
-        let this = self.get_mut();
         let chunk_limit = this.effective_chunk_size.load(Ordering::Relaxed).max(1);
         let chunk_len = buf.len().min(chunk_limit);
         let stream_id = this.stream_id;
-
         if this.reserve_fut.is_none() {
             match this.write_tx.try_reserve() {
                 Ok(permit) => {
@@ -344,21 +335,16 @@ impl AsyncWrite for Stream {
                     return Poll::Ready(Ok(chunk_len));
                 }
                 Err(TrySendError::Closed(())) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "connection closed",
-                    )));
+                    return Poll::Ready(Err(broken_pipe("connection closed")));
                 }
                 Err(TrySendError::Full(())) => {}
             }
         }
-
         let permit = match this.poll_reserve_permit(cx) {
             Poll::Ready(Ok(permit)) => permit,
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             Poll::Pending => return Poll::Pending,
         };
-
         let data = Self::alloc_write_chunk(&mut this.write_slab, &buf[..chunk_len]);
         permit.send(StreamWriteCmd::Data { stream_id, data });
         Poll::Ready(Ok(chunk_len))
@@ -366,10 +352,7 @@ impl AsyncWrite for Stream {
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.write_tx.is_closed() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "connection closed",
-            )));
+            return Poll::Ready(Err(broken_pipe("connection closed")));
         }
         Poll::Ready(Ok(()))
     }
@@ -378,13 +361,11 @@ impl AsyncWrite for Stream {
         if self.shutdown_sent {
             return Poll::Ready(Ok(()));
         }
-
         let permit = match self.poll_reserve_permit(cx) {
             Poll::Ready(Ok(permit)) => permit,
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             Poll::Pending => return Poll::Pending,
         };
-
         let stream_id = self.stream_id;
         permit.send(StreamWriteCmd::Finish { stream_id });
         self.shutdown_sent = true;
@@ -428,11 +409,14 @@ mod tests {
 
         assert_eq!(gapped.insert(4, Bytes::from_static(b"middle")), 10);
         assert_eq!(gapped.next_offset(), 14);
-        assert_eq!(collect_ready(&mut gapped), b"middle"
-            .iter()
-            .chain(b"tail".iter())
-            .copied()
-            .collect::<Vec<u8>>());
+        assert_eq!(
+            collect_ready(&mut gapped),
+            b"middle"
+                .iter()
+                .chain(b"tail".iter())
+                .copied()
+                .collect::<Vec<u8>>()
+        );
     }
 
     #[test]
@@ -479,7 +463,8 @@ mod tests {
         let (app_tx, app_rx) = mpsc::unbounded_channel();
         // Tiny capacity = 1 to exercise async reserve_owned backpressure
         let (write_tx, mut write_rx) = mpsc::channel(1);
-        let mut stream = Stream::new(42, app_rx, write_tx, 4);
+        let mut stream =
+            Stream::with_shared_chunk_size(42, app_rx, write_tx, Arc::new(AtomicUsize::new(4)));
         assert_eq!(stream.stream_id(), 42);
         assert!(!format!("{stream:?}").is_empty());
 
@@ -531,7 +516,8 @@ mod tests {
         let (_app_tx, app_rx) = mpsc::unbounded_channel();
         let (write_tx, write_rx) = mpsc::channel(1);
         drop(write_rx);
-        let mut stream = Stream::new(1, app_rx, write_tx, 1024);
+        let mut stream =
+            Stream::with_shared_chunk_size(1, app_rx, write_tx, Arc::new(AtomicUsize::new(1024)));
 
         assert_eq!(
             stream.write(b"abc").await.unwrap_err().kind(),

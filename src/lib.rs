@@ -1,6 +1,192 @@
+//! High-throughput, zero-copy reliable UDP stream transport library inspired by QUIC
+//! ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000) and
+//! [RFC 9002](https://www.rfc-editor.org/rfc/rfc9002)), built on [`tokio`].
+//!
+//! `spate` keeps QUIC's core transport reliability and multiplexing primitives while omitting
+//! TLS 1.3 handshake and variable-length integer encoding overhead for trusted low-latency
+//! workloads such as internal RPC, telemetry pipelines, and real-time state sync.
+//!
+//! # Key Capabilities
+//!
+//! - **Monotonic Packet Numbers & Adaptive Recovery**: Strictly increasing packet numbers avoid
+//!   retransmission ambiguity, paired with EWMA RTT/RTO estimation, dynamic lazy PTO timers,
+//!   time- and packet-threshold fast loss detection, and non-congestive window retention.
+//! - **Multiplexed Reliable Streams**: Multiple independent [`Stream`] instances share a single
+//!   [`Connection`] and implement [`tokio::io::AsyncRead`] and [`tokio::io::AsyncWrite`] without
+//!   cross-stream head-of-line blocking.
+//! - **Zero-Copy Framing & Out-of-Order Reassembly**: Hand-written [`bytes`]-backed wire encoding
+//!   and `BTreeMap<u64, Bytes>` stream reassembly with per-stream memory quotas and backpressure.
+//! - **RFC 8899 DPLPMTUD**: Starts safely within standard Internet MTUs (`max_chunk_size = 1337`
+//!   by default) and probes upward to `4096` / `8960` bytes when supported by the path.
+//! - **Connected-UDP Client Fast Path**: First outbound [`Endpoint::connect`] connects the client
+//!   UDP socket to bypass per-packet kernel route lookups.
+//! - **CID-Based Connection Migration & Telemetry**: 64-bit connection IDs survive client address
+//!   or socket changes via [`Connection::migrate`], alongside lock-free [`ConnectionStats`].
+//!
+//! # Quick Start
+//!
+//! Bind a server and client [`Endpoint`], establish a [`Connection`] over loopback UDP, stream
+//! data on stream `1`, and flush before closing:
+//!
+//! ```rust
+//! use spate::Endpoint;
+//! use tokio::io::{AsyncReadExt, AsyncWriteExt};
+//!
+//! #[tokio::main]
+//! async fn main() -> std::io::Result<()> {
+//!     let server = Endpoint::bind("127.0.0.1:0").await?;
+//!     let server_addr = server.local_addr()?;
+//!
+//!     let server_task = tokio::spawn(async move {
+//!         let conn = server.accept().await.expect("accept connection");
+//!         let mut stream = conn.accept_stream().await.expect("accept stream");
+//!         let mut buf = Vec::new();
+//!         stream.read_to_end(&mut buf).await.unwrap();
+//!         server.close().await;
+//!         buf
+//!     });
+//!
+//!     let client = Endpoint::bind("127.0.0.1:0").await?;
+//!     let conn = client.connect(server_addr, 1001).await?;
+//!     let mut stream = conn.open_stream(1).await?;
+//!     stream.write_all(b"hello spate").await?;
+//!     stream.finish().await?;
+//!     conn.flush().await?;
+//!     conn.close(0, b"done".as_slice()).await?;
+//!     client.close().await;
+//!
+//!     let received = server_task.await.unwrap();
+//!     assert_eq!(received, b"hello spate");
+//!     Ok(())
+//! }
+//! ```
+//!
+//! > **Single-peer client note**: On a client-only [`Endpoint`], the first [`Endpoint::connect`]
+//! > connects the underlying socket directly to that remote peer for maximum throughput. If a
+//! > client needs to talk to multiple distinct remote servers simultaneously, create a separate
+//! > [`Endpoint`] per remote peer.
+//!
+//! # Custom Configuration & Multiplexed Streams
+//!
+//! Tune transport limits with [`EndpointConfig`], open multiple concurrent streams on a single
+//! connection, and inspect real-time metrics via [`Connection::stats`]:
+//!
+//! ```rust
+//! use std::time::Duration;
+//!
+//! use spate::{Endpoint, EndpointConfig};
+//! use tokio::io::{AsyncReadExt, AsyncWriteExt};
+//!
+//! #[tokio::main]
+//! async fn main() -> std::io::Result<()> {
+//!     let cfg = EndpointConfig {
+//!         max_chunk_size: 1337,
+//!         idle_timeout: Some(Duration::from_secs(10)),
+//!         log_migrations: false,
+//!         ..EndpointConfig::default()
+//!     };
+//!
+//!     let server = Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await?;
+//!     let server_addr = server.local_addr()?;
+//!     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await?;
+//!
+//!     let server_task = tokio::spawn(async move {
+//!         let srv_conn = server.accept().await.expect("accept connection");
+//!         let mut out = Vec::new();
+//!         for _ in 0..2 {
+//!             let mut stream = srv_conn.accept_stream().await.expect("accept stream");
+//!             let mut data = Vec::new();
+//!             stream.read_to_end(&mut data).await.unwrap();
+//!             out.push((stream.stream_id(), data));
+//!         }
+//!         out.sort_by_key(|(id, _)| *id);
+//!         server.close().await;
+//!         out
+//!     });
+//!
+//!     let conn = client.connect(server_addr, 2002).await?;
+//!     let mut s1 = conn.open_stream(1).await?;
+//!     let mut s2 = conn.open_stream(2).await?;
+//!
+//!     let (r1, r2) = tokio::join!(s1.write_all(b"stream-one"), s2.write_all(b"stream-two"));
+//!     r1?;
+//!     r2?;
+//!     s1.finish().await?;
+//!     s2.finish().await?;
+//!     conn.flush().await?;
+//!
+//!     let stats = conn.stats();
+//!     assert!(stats.packets_sent > 0);
+//!     assert!(stats.bytes_sent > 0);
+//!
+//!     conn.close(0, b"ok".as_slice()).await?;
+//!     client.close().await;
+//!
+//!     let results = server_task.await.unwrap();
+//!     assert_eq!(
+//!         results,
+//!         vec![(1, b"stream-one".to_vec()), (2, b"stream-two".to_vec())]
+//!     );
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Connection Migration
+//!
+//! A client can switch its local UDP socket mid-stream with [`Connection::migrate`] (keeping the
+//! same 64-bit `CID`), and the server seamlessly updates its peer address:
+//!
+//! ```rust
+//! use spate::{Endpoint, EndpointConfig};
+//! use tokio::io::{AsyncReadExt, AsyncWriteExt};
+//!
+//! #[tokio::main]
+//! async fn main() -> std::io::Result<()> {
+//!     let cfg = EndpointConfig { log_migrations: false, ..EndpointConfig::default() };
+//!     let server = Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await?;
+//!     let server_addr = server.local_addr()?;
+//!     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await?;
+//!
+//!     let server_task = tokio::spawn(async move {
+//!         let srv_conn = server.accept().await.expect("accept connection");
+//!         let mut stream = srv_conn.accept_stream().await.expect("accept stream");
+//!         let mut data = Vec::new();
+//!         stream.read_to_end(&mut data).await.unwrap();
+//!         let peer = srv_conn.peer_addr();
+//!         let migrations = srv_conn.stats().migrations;
+//!         server.close().await;
+//!         (data, peer, migrations)
+//!     });
+//!
+//!     let conn = client.connect(server_addr, 3003).await?;
+//!     let mut stream = conn.open_stream(1).await?;
+//!     stream.write_all(b"before-").await?;
+//!     conn.flush().await?;
+//!
+//!     let new_addr = conn.migrate("127.0.0.1:0".parse().unwrap()).await?;
+//!     stream.write_all(b"after-migration").await?;
+//!     stream.finish().await?;
+//!     conn.flush().await?;
+//!     conn.close(0, b"migrated".as_slice()).await?;
+//!     client.close().await;
+//!
+//!     let (received, observed_peer, migrations) = server_task.await.unwrap();
+//!     assert_eq!(received, b"before-after-migration");
+//!     assert_eq!(observed_peer, new_addr);
+//!     assert!(migrations >= 1);
+//!     Ok(())
+//! }
+//! ```
+
+/// Connection actor, reliability/congestion state machine ([`ReliabilityState`](connection::ReliabilityState)),
+/// [`Connection`], and [`ConnectionStats`].
 pub mod connection;
+/// UDP demultiplexer, [`Endpoint`], [`EndpointConfig`], and [`OutboundFilter`].
 pub mod endpoint;
+/// Zero-copy binary wire codec ([`Packet`], [`PacketHeader`], [`Frame`], and [`ProtocolError`]).
 pub mod protocol;
+/// Async stream handles ([`Stream`]) and out-of-order reassembly buffer
+/// ([`StreamRecvBuffer`](stream::StreamRecvBuffer)).
 pub mod stream;
 
 pub use connection::{Connection, ConnectionStats};

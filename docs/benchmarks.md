@@ -9,7 +9,7 @@ cargo test
 # 运行代码覆盖率检查（要求 >= 80%）
 cargo llvm-cov --fail-under-lines 80
 
-# 运行 Criterion 吞吐基准测试（0%、0.1%、1%、5%、10% 丢包）
+# 运行 Criterion 吞吐基准测试（0%、0.1%、1%、5%、10%、30%、50%、70% 丢包）
 cargo bench --bench spate_bench
 ```
 
@@ -44,5 +44,5 @@ cargo bench --bench spate_bench
 ## 4. 质量与覆盖率
 
 - 单元测试：39/39 通过
-- 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（含 30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
-- 代码行覆盖率：实测 **99.08%**（2922/2949 行，`cargo llvm-cov --fail-under-lines 80` 通过；历史 `main` 基线为 95.75%）
+- 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（含 OOO 配额溢出不截断回归测试 `e2e_ooo_quota_overflow_retransmits_instead_of_truncating`、30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
+- 代码行覆盖率：实测 **99.02%**（2933/2962 行，`cargo llvm-cov --fail-under-lines 80` 通过；历史 `main` 基线为 95.75%）

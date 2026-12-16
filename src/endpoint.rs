@@ -550,6 +550,25 @@ mod tests {
         assert!(accept_rx.try_recv().is_ok());
     }
 
+    async fn try_recv_ready(
+        sock: &UdpSocket,
+        slab: &mut BytesMut,
+        connected_peer: Option<SocketAddr>,
+    ) -> SocketAddr {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                sock.readable().await.unwrap();
+                match try_recv_datagram(sock, slab, connected_peer) {
+                    Ok(addr) => return addr,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("unexpected recv error: {e}"),
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn recv_and_try_recv_datagram_connected_and_unconnected() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -565,8 +584,7 @@ mod tests {
         assert!(try_recv_datagram(&server, &mut slab, None).is_err());
 
         client.send_to(b"def", server_addr).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(try_recv_datagram(&server, &mut slab, None).unwrap(), client_addr);
+        assert_eq!(try_recv_ready(&server, &mut slab, None).await, client_addr);
         assert_eq!(&slab[..], b"def");
         slab.clear();
 
@@ -580,13 +598,10 @@ mod tests {
         );
         assert_eq!(&slab[..], b"ghi");
         slab.clear();
+        assert!(try_recv_datagram(&conn_sock, &mut slab, Some(client_addr)).is_err());
 
         client.send_to(b"jkl", conn_addr).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(
-            try_recv_datagram(&conn_sock, &mut slab, Some(client_addr)).unwrap(),
-            client_addr
-        );
+        assert_eq!(try_recv_ready(&conn_sock, &mut slab, Some(client_addr)).await, client_addr);
         assert_eq!(&slab[..], b"jkl");
     }
 

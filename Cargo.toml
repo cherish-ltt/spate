@@ -3,7 +3,7 @@ name = "spate"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
-authors = ["Ghyper9023 <ghyper9023@outlook.com>"]
+authors = ["All spate Contributor"]
 description = "High-throughput, zero-copy reliable UDP stream transport library inspired by QUIC, built on Tokio"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cherish-ltt/spate"
@@ -14,18 +14,20 @@ categories = ["network-programming", "asynchronous"]
 # 核心依赖
 [dependencies]
 # 零拷贝字节缓冲区
-bytes = "=1.12.2"
+bytes = "1.12.2"
 # 异步运行时与网络 I/O
-tokio = { version = "=1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 # 开发依赖
 [dev-dependencies]
+# 端到端测试与基准测试所需多线程运行时
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
 # 吞吐基准测试
-criterion = { version = "=0.5.1", features = ["async_tokio"] }
+criterion = { version = "0.5.1", features = ["async_tokio"] }
 # 端到端测试随机数据与丢包模拟
-rand = "=0.8.8"
+rand = "0.8.8"
 # 端到端测试 SHA-256 完整性校验
-sha2 = "=0.10.9"
+sha2 = "0.10.9"
 
 [[bench]]
 name = "spate_bench"

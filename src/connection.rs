@@ -194,6 +194,14 @@ impl ReliabilityState {
             return Vec::new();
         };
 
+        if self
+            .inflight_packets
+            .first_key_value()
+            .is_none_or(|(&pn, _)| pn.saturating_add(threshold) > self.largest_acked_pn)
+        {
+            return Vec::new();
+        }
+
         let lost_pns: Vec<u64> = self
             .inflight_packets
             .keys()
@@ -487,6 +495,7 @@ pub(crate) fn spawn_client_connection(
     pkt_rx: mpsc::Receiver<(SocketAddr, Packet)>,
     pkt_tx_self: mpsc::Sender<(SocketAddr, Packet)>,
     config: EndpointConfig,
+    is_connected: bool,
 ) -> Connection {
     spawn_connection_actor(
         cid,
@@ -496,6 +505,7 @@ pub(crate) fn spawn_client_connection(
         pkt_tx_self,
         config,
         false,
+        is_connected,
     )
 }
 
@@ -515,6 +525,7 @@ pub(crate) fn spawn_server_connection(
         pkt_tx_self,
         config,
         true,
+        false,
     )
 }
 
@@ -526,6 +537,7 @@ fn spawn_connection_actor(
     pkt_tx_self: mpsc::Sender<(SocketAddr, Packet)>,
     config: EndpointConfig,
     is_server: bool,
+    is_connected: bool,
 ) -> Connection {
     let (peer_addr_tx, peer_addr_rx) = watch::channel(peer_addr);
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -560,6 +572,7 @@ fn spawn_connection_actor(
         last_activity: Instant::now(),
         config,
         is_server,
+        is_connected,
     };
 
     let actor_handle = tokio::spawn(actor.run());
@@ -596,6 +609,7 @@ struct ConnectionActor {
     last_activity: Instant,
     config: EndpointConfig,
     is_server: bool,
+    is_connected: bool,
 }
 
 impl Drop for ConnectionActor {
@@ -635,9 +649,10 @@ impl ConnectionActor {
                     let mut eof_streams = Vec::new();
                     let mut saw_ooo = false;
                     let mut peer_closed = false;
+                    let now = Instant::now();
 
                     let (ooo, closed) = self
-                        .handle_incoming_packet(src_addr, pkt, &mut eof_streams)
+                        .handle_incoming_packet(src_addr, pkt, &mut eof_streams, now)
                         .await;
                     saw_ooo |= ooo;
                     peer_closed |= closed;
@@ -647,7 +662,12 @@ impl ConnectionActor {
                             match self.pkt_rx.try_recv() {
                                 Ok((src_addr, pkt)) => {
                                     let (ooo, closed) = self
-                                        .handle_incoming_packet(src_addr, pkt, &mut eof_streams)
+                                        .handle_incoming_packet(
+                                            src_addr,
+                                            pkt,
+                                            &mut eof_streams,
+                                            now,
+                                        )
                                         .await;
                                     saw_ooo |= ooo;
                                     peer_closed |= closed;
@@ -664,7 +684,7 @@ impl ConnectionActor {
                             || saw_ooo
                             || self.reliability.pending_ack_count() >= self.config.ack_batch_threshold)
                     {
-                        self.flush_pending_acks().await;
+                        self.flush_pending_acks(now).await;
                         ack_timer_armed = false;
                     }
                     for sid in eof_streams {
@@ -688,14 +708,15 @@ impl ConnectionActor {
                 }
 
                 Some(write_cmd) = self.write_rx.recv(), if self.reliability.can_send() => {
-                    self.send_stream_cmd(write_cmd).await;
-                    let budget = self.config.max_cwnd.min(64);
+                    let now = Instant::now();
+                    self.send_stream_cmd(write_cmd, now).await;
+                    let budget = self.config.max_cwnd;
                     for _ in 1..budget {
                         if !self.reliability.can_send() {
                             break;
                         }
                         match self.write_rx.try_recv() {
-                            Ok(cmd) => self.send_stream_cmd(cmd).await,
+                            Ok(cmd) => self.send_stream_cmd(cmd, now).await,
                             Err(_) => break,
                         }
                     }
@@ -704,7 +725,8 @@ impl ConnectionActor {
                 }
 
                 _ = &mut ack_timer, if ack_timer_armed => {
-                    self.flush_pending_acks().await;
+                    let now = Instant::now();
+                    self.flush_pending_acks(now).await;
                     ack_timer_armed = false;
                 }
 
@@ -727,7 +749,7 @@ impl ConnectionActor {
                     );
                     for pkt in retransmissions {
                         self.metrics.packets_retransmitted.fetch_add(1, Ordering::Relaxed);
-                        self.send_raw_packet(&pkt).await;
+                        self.send_raw_packet(&pkt, now).await;
                     }
                     self.sync_reliability_metrics();
                 }
@@ -766,11 +788,14 @@ impl ConnectionActor {
                 false
             }
             ConnCmd::MigrateSocket { new_socket, reply } => {
+                let connected = new_socket.connect(self.peer_addr).await.is_ok();
+                self.is_connected = connected;
                 self.socket = new_socket.clone();
                 if let Some(prev) = self.migrated_reader.take() {
                     prev.abort();
                 }
                 let cid = self.cid;
+                let peer_addr = self.peer_addr;
                 let pkt_tx = self.pkt_tx_self.clone();
                 self.migrated_reader = Some(tokio::spawn(async move {
                     let mut slab = BytesMut::with_capacity(64 * 1024);
@@ -778,8 +803,13 @@ impl ConnectionActor {
                         if slab.capacity() < MAX_DATAGRAM_SIZE {
                             slab = BytesMut::with_capacity(64 * 1024);
                         }
-                        match new_socket.recv_buf_from(&mut slab).await {
-                            Ok((_, src_addr)) => {
+                        let recv_res = if connected {
+                            new_socket.recv_buf(&mut slab).await.map(|_| peer_addr)
+                        } else {
+                            new_socket.recv_buf_from(&mut slab).await.map(|(_, addr)| addr)
+                        };
+                        match recv_res {
+                            Ok(src_addr) => {
                                 let datagram = slab.split().freeze();
                                 if let Ok(pkt) = Packet::decode_bytes(datagram)
                                     && pkt.header.cid == cid
@@ -812,7 +842,8 @@ impl ConnectionActor {
                     header: PacketHeader { cid: self.cid, pn },
                     frames: vec![Frame::ConnectionClose { error_code, reason }],
                 };
-                self.send_raw_packet(&pkt).await;
+                let now = Instant::now();
+                self.send_raw_packet(&pkt, now).await;
                 self.terminate_actor();
                 let _ = reply.send(());
                 true
@@ -825,8 +856,8 @@ impl ConnectionActor {
         src_addr: SocketAddr,
         pkt: Packet,
         eof_streams: &mut Vec<u64>,
+        now: Instant,
     ) -> (bool, bool) {
-        let now = Instant::now();
         self.last_activity = now;
         self.metrics.packets_received.fetch_add(1, Ordering::Relaxed);
         self.metrics
@@ -866,7 +897,7 @@ impl ConnectionActor {
                         self.metrics
                             .packets_retransmitted
                             .fetch_add(1, Ordering::Relaxed);
-                        self.send_raw_packet(&retransmit).await;
+                        self.send_raw_packet(&retransmit, now).await;
                     }
                 }
                 Frame::Stream {
@@ -943,7 +974,7 @@ impl ConnectionActor {
         }
     }
 
-    async fn send_stream_cmd(&mut self, cmd: StreamWriteCmd) {
+    async fn send_stream_cmd(&mut self, cmd: StreamWriteCmd, now: Instant) {
         let frame = match cmd {
             StreamWriteCmd::Data { stream_id, data } => {
                 let Some(state) = self.streams.get_mut(&stream_id) else {
@@ -993,23 +1024,22 @@ impl ConnectionActor {
             header: PacketHeader { cid: self.cid, pn },
             frames,
         };
-        let now = Instant::now();
-        self.send_raw_packet(&pkt).await;
+        self.send_raw_packet(&pkt, now).await;
         self.reliability.on_packet_sent(pn, now, pkt.frames);
     }
 
-    async fn flush_pending_acks(&mut self) {
+    async fn flush_pending_acks(&mut self, now: Instant) {
         while let Some(ack_frame) = self.reliability.take_ack_frame(MAX_ACK_PNS_PER_FRAME) {
             let pn = self.reliability.alloc_pn();
             let pkt = Packet {
                 header: PacketHeader { cid: self.cid, pn },
                 frames: vec![ack_frame],
             };
-            self.send_raw_packet(&pkt).await;
+            self.send_raw_packet(&pkt, now).await;
         }
     }
 
-    async fn send_raw_packet(&mut self, pkt: &Packet) {
+    async fn send_raw_packet(&mut self, pkt: &Packet, now: Instant) {
         self.send_buf.clear();
         if pkt.encode(&mut self.send_buf).is_err() {
             return;
@@ -1019,18 +1049,28 @@ impl ConnectionActor {
         {
             return;
         }
-        let sent = match self.socket.try_send_to(&self.send_buf, self.peer_addr) {
-            Ok(_) => true,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                self.socket
-                    .send_to(&self.send_buf, self.peer_addr)
-                    .await
-                    .is_ok()
+        let sent = if self.is_connected {
+            match self.socket.try_send(&self.send_buf) {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.socket.send(&self.send_buf).await.is_ok()
+                }
+                Err(_) => false,
             }
-            Err(_) => false,
+        } else {
+            match self.socket.try_send_to(&self.send_buf, self.peer_addr) {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.socket
+                        .send_to(&self.send_buf, self.peer_addr)
+                        .await
+                        .is_ok()
+                }
+                Err(_) => false,
+            }
         };
         if sent {
-            self.last_activity = Instant::now();
+            self.last_activity = now;
             self.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
             self.metrics
                 .bytes_sent

@@ -238,16 +238,16 @@ fn dispatch_datagram(
     socket: &Arc<UdpSocket>,
     accept_tx: &mpsc::UnboundedSender<Connection>,
     config: &EndpointConfig,
-) {
+) -> bool {
     let Ok(pkt) = Packet::decode_bytes(datagram) else {
-        return;
+        return false;
     };
     let cid = pkt.header.cid;
 
     let pkt = if let Some(tx) = routes.get(&cid) {
         match tx.try_send((src_addr, pkt)) {
-            Ok(()) => return,
-            Err(mpsc::error::TrySendError::Full(_)) => return,
+            Ok(()) => return false,
+            Err(mpsc::error::TrySendError::Full(_)) => return false,
             Err(mpsc::error::TrySendError::Closed((_, returned_pkt))) => {
                 routes.remove(&cid);
                 returned_pkt
@@ -260,7 +260,7 @@ fn dispatch_datagram(
     if routes.len() >= config.max_connections {
         routes.retain(|_, tx| !tx.is_closed());
         if routes.len() >= config.max_connections {
-            return;
+            return false;
         }
     }
 
@@ -276,6 +276,41 @@ fn dispatch_datagram(
     let _ = pkt_tx.try_send((src_addr, pkt));
     routes.insert(cid, pkt_tx);
     let _ = accept_tx.send(conn);
+    true
+}
+
+async fn recv_datagram(
+    socket: &UdpSocket,
+    slab: &mut BytesMut,
+    connected_peer: Option<SocketAddr>,
+) -> io::Result<SocketAddr> {
+    match connected_peer {
+        Some(peer) => {
+            socket.recv_buf(slab).await?;
+            Ok(peer)
+        }
+        None => {
+            let (_, src_addr) = socket.recv_buf_from(slab).await?;
+            Ok(src_addr)
+        }
+    }
+}
+
+fn try_recv_datagram(
+    socket: &UdpSocket,
+    slab: &mut BytesMut,
+    connected_peer: Option<SocketAddr>,
+) -> io::Result<SocketAddr> {
+    match connected_peer {
+        Some(peer) => {
+            socket.try_recv_buf(slab)?;
+            Ok(peer)
+        }
+        None => {
+            let (_, src_addr) = socket.try_recv_buf_from(slab)?;
+            Ok(src_addr)
+        }
+    }
 }
 
 async fn run_demux(
@@ -284,9 +319,11 @@ async fn run_demux(
     accept_tx: mpsc::UnboundedSender<Connection>,
     config: EndpointConfig,
 ) {
-    const DEMUX_SLAB_CAP: usize = 256 * 1024;
+    const DEMUX_SLAB_CAP: usize = 512 * 1024;
     let mut routes: HashMap<u64, mpsc::Sender<(SocketAddr, Packet)>> = HashMap::new();
     let mut slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
+    let mut connected_peer: Option<SocketAddr> = None;
+    let mut has_accepted_inbound = false;
 
     loop {
         if slab.capacity() < MAX_DATAGRAM_SIZE {
@@ -294,21 +331,25 @@ async fn run_demux(
         }
 
         tokio::select! {
-            recv_res = socket.recv_buf_from(&mut slab) => {
-                let Ok((_, src_addr)) = recv_res else {
+            recv_res = recv_datagram(&socket, &mut slab, connected_peer) => {
+                let Ok(src_addr) = recv_res else {
                     break;
                 };
                 let datagram = slab.split().freeze();
-                dispatch_datagram(src_addr, datagram, &mut routes, &socket, &accept_tx, &config);
+                if dispatch_datagram(src_addr, datagram, &mut routes, &socket, &accept_tx, &config) {
+                    has_accepted_inbound = true;
+                }
 
-                for _ in 0..15 {
+                for _ in 0..63 {
                     if slab.capacity() < MAX_DATAGRAM_SIZE {
                         slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
                     }
-                    match socket.try_recv_buf_from(&mut slab) {
-                        Ok((_, addr)) => {
+                    match try_recv_datagram(&socket, &mut slab, connected_peer) {
+                        Ok(addr) => {
                             let datagram = slab.split().freeze();
-                            dispatch_datagram(addr, datagram, &mut routes, &socket, &accept_tx, &config);
+                            if dispatch_datagram(addr, datagram, &mut routes, &socket, &accept_tx, &config) {
+                                has_accepted_inbound = true;
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(_) => break,
@@ -329,6 +370,13 @@ async fn run_demux(
                             )));
                             continue;
                         }
+                        if !has_accepted_inbound
+                            && routes.is_empty()
+                            && socket.connect(peer_addr).await.is_ok()
+                        {
+                            connected_peer = Some(peer_addr);
+                        }
+                        let is_connected = connected_peer == Some(peer_addr);
                         let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
                         let conn = spawn_client_connection(
                             cid,
@@ -337,6 +385,7 @@ async fn run_demux(
                             pkt_rx,
                             pkt_tx.clone(),
                             config.clone(),
+                            is_connected,
                         );
                         routes.insert(cid, pkt_tx);
                         let _ = reply.send(Ok(conn));

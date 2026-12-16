@@ -21,7 +21,7 @@ const DEFAULT_MAX_OOO_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub struct StreamRecvBuffer {
     next_offset: u64,
-    ooo_buffer: BTreeMap<u64, Vec<u8>>,
+    ooo_buffer: BTreeMap<u64, Bytes>,
     ooo_bytes: usize,
     max_ooo_bytes: usize,
     ready: VecDeque<Bytes>,
@@ -116,14 +116,14 @@ impl StreamRecvBuffer {
             Some(existing) => {
                 let delta = adj_data.len() - existing.len();
                 if self.ooo_bytes.saturating_add(delta) <= self.max_ooo_bytes {
-                    *existing = adj_data.to_vec();
+                    *existing = adj_data;
                     self.ooo_bytes += delta;
                 }
             }
             None => {
                 if self.ooo_bytes.saturating_add(adj_data.len()) <= self.max_ooo_bytes {
                     self.ooo_bytes += adj_data.len();
-                    self.ooo_buffer.insert(adj_offset, adj_data.to_vec());
+                    self.ooo_buffer.insert(adj_offset, adj_data);
                 }
             }
         }
@@ -146,7 +146,7 @@ impl StreamRecvBuffer {
                 continue;
             }
             let trim = (self.next_offset - chunk_off) as usize;
-            let bytes = Bytes::from(chunk).slice(trim..);
+            let bytes = chunk.slice(trim..);
             let len = bytes.len();
             self.next_offset += len as u64;
             self.ready.push_back(bytes);

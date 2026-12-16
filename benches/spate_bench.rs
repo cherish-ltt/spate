@@ -2,8 +2,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use criterion::{BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
-use slipstream::{Endpoint, EndpointConfig, OutboundFilter};
+use criterion::{
+    BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
+};
+use spate::{Endpoint, EndpointConfig, OutboundFilter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const TRANSFER_BYTES: usize = 50 * 1024 * 1024; // 50 MB
@@ -42,9 +44,7 @@ async fn transfer_stream(payload: Arc<Vec<u8>>, loss_rate: f64, seed: u64) -> us
     } else {
         EndpointConfig::default()
     };
-    let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg)
-        .await
-        .unwrap();
+    let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.unwrap();
 
     let server_task = tokio::spawn(async move {
         let srv_conn = server.accept().await.unwrap();
@@ -73,14 +73,11 @@ async fn transfer_stream(payload: Arc<Vec<u8>>, loss_rate: f64, seed: u64) -> us
 }
 
 fn bench_single_stream_50mb(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
 
     let payload = Arc::new(vec![0xABu8; TRANSFER_BYTES]);
 
-    let mut group = c.benchmark_group("slipstream_throughput");
+    let mut group = c.benchmark_group("spate_throughput");
     group.sample_size(10);
     group.throughput(Throughput::Bytes(TRANSFER_BYTES as u64));
     group.bench_function("single_stream_50mb_loopback", |b| {
@@ -93,10 +90,7 @@ fn bench_single_stream_50mb(c: &mut Criterion) {
 }
 
 fn bench_loss_scenarios(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
 
     let iter_counter = AtomicU64::new(1);
 
@@ -110,7 +104,7 @@ fn bench_loss_scenarios(c: &mut Criterion) {
         ("70pct", 0.70, 1024 * 1024),
     ];
 
-    let mut group = c.benchmark_group("slipstream_loss_throughput");
+    let mut group = c.benchmark_group("spate_loss_throughput");
     group.sampling_mode(SamplingMode::Flat);
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
@@ -119,20 +113,16 @@ fn bench_loss_scenarios(c: &mut Criterion) {
     for (label, loss_rate, transfer_bytes) in scenarios {
         let payload = Arc::new(vec![0xCDu8; transfer_bytes]);
         group.throughput(Throughput::Bytes(transfer_bytes as u64));
-        group.bench_with_input(
-            BenchmarkId::from_parameter(label),
-            &loss_rate,
-            |b, &rate| {
-                b.iter(|| {
-                    let seed = iter_counter
-                        .fetch_add(1, Ordering::Relaxed)
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        | 1;
-                    let data = payload.clone();
-                    rt.block_on(transfer_stream(data, rate, seed))
-                });
-            },
-        );
+        group.bench_with_input(BenchmarkId::from_parameter(label), &loss_rate, |b, &rate| {
+            b.iter(|| {
+                let seed = iter_counter
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    | 1;
+                let data = payload.clone();
+                rt.block_on(transfer_stream(data, rate, seed))
+            });
+        });
     }
 
     group.finish();

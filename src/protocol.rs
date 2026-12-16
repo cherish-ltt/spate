@@ -37,23 +37,15 @@ impl fmt::Display for ProtocolError {
         match self {
             ProtocolError::TruncatedHeader => {
                 write!(f, "packet shorter than {PACKET_HEADER_LEN}-byte header")
-            }
+            },
             ProtocolError::TruncatedFrame => write!(f, "truncated frame in packet"),
             ProtocolError::UnknownFrameType(ty) => write!(f, "unknown frame type: 0x{ty:02x}"),
             ProtocolError::PayloadTooLarge(len) => {
-                write!(
-                    f,
-                    "stream frame payload too large: {len} bytes (max {})",
-                    u16::MAX
-                )
-            }
+                write!(f, "stream frame payload too large: {len} bytes (max {})", u16::MAX)
+            },
             ProtocolError::TooManyAckedPns(count) => {
-                write!(
-                    f,
-                    "too many acked packet numbers: {count} (max {})",
-                    u16::MAX
-                )
-            }
+                write!(f, "too many acked packet numbers: {count} (max {})", u16::MAX)
+            },
         }
     }
 }
@@ -71,21 +63,14 @@ pub struct PacketHeader {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     /// Stream payload frame (`0x01`). An empty `data` slice encodes FIN at `offset`.
-    Stream {
-        stream_id: u64,
-        offset: u64,
-        data: Bytes,
-    },
+    Stream { stream_id: u64, offset: u64, data: Bytes },
     /// Packet acknowledgment frame (`0x02`).
-    Ack {
-        largest_acked: u64,
-        acked_pns: Vec<u64>,
-    },
+    Ack { largest_acked: u64, acked_pns: Vec<u64> },
     /// Graceful connection termination frame (`0x03`).
     ConnectionClose { error_code: u16, reason: Bytes },
 }
 
-/// A complete slipstream UDP packet.
+/// A complete spate UDP packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
     pub header: PacketHeader,
@@ -111,9 +96,7 @@ impl Packet {
 
     /// Returns `true` if this packet contains at least one ack-eliciting frame (`Frame::Stream`).
     pub fn is_ack_eliciting(&self) -> bool {
-        self.frames
-            .iter()
-            .any(|frame| matches!(frame, Frame::Stream { .. }))
+        self.frames.iter().any(|frame| matches!(frame, Frame::Stream { .. }))
     }
 
     /// Encodes the packet in big-endian TLV format into `buf`.
@@ -123,14 +106,14 @@ impl Packet {
             match frame {
                 Frame::Stream { data, .. } if data.len() > u16::MAX as usize => {
                     return Err(ProtocolError::PayloadTooLarge(data.len()));
-                }
+                },
                 Frame::ConnectionClose { reason, .. } if reason.len() > u16::MAX as usize => {
                     return Err(ProtocolError::PayloadTooLarge(reason.len()));
-                }
+                },
                 Frame::Ack { acked_pns, .. } if acked_pns.len() > u16::MAX as usize => {
                     return Err(ProtocolError::TooManyAckedPns(acked_pns.len()));
-                }
-                _ => {}
+                },
+                _ => {},
             }
             total_len += frame.encoded_len();
         }
@@ -140,34 +123,27 @@ impl Packet {
 
         for frame in &self.frames {
             match frame {
-                Frame::Stream {
-                    stream_id,
-                    offset,
-                    data,
-                } => {
+                Frame::Stream { stream_id, offset, data } => {
                     buf.put_u8(FRAME_TYPE_STREAM);
                     buf.put_u64(*stream_id);
                     buf.put_u64(*offset);
                     buf.put_u16(data.len() as u16);
                     buf.put_slice(data);
-                }
-                Frame::Ack {
-                    largest_acked,
-                    acked_pns,
-                } => {
+                },
+                Frame::Ack { largest_acked, acked_pns } => {
                     buf.put_u8(FRAME_TYPE_ACK);
                     buf.put_u64(*largest_acked);
                     buf.put_u16(acked_pns.len() as u16);
                     for pn in acked_pns {
                         buf.put_u64(*pn);
                     }
-                }
+                },
                 Frame::ConnectionClose { error_code, reason } => {
                     buf.put_u8(FRAME_TYPE_CONNECTION_CLOSE);
                     buf.put_u16(*error_code);
                     buf.put_u16(reason.len() as u16);
                     buf.put_slice(reason);
-                }
+                },
             }
         }
 
@@ -184,11 +160,7 @@ impl Packet {
         let pn = buf.get_u64();
         let mut frames = Vec::new();
         let ensure = |buf: &Bytes, len: usize| -> Result<(), ProtocolError> {
-            if buf.remaining() < len {
-                Err(ProtocolError::TruncatedFrame)
-            } else {
-                Ok(())
-            }
+            if buf.remaining() < len { Err(ProtocolError::TruncatedFrame) } else { Ok(()) }
         };
 
         while buf.has_remaining() {
@@ -201,12 +173,8 @@ impl Packet {
                     let len = buf.get_u16() as usize;
                     ensure(&buf, len)?;
                     let data = buf.split_to(len);
-                    frames.push(Frame::Stream {
-                        stream_id,
-                        offset,
-                        data,
-                    });
-                }
+                    frames.push(Frame::Stream { stream_id, offset, data });
+                },
                 FRAME_TYPE_ACK => {
                     // largest_acked(8) + count(2) = 10 bytes
                     ensure(&buf, 10)?;
@@ -218,11 +186,8 @@ impl Packet {
                     for _ in 0..count {
                         acked_pns.push(buf.get_u64());
                     }
-                    frames.push(Frame::Ack {
-                        largest_acked,
-                        acked_pns,
-                    });
-                }
+                    frames.push(Frame::Ack { largest_acked, acked_pns });
+                },
                 FRAME_TYPE_CONNECTION_CLOSE => {
                     // error_code(2) + reason_len(2) = 4 bytes
                     ensure(&buf, 4)?;
@@ -231,15 +196,12 @@ impl Packet {
                     ensure(&buf, len)?;
                     let reason = buf.split_to(len);
                     frames.push(Frame::ConnectionClose { error_code, reason });
-                }
+                },
                 other => return Err(ProtocolError::UnknownFrameType(other)),
             }
         }
 
-        Ok(Packet {
-            header: PacketHeader { cid, pn },
-            frames,
-        })
+        Ok(Packet { header: PacketHeader { cid, pn }, frames })
     }
 
     /// Decodes a packet from a byte slice without panicking on malformed input.
@@ -255,25 +217,15 @@ mod tests {
     #[test]
     fn roundtrip_mixed_frames_and_wire_layout() {
         let pkt = Packet {
-            header: PacketHeader {
-                cid: 0x0102_0304_0506_0708,
-                pn: 42,
-            },
+            header: PacketHeader { cid: 0x0102_0304_0506_0708, pn: 42 },
             frames: vec![
-                Frame::Ack {
-                    largest_acked: 41,
-                    acked_pns: vec![39, 40, 41],
-                },
+                Frame::Ack { largest_acked: 41, acked_pns: vec![39, 40, 41] },
                 Frame::Stream {
                     stream_id: 7,
                     offset: 1024,
-                    data: Bytes::from_static(b"hello slipstream"),
+                    data: Bytes::from_static(b"hello spate"),
                 },
-                Frame::Stream {
-                    stream_id: 7,
-                    offset: 1038,
-                    data: Bytes::new(),
-                },
+                Frame::Stream { stream_id: 7, offset: 1038, data: Bytes::new() },
             ],
         };
 
@@ -297,20 +249,14 @@ mod tests {
     fn ack_only_and_empty_packets() {
         let ack_pkt = Packet {
             header: PacketHeader { cid: 1, pn: 2 },
-            frames: vec![Frame::Ack {
-                largest_acked: 10,
-                acked_pns: vec![],
-            }],
+            frames: vec![Frame::Ack { largest_acked: 10, acked_pns: vec![] }],
         };
         assert!(!ack_pkt.is_ack_eliciting());
         let mut buf = BytesMut::new();
         ack_pkt.encode(&mut buf).unwrap();
         assert_eq!(Packet::decode(&buf).unwrap(), ack_pkt);
 
-        let empty_pkt = Packet {
-            header: PacketHeader { cid: 9, pn: 0 },
-            frames: vec![],
-        };
+        let empty_pkt = Packet { header: PacketHeader { cid: 9, pn: 0 }, frames: vec![] };
         assert!(!empty_pkt.is_ack_eliciting());
         buf.clear();
         empty_pkt.encode(&mut buf).unwrap();
@@ -330,19 +276,13 @@ mod tests {
         // Unknown frame type
         let mut bad_type = vec![0u8; PACKET_HEADER_LEN];
         bad_type.push(0x99);
-        assert_eq!(
-            Packet::decode(&bad_type),
-            Err(ProtocolError::UnknownFrameType(0x99))
-        );
+        assert_eq!(Packet::decode(&bad_type), Err(ProtocolError::UnknownFrameType(0x99)));
 
         // Truncated stream frame header (< 18 bytes after type)
         let mut trunc_stream_hdr = vec![0u8; PACKET_HEADER_LEN];
         trunc_stream_hdr.push(FRAME_TYPE_STREAM);
         trunc_stream_hdr.extend_from_slice(&[0u8; 17]);
-        assert_eq!(
-            Packet::decode(&trunc_stream_hdr),
-            Err(ProtocolError::TruncatedFrame)
-        );
+        assert_eq!(Packet::decode(&trunc_stream_hdr), Err(ProtocolError::TruncatedFrame));
 
         // Truncated stream payload (declares 10 bytes, only 4 provided)
         let mut trunc_stream_data = BytesMut::new();
@@ -353,19 +293,13 @@ mod tests {
         trunc_stream_data.put_u64(0);
         trunc_stream_data.put_u16(10);
         trunc_stream_data.put_slice(b"abcd");
-        assert_eq!(
-            Packet::decode(&trunc_stream_data),
-            Err(ProtocolError::TruncatedFrame)
-        );
+        assert_eq!(Packet::decode(&trunc_stream_data), Err(ProtocolError::TruncatedFrame));
 
         // Truncated ack frame header (< 10 bytes after type)
         let mut trunc_ack_hdr = vec![0u8; PACKET_HEADER_LEN];
         trunc_ack_hdr.push(FRAME_TYPE_ACK);
         trunc_ack_hdr.extend_from_slice(&[0u8; 9]);
-        assert_eq!(
-            Packet::decode(&trunc_ack_hdr),
-            Err(ProtocolError::TruncatedFrame)
-        );
+        assert_eq!(Packet::decode(&trunc_ack_hdr), Err(ProtocolError::TruncatedFrame));
 
         // Truncated ack PNs (count = u16::MAX, no PNs following)
         let mut trunc_ack_pns = BytesMut::new();
@@ -374,10 +308,7 @@ mod tests {
         trunc_ack_pns.put_u8(FRAME_TYPE_ACK);
         trunc_ack_pns.put_u64(100);
         trunc_ack_pns.put_u16(u16::MAX);
-        assert_eq!(
-            Packet::decode(&trunc_ack_pns),
-            Err(ProtocolError::TruncatedFrame)
-        );
+        assert_eq!(Packet::decode(&trunc_ack_pns), Err(ProtocolError::TruncatedFrame));
     }
 
     #[test]
@@ -440,10 +371,7 @@ mod tests {
         let mut trunc_hdr = vec![0u8; PACKET_HEADER_LEN];
         trunc_hdr.push(FRAME_TYPE_CONNECTION_CLOSE);
         trunc_hdr.extend_from_slice(&[0u8; 3]);
-        assert_eq!(
-            Packet::decode(&trunc_hdr),
-            Err(ProtocolError::TruncatedFrame)
-        );
+        assert_eq!(Packet::decode(&trunc_hdr), Err(ProtocolError::TruncatedFrame));
 
         // Truncated reason payload
         let mut trunc_reason = BytesMut::new();
@@ -453,10 +381,7 @@ mod tests {
         trunc_reason.put_u16(0);
         trunc_reason.put_u16(10);
         trunc_reason.put_slice(b"abc");
-        assert_eq!(
-            Packet::decode(&trunc_reason),
-            Err(ProtocolError::TruncatedFrame)
-        );
+        assert_eq!(Packet::decode(&trunc_reason), Err(ProtocolError::TruncatedFrame));
 
         // Oversized reason
         let too_long = Packet {
@@ -471,5 +396,38 @@ mod tests {
             too_long.encode(&mut buf),
             Err(ProtocolError::PayloadTooLarge(u16::MAX as usize + 1))
         );
+    }
+
+    #[test]
+    fn frame_lengths_multi_frame_roundtrip_and_error_trait() {
+        let frames = vec![
+            Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"abc") },
+            Frame::Ack { largest_acked: 9, acked_pns: vec![7, 8, 9] },
+            Frame::ConnectionClose { error_code: 3, reason: Bytes::from_static(b"bye") },
+        ];
+        for frame in &frames {
+            assert!(frame.encoded_len() >= 3);
+        }
+        let pkt = Packet { header: PacketHeader { cid: 5, pn: 6 }, frames };
+        let mut buf = BytesMut::new();
+        pkt.encode(&mut buf).unwrap();
+        assert_eq!(buf.len(), pkt.encoded_len());
+        assert_eq!(Packet::decode_bytes(buf.freeze()).unwrap(), pkt);
+
+        let mut close_buf = BytesMut::new();
+        Packet {
+            header: PacketHeader { cid: 1, pn: 2 },
+            frames: vec![Frame::ConnectionClose { error_code: 7, reason: Bytes::new() }],
+        }
+        .encode(&mut close_buf)
+        .unwrap();
+        let decoded = Packet::decode(&close_buf).unwrap();
+        assert_eq!(
+            decoded.frames,
+            vec![Frame::ConnectionClose { error_code: 7, reason: Bytes::new() }]
+        );
+
+        let err: &dyn std::error::Error = &ProtocolError::TruncatedHeader;
+        assert!(!err.to_string().is_empty());
     }
 }

@@ -10,7 +10,7 @@ use tokio::net::{ToSocketAddrs, UdpSocket};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::connection::{Connection, spawn_connection};
+use crate::connection::{Connection, SpawnConfig, spawn_connection};
 use crate::protocol::{MAX_DATAGRAM_SIZE, Packet};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 2048;
@@ -96,21 +96,14 @@ impl EndpointConfig {
             ));
         }
         let check = |ok: bool, msg: &'static str| {
-            if ok {
-                Ok(())
-            } else {
-                Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
-            }
+            if ok { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidInput, msg)) }
         };
         check(
             self.min_cwnd > 0 && self.max_cwnd >= self.min_cwnd,
             "cwnd bounds require 0 < min_cwnd <= max_cwnd",
         )?;
         check(!self.rto.is_zero(), "rto must be greater than zero")?;
-        check(
-            self.ack_batch_threshold > 0,
-            "ack_batch_threshold must be greater than zero",
-        )?;
+        check(self.ack_batch_threshold > 0, "ack_batch_threshold must be greater than zero")?;
         check(
             self.max_connections > 0
                 && self.max_concurrent_streams > 0
@@ -152,9 +145,7 @@ impl Drop for Endpoint {
 
 impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Endpoint")
-            .field("local_addr", &self.socket.local_addr())
-            .finish()
+        f.debug_struct("Endpoint").field("local_addr", &self.socket.local_addr()).finish()
     }
 }
 
@@ -176,12 +167,7 @@ impl Endpoint {
 
         let demux_handle = tokio::spawn(run_demux(socket.clone(), cmd_rx, accept_tx, config));
 
-        Ok(Self {
-            socket,
-            cmd_tx,
-            accept_rx: Mutex::new(accept_rx),
-            demux_handle,
-        })
+        Ok(Self { socket, cmd_tx, accept_rx: Mutex::new(accept_rx), demux_handle })
     }
 
     /// Returns the local socket address this endpoint is bound to.
@@ -193,15 +179,10 @@ impl Endpoint {
     pub async fn connect(&self, addr: SocketAddr, cid: u64) -> io::Result<Connection> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(DemuxCmd::RegisterClient {
-                cid,
-                peer_addr: addr,
-                reply,
-            })
+            .send(DemuxCmd::RegisterClient { cid, peer_addr: addr, reply })
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "endpoint closed"))?;
-        rx.await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "demux task stopped"))?
+        rx.await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "demux task stopped"))?
     }
 
     /// Accepts the next inbound [`Connection`] discovered by the demultiplexer.
@@ -219,13 +200,17 @@ impl Endpoint {
     }
 }
 
+struct DemuxContext<'a> {
+    socket: &'a Arc<UdpSocket>,
+    accept_tx: &'a mpsc::UnboundedSender<Connection>,
+    config: &'a EndpointConfig,
+}
+
 fn dispatch_datagram(
     src_addr: SocketAddr,
     datagram: bytes::Bytes,
     routes: &mut HashMap<u64, mpsc::Sender<(SocketAddr, Packet)>>,
-    socket: &Arc<UdpSocket>,
-    accept_tx: &mpsc::UnboundedSender<Connection>,
-    config: &EndpointConfig,
+    ctx: &DemuxContext<'_>,
 ) -> bool {
     let Ok(pkt) = Packet::decode_bytes(datagram) else {
         return false;
@@ -237,31 +222,31 @@ fn dispatch_datagram(
             Err(mpsc::error::TrySendError::Closed((_, returned))) => {
                 routes.remove(&cid);
                 returned
-            }
+            },
         }
     } else {
         pkt
     };
-    if routes.len() >= config.max_connections {
+    if routes.len() >= ctx.config.max_connections {
         routes.retain(|_, tx| !tx.is_closed());
-        if routes.len() >= config.max_connections {
+        if routes.len() >= ctx.config.max_connections {
             return false;
         }
     }
     let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
-    let conn = spawn_connection(
+    let conn = spawn_connection(SpawnConfig {
         cid,
-        socket.clone(),
-        src_addr,
+        socket: ctx.socket.clone(),
+        peer_addr: src_addr,
         pkt_rx,
-        pkt_tx.clone(),
-        config.clone(),
-        true,
-        false,
-    );
+        pkt_tx_self: pkt_tx.clone(),
+        config: ctx.config.clone(),
+        is_server: true,
+        is_connected: false,
+    });
     let _ = pkt_tx.try_send((src_addr, pkt));
     routes.insert(cid, pkt_tx);
-    let _ = accept_tx.send(conn);
+    let _ = ctx.accept_tx.send(conn);
     true
 }
 
@@ -274,7 +259,7 @@ async fn recv_datagram(
         Some(peer) => {
             socket.recv_buf(slab).await?;
             peer
-        }
+        },
         None => socket.recv_buf_from(slab).await?.1,
     })
 }
@@ -288,7 +273,7 @@ fn try_recv_datagram(
         Some(peer) => {
             socket.try_recv_buf(slab)?;
             peer
-        }
+        },
         None => socket.try_recv_buf_from(slab)?.1,
     })
 }
@@ -304,6 +289,7 @@ async fn run_demux(
     let mut slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
     let mut connected_peer: Option<SocketAddr> = None;
     let mut has_accepted_inbound = false;
+    let demux_ctx = DemuxContext { socket: &socket, accept_tx: &accept_tx, config: &config };
 
     loop {
         if slab.capacity() < MAX_DATAGRAM_SIZE {
@@ -314,7 +300,7 @@ async fn run_demux(
                 let Ok(mut src_addr) = recv_res else { break; };
                 for i in 0..64 {
                     let datagram = slab.split().freeze();
-                    has_accepted_inbound |= dispatch_datagram(src_addr, datagram, &mut routes, &socket, &accept_tx, &config);
+                    has_accepted_inbound |= dispatch_datagram(src_addr, datagram, &mut routes, &demux_ctx);
                     if i == 63 { break; }
                     if slab.capacity() < MAX_DATAGRAM_SIZE {
                         slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
@@ -339,7 +325,16 @@ async fn run_demux(
                         }
                         let is_connected = connected_peer == Some(peer_addr);
                         let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
-                        let conn = spawn_connection(cid, socket.clone(), peer_addr, pkt_rx, pkt_tx.clone(), config.clone(), false, is_connected);
+                        let conn = spawn_connection(SpawnConfig {
+                            cid,
+                            socket: socket.clone(),
+                            peer_addr,
+                            pkt_rx,
+                            pkt_tx_self: pkt_tx.clone(),
+                            config: config.clone(),
+                            is_server: false,
+                            is_connected,
+                        });
                         routes.insert(cid, pkt_tx);
                         let _ = reply.send(Ok(conn));
                     }
@@ -386,10 +381,7 @@ mod tests {
 
         let mut s1_tx = conn1.open_stream(1).await.unwrap();
         // Opening duplicate stream ID returns AlreadyExists
-        assert_eq!(
-            conn1.open_stream(1).await.unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
+        assert_eq!(conn1.open_stream(1).await.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         let mut s2_tx = conn2.open_stream(1).await.unwrap();
 
         s1_tx.write_all(b"msg-for-1001").await.unwrap();
@@ -450,45 +442,21 @@ mod tests {
     #[tokio::test]
     async fn config_validation_and_max_connections_limit() {
         let invalid_cases = [
-            EndpointConfig {
-                max_chunk_size: 0,
-                ..EndpointConfig::default()
-            },
-            EndpointConfig {
-                min_cwnd: 0,
-                ..EndpointConfig::default()
-            },
-            EndpointConfig {
-                rto: Duration::ZERO,
-                ..EndpointConfig::default()
-            },
-            EndpointConfig {
-                ack_batch_threshold: 0,
-                ..EndpointConfig::default()
-            },
-            EndpointConfig {
-                max_connections: 0,
-                ..EndpointConfig::default()
-            },
-            EndpointConfig {
-                idle_timeout: Some(Duration::ZERO),
-                ..EndpointConfig::default()
-            },
+            EndpointConfig { max_chunk_size: 0, ..EndpointConfig::default() },
+            EndpointConfig { min_cwnd: 0, ..EndpointConfig::default() },
+            EndpointConfig { rto: Duration::ZERO, ..EndpointConfig::default() },
+            EndpointConfig { ack_batch_threshold: 0, ..EndpointConfig::default() },
+            EndpointConfig { max_connections: 0, ..EndpointConfig::default() },
+            EndpointConfig { idle_timeout: Some(Duration::ZERO), ..EndpointConfig::default() },
         ];
         for cfg in invalid_cases {
-            assert_eq!(
-                cfg.validate().unwrap_err().kind(),
-                io::ErrorKind::InvalidInput
-            );
+            assert_eq!(cfg.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }
 
         // Server allows at most 1 active connection
         let server = Endpoint::bind_with_config(
             "127.0.0.1:0",
-            EndpointConfig {
-                max_connections: 1,
-                ..EndpointConfig::default()
-            },
+            EndpointConfig { max_connections: 1, ..EndpointConfig::default() },
         )
         .await
         .unwrap();
@@ -505,10 +473,143 @@ mod tests {
         let c2 = client.connect(server_addr, 2).await.unwrap();
         let mut s2 = c2.open_stream(1).await.unwrap();
         s2.write_all(b"rejected").await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(120), server.accept())
-                .await
-                .is_err()
+        assert!(tokio::time::timeout(Duration::from_millis(120), server.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn config_validation_bounds_and_bind_errors() {
+        let too_large = EndpointConfig {
+            max_chunk_size: MAX_DATAGRAM_SIZE - PACKET_OVERHEAD_BYTES + 1,
+            ..EndpointConfig::default()
+        };
+        let err = too_large.validate().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("max_chunk_size must be in 1..="));
+
+        let bad_cwnd = EndpointConfig { min_cwnd: 10, max_cwnd: 5, ..EndpointConfig::default() };
+        assert_eq!(bad_cwnd.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        for cfg in [
+            EndpointConfig { max_concurrent_streams: 0, ..EndpointConfig::default() },
+            EndpointConfig { max_stream_ooo_bytes: 0, ..EndpointConfig::default() },
+        ] {
+            assert_eq!(cfg.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(Endpoint::bind_with_config("127.0.0.1:0", bad_cwnd).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dispatch_datagram_routes_and_limits() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (accept_tx, mut accept_rx) = mpsc::unbounded_channel();
+        let config = EndpointConfig { max_connections: 1, ..EndpointConfig::default() };
+        let ctx = DemuxContext { socket: &socket, accept_tx: &accept_tx, config: &config };
+        let mut routes: HashMap<u64, mpsc::Sender<(SocketAddr, Packet)>> = HashMap::new();
+        let src: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+        assert!(!dispatch_datagram(src, bytes::Bytes::from_static(b"bad"), &mut routes, &ctx));
+
+        let mut buf = BytesMut::new();
+        Packet { header: crate::protocol::PacketHeader { cid: 42, pn: 1 }, frames: vec![] }
+            .encode(&mut buf)
+            .unwrap();
+        let datagram = bytes::Bytes::from(buf.to_vec());
+
+        // Closed route is removed and a new connection is created.
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        routes.insert(42, tx);
+        assert!(dispatch_datagram(src, datagram.clone(), &mut routes, &ctx));
+        assert!(accept_rx.try_recv().is_ok());
+
+        // Open route with free capacity consumes the datagram without accepting a new connection.
+        let (tx, _rx) = mpsc::channel(1);
+        routes.insert(42, tx);
+        assert!(!dispatch_datagram(src, datagram.clone(), &mut routes, &ctx));
+
+        // Full route drops the datagram.
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send((
+            src,
+            Packet { header: crate::protocol::PacketHeader { cid: 42, pn: 2 }, frames: vec![] },
+        ))
+        .unwrap();
+        routes.insert(42, tx);
+        assert!(!dispatch_datagram(src, datagram.clone(), &mut routes, &ctx));
+
+        // max_connections reached while an open route remains.
+        let (tx2, _rx2) = mpsc::channel(1);
+        routes.insert(43, tx2);
+        assert!(!dispatch_datagram(src, datagram.clone(), &mut routes, &ctx));
+
+        // Closed routes are purged before enforcing the connection limit.
+        routes.clear();
+        let (tx3, rx3) = mpsc::channel(1);
+        drop(rx3);
+        routes.insert(43, tx3);
+        assert!(dispatch_datagram(src, datagram, &mut routes, &ctx));
+        assert!(accept_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn recv_and_try_recv_datagram_connected_and_unconnected() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let mut slab = BytesMut::with_capacity(64);
+
+        client.send_to(b"abc", server_addr).await.unwrap();
+        assert_eq!(recv_datagram(&server, &mut slab, None).await.unwrap(), client_addr);
+        assert_eq!(&slab[..], b"abc");
+        slab.clear();
+        assert!(try_recv_datagram(&server, &mut slab, None).is_err());
+
+        client.send_to(b"def", server_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(try_recv_datagram(&server, &mut slab, None).unwrap(), client_addr);
+        assert_eq!(&slab[..], b"def");
+        slab.clear();
+
+        let conn_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        conn_sock.connect(client_addr).await.unwrap();
+        let conn_addr = conn_sock.local_addr().unwrap();
+        client.send_to(b"ghi", conn_addr).await.unwrap();
+        assert_eq!(
+            recv_datagram(&conn_sock, &mut slab, Some(client_addr)).await.unwrap(),
+            client_addr
         );
+        assert_eq!(&slab[..], b"ghi");
+        slab.clear();
+
+        client.send_to(b"jkl", conn_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            try_recv_datagram(&conn_sock, &mut slab, Some(client_addr)).unwrap(),
+            client_addr
+        );
+        assert_eq!(&slab[..], b"jkl");
+    }
+
+    #[tokio::test]
+    async fn endpoint_connect_after_close_and_batch_receive() {
+        let ep = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        let ep_addr = ep.local_addr().unwrap();
+        ep.close().await;
+        assert_eq!(ep.connect(ep_addr, 1).await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+
+        // Exercise batched datagram draining in run_demux.
+        let server = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let raw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = BytesMut::new();
+        Packet { header: crate::protocol::PacketHeader { cid: 900, pn: 1 }, frames: vec![] }
+            .encode(&mut buf)
+            .unwrap();
+        for _ in 0..3 {
+            raw.send_to(&buf, server_addr).await.unwrap();
+        }
+        let conn = server.accept().await.unwrap();
+        assert_eq!(conn.cid(), 900);
+        server.close().await;
     }
 }

@@ -135,10 +135,10 @@ impl StreamRecvBuffer {
         match entry {
             Entry::Occupied(mut e) => {
                 e.insert(adj_data);
-            }
+            },
             Entry::Vacant(e) => {
                 e.insert(adj_data);
-            }
+            },
         }
         (0, false)
     }
@@ -149,10 +149,7 @@ impl StreamRecvBuffer {
             if chunk_off > self.next_offset {
                 break;
             }
-            let chunk = self
-                .ooo_buffer
-                .remove(&chunk_off)
-                .expect("first_key_value entry exists");
+            let chunk = self.ooo_buffer.remove(&chunk_off).expect("first_key_value entry exists");
             self.ooo_bytes -= chunk.len();
             let chunk_end = chunk_off.saturating_add(chunk.len() as u64);
             if chunk_end <= self.next_offset {
@@ -192,10 +189,7 @@ impl std::fmt::Debug for Stream {
         f.debug_struct("Stream")
             .field("stream_id", &self.stream_id)
             .field("read_buf_len", &self.read_buf.len())
-            .field(
-                "max_chunk_size",
-                &self.effective_chunk_size.load(Ordering::Relaxed),
-            )
+            .field("max_chunk_size", &self.effective_chunk_size.load(Ordering::Relaxed))
             .field("shutdown_sent", &self.shutdown_sent)
             .finish()
     }
@@ -258,11 +252,11 @@ impl Stream {
                     Poll::Ready(Ok(permit)) => {
                         self.reserve_fut = None;
                         return Poll::Ready(Ok(permit));
-                    }
+                    },
                     Poll::Ready(Err(_)) => {
                         self.reserve_fut = None;
                         return Poll::Ready(Err(broken_pipe("connection closed")));
-                    }
+                    },
                     Poll::Pending => return Poll::Pending,
                 }
             }
@@ -270,10 +264,10 @@ impl Stream {
                 Ok(permit) => return Poll::Ready(Ok(permit)),
                 Err(TrySendError::Full(tx)) => {
                     self.reserve_fut = Some(Box::pin(tx.reserve_owned()))
-                }
+                },
                 Err(TrySendError::Closed(_)) => {
                     return Poll::Ready(Err(broken_pipe("connection closed")));
-                }
+                },
             }
         }
     }
@@ -303,7 +297,7 @@ impl AsyncRead for Stream {
                         continue;
                     }
                     self.read_buf = chunk;
-                }
+                },
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Pending => return Poll::Pending,
             }
@@ -333,11 +327,11 @@ impl AsyncWrite for Stream {
                     let data = Self::alloc_write_chunk(&mut this.write_slab, &buf[..chunk_len]);
                     permit.send(StreamWriteCmd::Data { stream_id, data });
                     return Poll::Ready(Ok(chunk_len));
-                }
+                },
                 Err(TrySendError::Closed(())) => {
                     return Poll::Ready(Err(broken_pipe("connection closed")));
-                }
-                Err(TrySendError::Full(())) => {}
+                },
+                Err(TrySendError::Full(())) => {},
             }
         }
         let permit = match this.poll_reserve_permit(cx) {
@@ -411,11 +405,7 @@ mod tests {
         assert_eq!(gapped.next_offset(), 14);
         assert_eq!(
             collect_ready(&mut gapped),
-            b"middle"
-                .iter()
-                .chain(b"tail".iter())
-                .copied()
-                .collect::<Vec<u8>>()
+            b"middle".iter().chain(b"tail".iter()).copied().collect::<Vec<u8>>()
         );
     }
 
@@ -499,11 +489,11 @@ mod tests {
                     assert_eq!(stream_id, 42);
                     assert!(data.len() <= 4);
                     collected.extend_from_slice(&data);
-                }
+                },
                 StreamWriteCmd::Finish { stream_id } => {
                     assert_eq!(stream_id, 42);
                     saw_finish = true;
-                }
+                },
             }
         }
         writer.await.unwrap();
@@ -519,18 +509,9 @@ mod tests {
         let mut stream =
             Stream::with_shared_chunk_size(1, app_rx, write_tx, Arc::new(AtomicUsize::new(1024)));
 
-        assert_eq!(
-            stream.write(b"abc").await.unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
-        assert_eq!(
-            stream.flush().await.unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
-        assert_eq!(
-            stream.finish().await.unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
+        assert_eq!(stream.write(b"abc").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(stream.flush().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(stream.finish().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]
@@ -550,5 +531,88 @@ mod tests {
         assert_eq!(buf.insert(0, Bytes::from_static(b"0000")), 12);
         assert_eq!(buf.ooo_bytes(), 0);
         assert_eq!(collect_ready(&mut buf), b"00001234abcd");
+    }
+
+    #[test]
+    fn recv_buffer_default_fin_overlap_collision_and_quota() {
+        let mut buf = StreamRecvBuffer::default();
+        assert_eq!(buf.ooo_bytes(), 0);
+        assert_eq!(buf.next_offset(), 0);
+        assert!(!buf.is_eof());
+
+        // Repeated FIN keeps the minimum offset; duplicate and overlapping data are trimmed.
+        assert_eq!(buf.insert(10, Bytes::new()), 0);
+        assert_eq!(buf.insert(4, Bytes::new()), 0);
+        assert_eq!(buf.insert(0, Bytes::from_static(b"abcdefghij")), 10);
+        assert!(!buf.is_eof());
+        assert_eq!(collect_ready(&mut buf), b"abcdefghij");
+        assert!(buf.is_eof());
+        assert_eq!(buf.insert(0, Bytes::from_static(b"old")), 0);
+        assert_eq!(buf.insert(8, Bytes::from_static(b"ijXY")), 2);
+        assert_eq!(buf.next_offset(), 12);
+        assert_eq!(collect_ready(&mut buf), b"XY");
+
+        // OOO collision keeps the longer slice (Vacant then Occupied).
+        let mut collision = StreamRecvBuffer::new();
+        assert_eq!(collision.insert(4, Bytes::from_static(b"ab")), 0);
+        assert_eq!(collision.insert(4, Bytes::from_static(b"abcd")), 0);
+        assert_eq!(collision.insert(4, Bytes::from_static(b"a")), 0);
+        assert_eq!(collision.ooo_bytes(), 4);
+
+        // Quota rejection reports dropped=true; draining skips fully covered OOO chunks.
+        let mut limited = StreamRecvBuffer::with_max_ooo_bytes(4);
+        assert_eq!(limited.insert(4, Bytes::from_static(b"ab")), 0);
+        assert_eq!(limited.insert_tracked(4, Bytes::from_static(b"abcdef")), (0, true));
+        assert_eq!(limited.insert_tracked(4, Bytes::from_static(b"a")), (0, false));
+        assert_eq!(limited.insert(0, Bytes::from_static(b"012345")), 6);
+        assert_eq!(limited.ooo_bytes(), 0);
+        assert_eq!(limited.next_offset(), 6);
+    }
+
+    #[test]
+    fn stream_poll_read_write_edge_cases() {
+        let (app_tx, app_rx) = mpsc::unbounded_channel();
+        let (write_tx, mut write_rx) = mpsc::channel(1);
+        let mut stream =
+            Stream::with_shared_chunk_size(7, app_rx, write_tx, Arc::new(AtomicUsize::new(16)));
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Zero-length read completes immediately.
+        let mut empty = [0u8; 0];
+        let mut rb = ReadBuf::new(&mut empty);
+        assert!(matches!(Pin::new(&mut stream).poll_read(&mut cx, &mut rb), Poll::Ready(Ok(()))));
+
+        // Pending read when no chunk is queued; empty chunk is skipped.
+        let mut buf = [0u8; 4];
+        let mut rb = ReadBuf::new(&mut buf);
+        assert!(matches!(Pin::new(&mut stream).poll_read(&mut cx, &mut rb), Poll::Pending));
+        app_tx.send(Bytes::new()).unwrap();
+        app_tx.send(Bytes::from_static(b"ok")).unwrap();
+        let mut rb = ReadBuf::new(&mut buf);
+        assert!(matches!(Pin::new(&mut stream).poll_read(&mut cx, &mut rb), Poll::Ready(Ok(()))));
+        assert_eq!(rb.filled(), b"ok");
+
+        // Empty write returns 0.
+        assert!(matches!(Pin::new(&mut stream).poll_write(&mut cx, b""), Poll::Ready(Ok(0))));
+
+        // Fill the channel, then exercise reserve_fut Pending -> Ready(Ok) -> Ready(Err).
+        assert!(matches!(Pin::new(&mut stream).poll_write(&mut cx, b"aaaa"), Poll::Ready(Ok(4))));
+        assert!(matches!(Pin::new(&mut stream).poll_write(&mut cx, b"bbbb"), Poll::Pending));
+        let _ = write_rx.try_recv().unwrap();
+        assert!(matches!(Pin::new(&mut stream).poll_write(&mut cx, b"cccc"), Poll::Ready(Ok(4))));
+        assert!(matches!(Pin::new(&mut stream).poll_write(&mut cx, b"dddd"), Poll::Pending));
+        drop(write_rx);
+        let err = match Pin::new(&mut stream).poll_write(&mut cx, b"eeee") {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected Ready(Err), got {other:?}"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        // EOF after sender closes.
+        drop(app_tx);
+        let mut rb = ReadBuf::new(&mut buf);
+        assert!(matches!(Pin::new(&mut stream).poll_read(&mut cx, &mut rb), Poll::Ready(Ok(()))));
+        assert_eq!(rb.filled().len(), 0);
     }
 }

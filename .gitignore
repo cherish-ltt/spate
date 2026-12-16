@@ -1,2 +1,13 @@
+# Rust
+/target/
 /target
+**/*.rs.bk
+*.pdb
+
+# macOS
 .DS_Store
+
+# IDE
+.vscode/
+.idea/
+*.swp

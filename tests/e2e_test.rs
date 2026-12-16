@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use slipstream::{Endpoint, EndpointConfig};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use sha2::{Digest, Sha256};
+use spate::{Endpoint, EndpointConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
@@ -27,9 +27,7 @@ async fn e2e_30pct_loss_multistream_and_connection_migration() {
         ack_delay: Duration::from_millis(2),
         ..EndpointConfig::default()
     };
-    let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg)
-        .await
-        .unwrap();
+    let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg).await.unwrap();
     let server_addr = server.local_addr().unwrap();
 
     let sent_attempts = Arc::new(AtomicU64::new(0));
@@ -54,9 +52,7 @@ async fn e2e_30pct_loss_multistream_and_connection_migration() {
         ..EndpointConfig::default()
     };
 
-    let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg)
-        .await
-        .unwrap();
+    let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.unwrap();
     let initial_client_addr = client.local_addr().unwrap();
 
     let data_s1 = make_test_payload(0x1111_1111, STREAM_SIZE);
@@ -68,10 +64,7 @@ async fn e2e_30pct_loss_multistream_and_connection_migration() {
         let srv_conn = server.accept().await.expect("server accept connection");
         let mut rx_tasks = Vec::new();
         for _ in 0..2 {
-            let mut stream = srv_conn
-                .accept_stream()
-                .await
-                .expect("server accept stream");
+            let mut stream = srv_conn.accept_stream().await.expect("server accept stream");
             rx_tasks.push(tokio::spawn(async move {
                 let id = stream.stream_id();
                 let mut received = Vec::with_capacity(STREAM_SIZE);
@@ -95,10 +88,8 @@ async fn e2e_30pct_loss_multistream_and_connection_migration() {
     let mut s2 = client_conn.open_stream(2).await.unwrap();
 
     // Phase 1: send first 50% on both streams concurrently
-    let (r1, r2) = tokio::join!(
-        s1.write_all(&data_s1[..HALF_SIZE]),
-        s2.write_all(&data_s2[..HALF_SIZE]),
-    );
+    let (r1, r2) =
+        tokio::join!(s1.write_all(&data_s1[..HALF_SIZE]), s2.write_all(&data_s2[..HALF_SIZE]),);
     r1.unwrap();
     r2.unwrap();
     client_conn.flush().await.unwrap();
@@ -159,9 +150,7 @@ async fn e2e_extreme_loss_30_50_70_integrity() {
             log_migrations: false,
             ..EndpointConfig::default()
         };
-        let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg)
-            .await
-            .unwrap();
+        let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg).await.unwrap();
         let server_addr = server.local_addr().unwrap();
 
         let sent_attempts = Arc::new(AtomicU64::new(0));
@@ -186,9 +175,7 @@ async fn e2e_extreme_loss_30_50_70_integrity() {
             ..EndpointConfig::default()
         };
 
-        let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg)
-            .await
-            .unwrap();
+        let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.unwrap();
         let payload = make_test_payload(seed, EXTREME_SIZE);
         let expected_sha = Sha256::digest(&payload).to_vec();
 
@@ -203,18 +190,20 @@ async fn e2e_extreme_loss_30_50_70_integrity() {
         let client_conn = client.connect(server_addr, seed).await.unwrap();
         let mut stream = client_conn.open_stream(1).await.unwrap();
 
+        let client_timeout = format!("extreme loss {rate} timed out on client");
         tokio::time::timeout(Duration::from_secs(20), async {
             stream.write_all(&payload).await.unwrap();
             stream.shutdown().await.unwrap();
             client_conn.flush().await.unwrap();
         })
         .await
-        .unwrap_or_else(|_| panic!("extreme loss {rate} timed out on client"));
+        .expect(&client_timeout);
 
+        let server_timeout = format!("extreme loss {rate} timed out on server");
         let (_server, _srv_conn, received) =
             tokio::time::timeout(Duration::from_secs(20), server_task)
                 .await
-                .unwrap_or_else(|_| panic!("extreme loss {rate} timed out on server"))
+                .expect(&server_timeout)
                 .unwrap();
 
         assert_eq!(received.len(), EXTREME_SIZE, "size mismatch at loss={rate}");
@@ -246,9 +235,7 @@ async fn e2e_ooo_quota_overflow_retransmits_instead_of_truncating() {
         log_migrations: false,
         ..EndpointConfig::default()
     };
-    let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg)
-        .await
-        .unwrap();
+    let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg).await.unwrap();
     let server_addr = server.local_addr().unwrap();
 
     let rng = Arc::new(Mutex::new(StdRng::seed_from_u64(0x0D3D_2201)));
@@ -262,9 +249,7 @@ async fn e2e_ooo_quota_overflow_retransmits_instead_of_truncating() {
         })),
         ..EndpointConfig::default()
     };
-    let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg)
-        .await
-        .unwrap();
+    let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.unwrap();
 
     let payload = make_test_payload(0x0D3D_2201, SIZE);
     let expected_sha = Sha256::digest(&payload).to_vec();

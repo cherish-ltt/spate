@@ -102,6 +102,7 @@ async fn main() -> std::io::Result<()> {
 - [docs/architecture.md](docs/architecture.md) — 并发架构、可靠性状态机与连接迁移流程
 - [docs/production-guide.md](docs/production-guide.md) — 生产配置项、DoS 资源限额、监控指标与系统调优
 - [docs/benchmarks.md](docs/benchmarks.md) — 基准测试复现方法、全量实测数据与调优演进
+- [docs/update/v0.1.2026121723.md](docs/update/v0.1.2026121723.md) — 版本更新日志与发版说明（`v0.1.2026121723`）
 
 ## 贡献指南
 

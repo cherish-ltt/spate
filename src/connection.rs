@@ -16,10 +16,10 @@ use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet, Packe
 use crate::stream::{Stream, StreamRecvBuffer, StreamWriteCmd};
 
 const MAX_ACK_PNS_PER_FRAME: usize = 128;
-const WRITE_CHANNEL_CAPACITY: usize = 512;
-const PMTU_MAX_CANDIDATE: usize = 8960;
+const WRITE_CHANNEL_CAPACITY: usize = 32;
+const PMTU_MAX_CANDIDATE: usize = MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19;
 const PMTU_PROBE_CANDIDATES: [usize; 2] = [4096, PMTU_MAX_CANDIDATE];
-const PMTU_WARMUP_ACKS: u64 = 32;
+const PMTU_WARMUP_ACKS: u64 = 4;
 const PMTU_MAX_PROBE_ATTEMPTS: u8 = 8;
 
 fn broken_pipe(msg: &'static str) -> io::Error {
@@ -420,6 +420,9 @@ impl ReliabilityState {
 struct StreamState {
     send_offset: u64,
     fin_sent: bool,
+    send_queue: VecDeque<Bytes>,
+    fin_queued: bool,
+    in_ready_queue: bool,
     recv_buf: StreamRecvBuffer,
     app_tx: Option<mpsc::UnboundedSender<Bytes>>,
 }
@@ -429,6 +432,9 @@ impl StreamState {
         Self {
             send_offset: 0,
             fin_sent: false,
+            send_queue: VecDeque::new(),
+            fin_queued: false,
+            in_ready_queue: false,
             recv_buf: StreamRecvBuffer::with_max_ooo_bytes(max_ooo_bytes),
             app_tx: Some(app_tx),
         }
@@ -633,13 +639,13 @@ pub(crate) fn spawn_connection(
         flush_waiters: Vec::new(),
         metrics: metrics.clone(),
         last_activity: Instant::now(),
-        effective_chunk_size: Arc::new(AtomicUsize::new(config.max_chunk_size.max(1))),
+        effective_chunk_size: config.max_chunk_size.max(1),
         pmtu_acked_packets: 0,
         pmtu_stage: 0,
         pmtu_probe: None,
         pmtu_attempts: 0,
         pmtu_done: config.max_chunk_size >= PMTU_MAX_CANDIDATE,
-        pending_write_cmds: VecDeque::new(),
+        ready_send_streams: VecDeque::new(),
         config,
         is_server,
         is_connected,
@@ -676,13 +682,13 @@ struct ConnectionActor {
     flush_waiters: Vec<oneshot::Sender<io::Result<()>>>,
     metrics: Arc<ConnectionMetrics>,
     last_activity: Instant,
-    effective_chunk_size: Arc<AtomicUsize>,
+    effective_chunk_size: usize,
     pmtu_acked_packets: u64,
     pmtu_stage: usize,
     pmtu_probe: Option<(u64, usize)>,
     pmtu_attempts: u8,
     pmtu_done: bool,
-    pending_write_cmds: VecDeque<StreamWriteCmd>,
+    ready_send_streams: VecDeque<u64>,
     config: EndpointConfig,
     is_server: bool,
     is_connected: bool,
@@ -707,13 +713,8 @@ impl ConnectionActor {
         let mut armed_loss_deadline: Option<Instant> = None;
 
         loop {
-            let mut drained_pending = false;
-            while !self.pending_write_cmds.is_empty() && self.reliability.can_send() {
-                let cmd = self.pending_write_cmds.pop_front().expect("checked non-empty");
-                self.send_stream_cmd(cmd, Instant::now()).await;
-                drained_pending = true;
-            }
-            if drained_pending {
+            if !self.ready_send_streams.is_empty() && self.reliability.can_send() {
+                self.drain_ready_streams(Instant::now(), 32).await;
                 self.sync_reliability_metrics();
                 self.maybe_notify_flush_waiters();
             }
@@ -781,24 +782,18 @@ impl ConnectionActor {
                     }
                 }
 
+                _ = tokio::task::yield_now(), if !self.ready_send_streams.is_empty() && self.reliability.can_send() => {}
+
                 maybe_cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else { break; };
                     if self.handle_cmd(cmd).await { break; }
                 }
 
-                Some(write_cmd) = self.write_rx.recv(), if self.reliability.can_send() && self.pending_write_cmds.is_empty() => {
-                    let now = Instant::now();
-                    self.send_stream_cmd(write_cmd, now).await;
-                    let budget = self.config.max_cwnd;
-                    for _ in 1..budget {
-                        if !self.reliability.can_send() || !self.pending_write_cmds.is_empty() { break; }
-                        match self.write_rx.try_recv() {
-                            Ok(cmd) => self.send_stream_cmd(cmd, now).await,
-                            Err(_) => break,
-                        }
+                Some(write_cmd) = self.write_rx.recv(), if self.reliability.can_send() && self.ready_send_streams.is_empty() => {
+                    self.enqueue_write_cmd(write_cmd);
+                    while let Ok(cmd) = self.write_rx.try_recv() {
+                        self.enqueue_write_cmd(cmd);
                     }
-                    self.sync_reliability_metrics();
-                    self.maybe_notify_flush_waiters();
                 }
 
                 _ = &mut ack_timer, if ack_timer_armed => {
@@ -903,12 +898,7 @@ impl ConnectionActor {
     fn add_stream(&mut self, stream_id: u64) -> Stream {
         let (app_tx, app_rx) = mpsc::unbounded_channel();
         self.streams.insert(stream_id, StreamState::new(app_tx, self.config.max_stream_ooo_bytes));
-        Stream::with_shared_chunk_size(
-            stream_id,
-            app_rx,
-            self.write_tx.clone(),
-            self.effective_chunk_size.clone(),
-        )
+        Stream::new(stream_id, app_rx, self.write_tx.clone())
     }
 
     async fn handle_incoming_packet(
@@ -954,7 +944,7 @@ impl ConnectionActor {
                     self.pmtu_acked_packets =
                         self.pmtu_acked_packets.saturating_add(newly_acked as u64);
                     if probe_acked && let Some((_, target)) = self.pmtu_probe.take() {
-                        self.effective_chunk_size.store(target, Ordering::Relaxed);
+                        self.effective_chunk_size = target;
                         self.pmtu_attempts = 0;
                         self.pmtu_stage += 1;
                         while self.pmtu_stage < PMTU_PROBE_CANDIDATES.len()
@@ -1003,6 +993,14 @@ impl ConnectionActor {
         let Some(state) = self.streams.get_mut(&stream_id) else {
             return (false, false);
         };
+        if state.recv_buf.try_deliver_in_order(offset, data.len()) {
+            if let Some(tx) = state.app_tx.as_ref()
+                && tx.send(data).is_err()
+            {
+                state.app_tx = None;
+            }
+            return (state.recv_buf.is_eof(), false);
+        }
         let (_, dropped) = state.recv_buf.insert_tracked(offset, data);
         while let Some(ready) = state.recv_buf.pop_ready() {
             if let Some(tx) = state.app_tx.as_ref()
@@ -1045,92 +1043,106 @@ impl ConnectionActor {
     }
 
     fn reset_pmtu(&mut self) {
-        self.effective_chunk_size.store(self.config.max_chunk_size.max(1), Ordering::Relaxed);
+        self.effective_chunk_size = self.config.max_chunk_size.max(1);
         self.pmtu_stage = 0;
         self.pmtu_probe = None;
         self.pmtu_attempts = 0;
         self.pmtu_done = self.config.max_chunk_size >= PMTU_MAX_CANDIDATE;
     }
 
-    fn coalesce_write_data(
-        &mut self,
-        stream_id: u64,
-        initial: Bytes,
-        target: usize,
-    ) -> (Bytes, bool) {
-        let mut merged = BytesMut::with_capacity(target.max(initial.len()));
-        let mut remaining = target;
-        let take = remaining.min(initial.len());
-        merged.extend_from_slice(&initial[..take]);
-        remaining -= take;
-        let mut deferred = VecDeque::new();
-        if initial.len() > take {
-            deferred.push_back(StreamWriteCmd::Data { stream_id, data: initial.slice(take..) });
+    fn enqueue_write_cmd(&mut self, cmd: StreamWriteCmd) {
+        let (stream_id, data, finish) = match cmd {
+            StreamWriteCmd::Data { stream_id, data } if !data.is_empty() => {
+                (stream_id, Some(data), false)
+            },
+            StreamWriteCmd::Finish { stream_id } => (stream_id, None, true),
+            StreamWriteCmd::Data { .. } => return,
+        };
+        let Some(state) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        if state.fin_sent || state.fin_queued {
+            return;
         }
-        while remaining > 0 {
-            let Some(next) =
-                self.pending_write_cmds.pop_front().or_else(|| self.write_rx.try_recv().ok())
-            else {
-                break;
-            };
-            match next {
-                StreamWriteCmd::Data { stream_id: sid, data } if sid == stream_id => {
-                    let take = remaining.min(data.len());
-                    merged.extend_from_slice(&data[..take]);
-                    remaining -= take;
-                    if data.len() > take {
-                        deferred.push_back(StreamWriteCmd::Data {
-                            stream_id,
-                            data: data.slice(take..),
-                        });
-                    }
-                },
-                other => deferred.push_back(other),
-            }
+        if let Some(chunk) = data {
+            state.send_queue.push_back(chunk);
         }
-        if !deferred.is_empty() {
-            deferred.append(&mut self.pending_write_cmds);
-            self.pending_write_cmds = deferred;
+        if finish {
+            state.fin_queued = true;
         }
-        (merged.freeze(), remaining == 0)
+        if !state.in_ready_queue {
+            state.in_ready_queue = true;
+            self.ready_send_streams.push_back(stream_id);
+        }
     }
 
-    async fn send_stream_cmd(&mut self, cmd: StreamWriteCmd, now: Instant) {
-        let (frame, probe_target) = match cmd {
-            StreamWriteCmd::Data { stream_id, mut data } => {
-                if !self.streams.get(&stream_id).is_some_and(|s| !s.fin_sent) {
-                    return;
-                }
-                let mut probe_target = None;
-                if let Some(target) = self.next_pmtu_target()
-                    && data.len() < target
-                {
-                    let (merged, reached) = self.coalesce_write_data(stream_id, data, target);
-                    data = merged;
-                    probe_target = reached.then_some(target);
-                }
-                let Some(state) = self.streams.get_mut(&stream_id) else {
-                    return;
-                };
-                if state.fin_sent {
-                    return;
-                }
+    fn pop_stream_chunk(queue: &mut VecDeque<Bytes>, limit: usize) -> Bytes {
+        let mut front = queue.pop_front().expect("send_queue non-empty");
+        if front.len() > limit {
+            let rest = front.split_off(limit);
+            queue.push_front(rest);
+            return front;
+        }
+        if front.len() == limit || queue.is_empty() {
+            return front;
+        }
+        let mut merged = BytesMut::with_capacity(limit);
+        merged.extend_from_slice(&front);
+        while merged.len() < limit {
+            let Some(next) = queue.pop_front() else {
+                break;
+            };
+            let need = limit - merged.len();
+            if next.len() > need {
+                merged.extend_from_slice(&next[..need]);
+                queue.push_front(next.slice(need..));
+                break;
+            }
+            merged.extend_from_slice(&next);
+        }
+        merged.freeze()
+    }
+
+    async fn drain_ready_streams(&mut self, now: Instant, budget: usize) {
+        for _ in 0..budget {
+            if !self.reliability.can_send() {
+                break;
+            }
+            let Some(stream_id) = self.ready_send_streams.pop_front() else {
+                break;
+            };
+            self.send_one_from_stream(stream_id, now).await;
+        }
+    }
+
+    async fn send_one_from_stream(&mut self, stream_id: u64, now: Instant) {
+        let probe_target = self.next_pmtu_target();
+        let (frame, armed_probe) = {
+            let Some(state) = self.streams.get_mut(&stream_id) else {
+                return;
+            };
+            if !state.send_queue.is_empty() && !state.fin_sent {
+                let limit = probe_target.unwrap_or(self.effective_chunk_size).max(1);
+                let data = Self::pop_stream_chunk(&mut state.send_queue, limit);
+                let armed_probe = probe_target.filter(|&t| data.len() == t);
                 let offset = state.send_offset;
                 state.send_offset += data.len() as u64;
-                (Frame::Stream { stream_id, offset, data }, probe_target)
-            },
-            StreamWriteCmd::Finish { stream_id } => {
-                let Some(state) = self.streams.get_mut(&stream_id) else {
-                    return;
-                };
-                if state.fin_sent {
-                    return;
+                let more = !state.send_queue.is_empty() || state.fin_queued;
+                state.in_ready_queue = more;
+                if more {
+                    self.ready_send_streams.push_back(stream_id);
                 }
+                (Frame::Stream { stream_id, offset, data }, armed_probe)
+            } else if state.fin_queued && !state.fin_sent {
                 state.fin_sent = true;
+                state.in_ready_queue = false;
                 (Frame::Stream { stream_id, offset: state.send_offset, data: Bytes::new() }, None)
-            },
+            } else {
+                state.in_ready_queue = false;
+                return;
+            }
         };
-        self.send_stream_frame_packet(frame, probe_target, now).await;
+        self.send_stream_frame_packet(frame, armed_probe, now).await;
     }
 
     async fn send_stream_frame_packet(
@@ -1144,10 +1156,8 @@ impl ConnectionActor {
             _ => 0,
         };
         let mut frames = Vec::with_capacity(2);
-        let max_udp_payload = (PACKET_HEADER_LEN
-            + 19
-            + self.effective_chunk_size.load(Ordering::Relaxed).max(data_len))
-        .min(MAX_DATAGRAM_SIZE);
+        let max_udp_payload = (PACKET_HEADER_LEN + 19 + self.effective_chunk_size.max(data_len))
+            .min(MAX_DATAGRAM_SIZE);
         let used = PACKET_HEADER_LEN + frame.encoded_len();
         frames.push(frame);
         let avail = max_udp_payload.saturating_sub(used);
@@ -1165,7 +1175,7 @@ impl ConnectionActor {
     }
 
     async fn send_retransmission(&mut self, retransmit: Packet, now: Instant) {
-        let base = self.effective_chunk_size.load(Ordering::Relaxed).max(1);
+        let base = self.effective_chunk_size.max(1);
         let oversized = retransmit
             .frames
             .iter()
@@ -1267,7 +1277,7 @@ impl ConnectionActor {
     fn is_flushed(&self) -> bool {
         self.reliability.inflight_len() == 0
             && self.write_rx.is_empty()
-            && self.pending_write_cmds.is_empty()
+            && self.ready_send_streams.is_empty()
     }
 
     fn terminate_actor(&mut self) {
@@ -1561,13 +1571,13 @@ mod tests {
             flush_waiters: Vec::new(),
             metrics,
             last_activity: Instant::now(),
-            effective_chunk_size: Arc::new(AtomicUsize::new(config.max_chunk_size.max(1))),
+            effective_chunk_size: config.max_chunk_size.max(1),
             pmtu_acked_packets: 0,
             pmtu_stage: 0,
             pmtu_probe: None,
             pmtu_attempts: 0,
             pmtu_done: config.max_chunk_size >= PMTU_MAX_CANDIDATE,
-            pending_write_cmds: VecDeque::new(),
+            ready_send_streams: VecDeque::new(),
             config,
             is_server: true,
             is_connected: false,
@@ -1935,12 +1945,12 @@ mod tests {
         h.actor.pmtu_probe = None;
         h.actor.config.max_chunk_size = 4096;
         h.actor.pmtu_stage = 0;
-        assert_eq!(h.actor.next_pmtu_target(), Some(8960));
+        assert_eq!(h.actor.next_pmtu_target(), Some(PMTU_MAX_CANDIDATE));
 
         h.actor.pmtu_probe = Some((1, 1));
         h.actor.pmtu_attempts = 3;
         h.actor.reset_pmtu();
-        assert_eq!(h.actor.effective_chunk_size.load(Ordering::Relaxed), 4096);
+        assert_eq!(h.actor.effective_chunk_size, 4096);
         assert_eq!(h.actor.pmtu_stage, 0);
         assert_eq!(h.actor.pmtu_probe, None);
         assert_eq!(h.actor.pmtu_attempts, 0);
@@ -1960,19 +1970,19 @@ mod tests {
             frames: vec![Frame::Ack { largest_acked: 50, acked_pns: vec![50] }],
         };
         h.actor.handle_incoming_packet(h.actor.peer_addr, ack_pkt, &mut eofs, t0).await;
-        assert_eq!(h.actor.effective_chunk_size.load(Ordering::Relaxed), 4096);
+        assert_eq!(h.actor.effective_chunk_size, 4096);
         assert_eq!(h.actor.pmtu_stage, 1);
         assert_eq!(h.actor.pmtu_probe, None);
         assert!(!h.actor.pmtu_done);
 
         h.actor.pmtu_stage = 0;
-        h.actor.pmtu_probe = Some((51, 8960));
+        h.actor.pmtu_probe = Some((51, PMTU_MAX_CANDIDATE));
         let ack_pkt = Packet {
             header: PacketHeader { cid: 7, pn: 2 },
             frames: vec![Frame::Ack { largest_acked: 51, acked_pns: vec![] }],
         };
         h.actor.handle_incoming_packet(h.actor.peer_addr, ack_pkt, &mut eofs, t0).await;
-        assert_eq!(h.actor.effective_chunk_size.load(Ordering::Relaxed), 8960);
+        assert_eq!(h.actor.effective_chunk_size, PMTU_MAX_CANDIDATE);
         assert_eq!(h.actor.pmtu_stage, 2);
         assert!(h.actor.pmtu_done);
 
@@ -2007,59 +2017,36 @@ mod tests {
         let mut h = make_actor(EndpointConfig::default()).await;
         let now = Instant::now();
         let _s = h.actor.add_stream(1);
-        h.actor
-            .pending_write_cmds
-            .push_back(StreamWriteCmd::Data { stream_id: 1, data: Bytes::from_static(b"efgh") });
-        h.actor
-            .write_tx
-            .send(StreamWriteCmd::Data { stream_id: 1, data: Bytes::from_static(b"ijklmnop") })
-            .await
-            .unwrap();
-        h.actor
-            .pending_write_cmds
-            .push_back(StreamWriteCmd::Data { stream_id: 2, data: Bytes::from_static(b"other") });
-        let (merged, reached) = h.actor.coalesce_write_data(1, Bytes::from_static(b"abcd"), 6);
-        assert!(reached);
-        assert_eq!(&merged[..], b"abcdef");
-        assert_eq!(h.actor.pending_write_cmds.len(), 2);
 
-        h.actor.pending_write_cmds.clear();
-        h.actor
-            .write_tx
-            .send(StreamWriteCmd::Data { stream_id: 2, data: Bytes::from_static(b"x") })
-            .await
-            .unwrap();
-        let (merged, reached) = h.actor.coalesce_write_data(1, Bytes::from_static(b"ab"), 10);
-        assert!(reached);
-        assert_eq!(&merged[..], b"abijklmnop");
-        let (merged, reached) = h.actor.coalesce_write_data(1, Bytes::from_static(b"q"), 4);
-        assert!(!reached);
-        assert_eq!(&merged[..], b"q");
-        assert!(matches!(
-            h.actor.pending_write_cmds.front(),
-            Some(StreamWriteCmd::Data { stream_id: 2, .. })
-        ));
+        let mut q = VecDeque::from([
+            Bytes::from_static(b"abcd"),
+            Bytes::from_static(b"efgh"),
+            Bytes::from_static(b"ijklmnop"),
+        ]);
+        assert_eq!(&ConnectionActor::pop_stream_chunk(&mut q, 6)[..], b"abcdef");
+        assert_eq!(q.len(), 2);
+        assert_eq!(&ConnectionActor::pop_stream_chunk(&mut q, 10)[..], b"ghijklmnop");
+        assert!(q.is_empty());
 
-        let (merged, reached) = h.actor.coalesce_write_data(1, Bytes::from_static(b"abcdef"), 2);
-        assert!(reached);
-        assert_eq!(&merged[..], b"ab");
+        let mut q2 = VecDeque::from([Bytes::from_static(b"abcdef")]);
+        assert_eq!(&ConnectionActor::pop_stream_chunk(&mut q2, 2)[..], b"ab");
+        assert_eq!(&q2[0][..], b"cdef");
 
-        h.actor
-            .send_stream_cmd(
-                StreamWriteCmd::Data { stream_id: 99, data: Bytes::from_static(b"x") },
-                now,
-            )
-            .await;
-        h.actor.send_stream_cmd(StreamWriteCmd::Finish { stream_id: 99 }, now).await;
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+            stream_id: 99,
+            data: Bytes::from_static(b"x"),
+        });
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Data { stream_id: 1, data: Bytes::new() });
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Finish { stream_id: 99 });
+        h.actor.send_one_from_stream(99, now).await;
 
         let mut h = make_actor(EndpointConfig::default()).await;
         let _s = h.actor.add_stream(1);
-        h.actor
-            .send_stream_cmd(
-                StreamWriteCmd::Data { stream_id: 1, data: Bytes::from_static(b"hello") },
-                now,
-            )
-            .await;
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+            stream_id: 1,
+            data: Bytes::from_static(b"hello"),
+        });
+        h.actor.drain_ready_streams(now, 64).await;
         let pkt = recv_packet(&h.peer).await;
         assert!(matches!(
             &pkt.frames[0],
@@ -2068,44 +2055,43 @@ mod tests {
         assert_eq!(h.actor.streams.get(&1).unwrap().send_offset, 5);
 
         h.actor.reliability.on_ack_eliciting_received(9);
-        h.actor
-            .send_stream_cmd(
-                StreamWriteCmd::Data { stream_id: 1, data: Bytes::from_static(b"!") },
-                now,
-            )
-            .await;
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+            stream_id: 1,
+            data: Bytes::from_static(b"!"),
+        });
+        h.actor.drain_ready_streams(now, 64).await;
         let pkt = recv_packet(&h.peer).await;
         assert!(pkt.frames.iter().any(|f| matches!(f, Frame::Ack { .. })));
 
-        h.actor.send_stream_cmd(StreamWriteCmd::Finish { stream_id: 1 }, now).await;
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Finish { stream_id: 1 });
+        h.actor.drain_ready_streams(now, 64).await;
         let pkt = recv_packet(&h.peer).await;
         assert!(matches!(
             &pkt.frames[0],
             Frame::Stream { offset: 6, data, .. } if data.is_empty()
         ));
         let before = h.actor.metrics.packets_sent.load(Ordering::Relaxed);
-        h.actor.send_stream_cmd(StreamWriteCmd::Finish { stream_id: 1 }, now).await;
-        h.actor
-            .send_stream_cmd(
-                StreamWriteCmd::Data { stream_id: 1, data: Bytes::from_static(b"late") },
-                now,
-            )
-            .await;
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Finish { stream_id: 1 });
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+            stream_id: 1,
+            data: Bytes::from_static(b"late"),
+        });
+        h.actor.drain_ready_streams(now, 64).await;
         assert_eq!(h.actor.metrics.packets_sent.load(Ordering::Relaxed), before);
 
         // Small write coalesces to the PMTU probe target and arms a probe.
         let mut h = make_actor(EndpointConfig::default()).await;
         let _s = h.actor.add_stream(1);
         h.actor.pmtu_acked_packets = PMTU_WARMUP_ACKS;
-        h.actor
-            .pending_write_cmds
-            .push_back(StreamWriteCmd::Data { stream_id: 1, data: Bytes::from(vec![b'p'; 3996]) });
-        h.actor
-            .send_stream_cmd(
-                StreamWriteCmd::Data { stream_id: 1, data: Bytes::from(vec![b'p'; 100]) },
-                now,
-            )
-            .await;
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+            stream_id: 1,
+            data: Bytes::from(vec![b'p'; 100]),
+        });
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+            stream_id: 1,
+            data: Bytes::from(vec![b'p'; 3996]),
+        });
+        h.actor.drain_ready_streams(now, 64).await;
         assert!(h.actor.pmtu_probe.is_some());
         assert_eq!(h.actor.pmtu_attempts, 1);
         let _ = recv_packet(&h.peer).await;
@@ -2127,7 +2113,7 @@ mod tests {
         assert_eq!(h.actor.metrics.packets_retransmitted.load(Ordering::Relaxed), 1);
         assert_eq!(recv_packet(&h.peer).await.header.pn, 1);
 
-        h.actor.effective_chunk_size.store(4, Ordering::Relaxed);
+        h.actor.effective_chunk_size = 4;
         h.actor.config.max_chunk_size = 4;
         h.actor.pmtu_attempts = PMTU_MAX_PROBE_ATTEMPTS;
         h.actor.pmtu_probe = Some((77, 4096));
@@ -2255,12 +2241,13 @@ mod tests {
         assert!(matches!(ack.frames[0], Frame::Ack { largest_acked: 200, .. }));
         drop(conn);
 
-        // Drain pending_write_cmds at loop start then exit when cmd channel closes.
+        // Drain ready_send_streams at loop start then exit when cmd channel closes.
         let mut h = make_actor(EndpointConfig::default()).await;
         let _s = h.actor.add_stream(1);
-        h.actor
-            .pending_write_cmds
-            .push_back(StreamWriteCmd::Data { stream_id: 1, data: Bytes::from_static(b"drain") });
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+            stream_id: 1,
+            data: Bytes::from_static(b"drain"),
+        });
         let ActorHarness { actor, peer, cmd_tx, .. } = h;
         let handle = tokio::spawn(actor.run());
         drop(cmd_tx);

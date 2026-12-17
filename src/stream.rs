@@ -2,8 +2,6 @@ use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -18,6 +16,7 @@ pub(crate) enum StreamWriteCmd {
 }
 
 const DEFAULT_MAX_OOO_BYTES: usize = 4 * 1024 * 1024;
+const STREAM_WRITE_BLOCK: usize = 64 * 1024;
 
 fn broken_pipe(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, msg)
@@ -76,6 +75,19 @@ impl StreamRecvBuffer {
     /// Pops the next contiguous chunk ready for delivery to the application.
     pub fn pop_ready(&mut self) -> Option<Bytes> {
         self.ready.pop_front()
+    }
+
+    pub(crate) fn try_deliver_in_order(&mut self, offset: u64, len: usize) -> bool {
+        if self.ooo_buffer.is_empty()
+            && self.ready.is_empty()
+            && offset == self.next_offset
+            && len > 0
+        {
+            self.next_offset += len as u64;
+            true
+        } else {
+            false
+        }
     }
 
     /// Inserts a received `(offset, data)` frame into the reassembly buffer.
@@ -180,7 +192,7 @@ pub struct Stream {
     write_tx: mpsc::Sender<StreamWriteCmd>,
     reserve_fut: Option<ReserveFuture>,
     write_slab: BytesMut,
-    effective_chunk_size: Arc<AtomicUsize>,
+    write_block_size: usize,
     shutdown_sent: bool,
 }
 
@@ -189,18 +201,26 @@ impl std::fmt::Debug for Stream {
         f.debug_struct("Stream")
             .field("stream_id", &self.stream_id)
             .field("read_buf_len", &self.read_buf.len())
-            .field("max_chunk_size", &self.effective_chunk_size.load(Ordering::Relaxed))
+            .field("write_block_size", &self.write_block_size)
             .field("shutdown_sent", &self.shutdown_sent)
             .finish()
     }
 }
 
 impl Stream {
-    fn from_parts(
+    pub(crate) fn new(
         stream_id: u64,
         rx: mpsc::UnboundedReceiver<Bytes>,
         write_tx: mpsc::Sender<StreamWriteCmd>,
-        effective_chunk_size: Arc<AtomicUsize>,
+    ) -> Self {
+        Self::with_write_block_size(stream_id, rx, write_tx, STREAM_WRITE_BLOCK)
+    }
+
+    pub(crate) fn with_write_block_size(
+        stream_id: u64,
+        rx: mpsc::UnboundedReceiver<Bytes>,
+        write_tx: mpsc::Sender<StreamWriteCmd>,
+        write_block_size: usize,
     ) -> Self {
         Self {
             stream_id,
@@ -209,23 +229,14 @@ impl Stream {
             write_tx,
             reserve_fut: None,
             write_slab: BytesMut::new(),
-            effective_chunk_size,
+            write_block_size: write_block_size.max(1),
             shutdown_sent: false,
         }
     }
 
-    pub(crate) fn with_shared_chunk_size(
-        stream_id: u64,
-        rx: mpsc::UnboundedReceiver<Bytes>,
-        write_tx: mpsc::Sender<StreamWriteCmd>,
-        effective_chunk_size: Arc<AtomicUsize>,
-    ) -> Self {
-        Self::from_parts(stream_id, rx, write_tx, effective_chunk_size)
-    }
-
     fn alloc_write_chunk(write_slab: &mut BytesMut, src: &[u8]) -> Bytes {
         if write_slab.capacity() < src.len() {
-            let cap = (src.len().saturating_mul(32)).max(256 * 1024);
+            let cap = (src.len().saturating_mul(4)).max(STREAM_WRITE_BLOCK * 4);
             *write_slab = BytesMut::with_capacity(cap);
         }
         write_slab.extend_from_slice(src);
@@ -282,26 +293,32 @@ impl AsyncRead for Stream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-
-        loop {
-            if !self.read_buf.is_empty() {
-                let to_copy = buf.remaining().min(self.read_buf.len());
-                buf.put_slice(&self.read_buf[..to_copy]);
-                self.read_buf.advance(to_copy);
-                return Poll::Ready(Ok(()));
-            }
-
-            match self.rx.poll_recv(cx) {
-                Poll::Ready(Some(chunk)) => {
-                    if chunk.is_empty() {
-                        continue;
+        let mut copied = 0usize;
+        while buf.remaining() > 0 {
+            if self.read_buf.is_empty() {
+                let next = if copied == 0 {
+                    match self.rx.poll_recv(cx) {
+                        Poll::Ready(Some(chunk)) => chunk,
+                        Poll::Ready(None) => return Poll::Ready(Ok(())),
+                        Poll::Pending => return Poll::Pending,
                     }
-                    self.read_buf = chunk;
-                },
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Pending => return Poll::Pending,
+                } else {
+                    match self.rx.try_recv() {
+                        Ok(chunk) => chunk,
+                        Err(_) => break,
+                    }
+                };
+                if next.is_empty() {
+                    continue;
+                }
+                self.read_buf = next;
             }
+            let n = buf.remaining().min(self.read_buf.len());
+            buf.put_slice(&self.read_buf[..n]);
+            self.read_buf.advance(n);
+            copied += n;
         }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -318,8 +335,7 @@ impl AsyncWrite for Stream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let chunk_limit = this.effective_chunk_size.load(Ordering::Relaxed).max(1);
-        let chunk_len = buf.len().min(chunk_limit);
+        let chunk_len = buf.len().min(this.write_block_size);
         let stream_id = this.stream_id;
         if this.reserve_fut.is_none() {
             match this.write_tx.try_reserve() {
@@ -453,8 +469,7 @@ mod tests {
         let (app_tx, app_rx) = mpsc::unbounded_channel();
         // Tiny capacity = 1 to exercise async reserve_owned backpressure
         let (write_tx, mut write_rx) = mpsc::channel(1);
-        let mut stream =
-            Stream::with_shared_chunk_size(42, app_rx, write_tx, Arc::new(AtomicUsize::new(4)));
+        let mut stream = Stream::with_write_block_size(42, app_rx, write_tx, 4);
         assert_eq!(stream.stream_id(), 42);
         assert!(!format!("{stream:?}").is_empty());
 
@@ -506,8 +521,7 @@ mod tests {
         let (_app_tx, app_rx) = mpsc::unbounded_channel();
         let (write_tx, write_rx) = mpsc::channel(1);
         drop(write_rx);
-        let mut stream =
-            Stream::with_shared_chunk_size(1, app_rx, write_tx, Arc::new(AtomicUsize::new(1024)));
+        let mut stream = Stream::new(1, app_rx, write_tx);
 
         assert_eq!(stream.write(b"abc").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(stream.flush().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
@@ -573,8 +587,7 @@ mod tests {
     fn stream_poll_read_write_edge_cases() {
         let (app_tx, app_rx) = mpsc::unbounded_channel();
         let (write_tx, mut write_rx) = mpsc::channel(1);
-        let mut stream =
-            Stream::with_shared_chunk_size(7, app_rx, write_tx, Arc::new(AtomicUsize::new(16)));
+        let mut stream = Stream::with_write_block_size(7, app_rx, write_tx, 16);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
 

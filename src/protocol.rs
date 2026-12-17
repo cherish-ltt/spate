@@ -101,29 +101,19 @@ impl Packet {
 
     /// Encodes the packet in big-endian TLV format into `buf`.
     pub fn encode(&self, buf: &mut BytesMut) -> Result<(), ProtocolError> {
-        let mut total_len = PACKET_HEADER_LEN;
-        for frame in &self.frames {
-            match frame {
-                Frame::Stream { data, .. } if data.len() > u16::MAX as usize => {
-                    return Err(ProtocolError::PayloadTooLarge(data.len()));
-                },
-                Frame::ConnectionClose { reason, .. } if reason.len() > u16::MAX as usize => {
-                    return Err(ProtocolError::PayloadTooLarge(reason.len()));
-                },
-                Frame::Ack { acked_pns, .. } if acked_pns.len() > u16::MAX as usize => {
-                    return Err(ProtocolError::TooManyAckedPns(acked_pns.len()));
-                },
-                _ => {},
-            }
-            total_len += frame.encoded_len();
-        }
-        buf.reserve(total_len);
+        let start = buf.len();
+        buf.reserve(PACKET_HEADER_LEN);
         buf.put_u64(self.header.cid);
         buf.put_u64(self.header.pn);
 
         for frame in &self.frames {
+            buf.reserve(frame.encoded_len());
             match frame {
                 Frame::Stream { stream_id, offset, data } => {
+                    if data.len() > u16::MAX as usize {
+                        buf.truncate(start);
+                        return Err(ProtocolError::PayloadTooLarge(data.len()));
+                    }
                     buf.put_u8(FRAME_TYPE_STREAM);
                     buf.put_u64(*stream_id);
                     buf.put_u64(*offset);
@@ -131,6 +121,10 @@ impl Packet {
                     buf.put_slice(data);
                 },
                 Frame::Ack { largest_acked, acked_pns } => {
+                    if acked_pns.len() > u16::MAX as usize {
+                        buf.truncate(start);
+                        return Err(ProtocolError::TooManyAckedPns(acked_pns.len()));
+                    }
                     buf.put_u8(FRAME_TYPE_ACK);
                     buf.put_u64(*largest_acked);
                     buf.put_u16(acked_pns.len() as u16);
@@ -139,6 +133,10 @@ impl Packet {
                     }
                 },
                 Frame::ConnectionClose { error_code, reason } => {
+                    if reason.len() > u16::MAX as usize {
+                        buf.truncate(start);
+                        return Err(ProtocolError::PayloadTooLarge(reason.len()));
+                    }
                     buf.put_u8(FRAME_TYPE_CONNECTION_CLOSE);
                     buf.put_u16(*error_code);
                     buf.put_u16(reason.len() as u16);
@@ -146,61 +144,35 @@ impl Packet {
                 },
             }
         }
-
         Ok(())
     }
 
     /// Zero-copy decodes a packet from an owned `Bytes` buffer.
     pub fn decode_bytes(mut buf: Bytes) -> Result<Self, ProtocolError> {
-        if buf.remaining() < PACKET_HEADER_LEN {
-            return Err(ProtocolError::TruncatedHeader);
-        }
-
-        let cid = buf.get_u64();
-        let pn = buf.get_u64();
+        Self::validate_bytes(&buf)?;
+        let (cid, pn) = (buf.get_u64(), buf.get_u64());
         let mut frames = Vec::new();
-        let ensure = |buf: &Bytes, len: usize| -> Result<(), ProtocolError> {
-            if buf.remaining() < len { Err(ProtocolError::TruncatedFrame) } else { Ok(()) }
-        };
-
         while buf.has_remaining() {
-            match buf.get_u8() {
+            frames.push(match buf.get_u8() {
                 FRAME_TYPE_STREAM => {
-                    // stream_id(8) + offset(8) + length(2) = 18 bytes
-                    ensure(&buf, 18)?;
-                    let stream_id = buf.get_u64();
-                    let offset = buf.get_u64();
-                    let len = buf.get_u16() as usize;
-                    ensure(&buf, len)?;
-                    let data = buf.split_to(len);
-                    frames.push(Frame::Stream { stream_id, offset, data });
+                    let (stream_id, offset, len) =
+                        (buf.get_u64(), buf.get_u64(), buf.get_u16() as usize);
+                    Frame::Stream { stream_id, offset, data: buf.split_to(len) }
                 },
                 FRAME_TYPE_ACK => {
-                    // largest_acked(8) + count(2) = 10 bytes
-                    ensure(&buf, 10)?;
-                    let largest_acked = buf.get_u64();
-                    let count = buf.get_u16() as usize;
-                    let pns_bytes = count.checked_mul(8).ok_or(ProtocolError::TruncatedFrame)?;
-                    ensure(&buf, pns_bytes)?;
-                    let mut acked_pns = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        acked_pns.push(buf.get_u64());
+                    let (largest_acked, count) = (buf.get_u64(), buf.get_u16() as usize);
+                    Frame::Ack {
+                        largest_acked,
+                        acked_pns: (0..count).map(|_| buf.get_u64()).collect(),
                     }
-                    frames.push(Frame::Ack { largest_acked, acked_pns });
                 },
                 FRAME_TYPE_CONNECTION_CLOSE => {
-                    // error_code(2) + reason_len(2) = 4 bytes
-                    ensure(&buf, 4)?;
-                    let error_code = buf.get_u16();
-                    let len = buf.get_u16() as usize;
-                    ensure(&buf, len)?;
-                    let reason = buf.split_to(len);
-                    frames.push(Frame::ConnectionClose { error_code, reason });
+                    let (error_code, len) = (buf.get_u16(), buf.get_u16() as usize);
+                    Frame::ConnectionClose { error_code, reason: buf.split_to(len) }
                 },
                 other => return Err(ProtocolError::UnknownFrameType(other)),
-            }
+            });
         }
-
         Ok(Packet { header: PacketHeader { cid, pn }, frames })
     }
 
@@ -210,37 +182,18 @@ impl Packet {
             return Err(ProtocolError::TruncatedHeader);
         }
         buf = &buf[PACKET_HEADER_LEN..];
-        while !buf.is_empty() {
-            let ty = buf[0];
-            buf = &buf[1..];
+        let u16_at = |b: &[u8], i: usize| -> Result<usize, ProtocolError> {
+            let s = b.get(i..i + 2).ok_or(ProtocolError::TruncatedFrame)?;
+            Ok(u16::from_be_bytes([s[0], s[1]]) as usize)
+        };
+        while let Some((&ty, rest)) = buf.split_first() {
             let skip = match ty {
-                FRAME_TYPE_STREAM => {
-                    if buf.len() < 18 {
-                        return Err(ProtocolError::TruncatedFrame);
-                    }
-                    18 + u16::from_be_bytes([buf[16], buf[17]]) as usize
-                },
-                FRAME_TYPE_ACK => {
-                    if buf.len() < 10 {
-                        return Err(ProtocolError::TruncatedFrame);
-                    }
-                    let pns = (u16::from_be_bytes([buf[8], buf[9]]) as usize)
-                        .checked_mul(8)
-                        .ok_or(ProtocolError::TruncatedFrame)?;
-                    10usize.checked_add(pns).ok_or(ProtocolError::TruncatedFrame)?
-                },
-                FRAME_TYPE_CONNECTION_CLOSE => {
-                    if buf.len() < 4 {
-                        return Err(ProtocolError::TruncatedFrame);
-                    }
-                    4 + u16::from_be_bytes([buf[2], buf[3]]) as usize
-                },
+                FRAME_TYPE_STREAM => 18 + u16_at(rest, 16)?,
+                FRAME_TYPE_ACK => 10 + u16_at(rest, 8)? * 8,
+                FRAME_TYPE_CONNECTION_CLOSE => 4 + u16_at(rest, 2)?,
                 other => return Err(ProtocolError::UnknownFrameType(other)),
             };
-            if buf.len() < skip {
-                return Err(ProtocolError::TruncatedFrame);
-            }
-            buf = &buf[skip..];
+            buf = rest.get(skip..).ok_or(ProtocolError::TruncatedFrame)?;
         }
         Ok(())
     }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -78,16 +78,14 @@ impl StreamRecvBuffer {
     }
 
     pub(crate) fn try_deliver_in_order(&mut self, offset: u64, len: usize) -> bool {
-        if self.ooo_buffer.is_empty()
+        let ok = self.ooo_buffer.is_empty()
             && self.ready.is_empty()
             && offset == self.next_offset
-            && len > 0
-        {
+            && len > 0;
+        if ok {
             self.next_offset += len as u64;
-            true
-        } else {
-            false
         }
+        ok
     }
 
     /// Inserts a received `(offset, data)` frame into the reassembly buffer.
@@ -101,27 +99,17 @@ impl StreamRecvBuffer {
     /// Inserts a frame and reports whether out-of-order bytes were rejected due to the memory quota.
     pub(crate) fn insert_tracked(&mut self, offset: u64, data: Bytes) -> (usize, bool) {
         if data.is_empty() {
-            self.fin_offset = Some(match self.fin_offset {
-                Some(prev) => prev.min(offset),
-                None => offset,
-            });
+            self.fin_offset = Some(self.fin_offset.map_or(offset, |prev| prev.min(offset)));
             return (0, false);
         }
-
-        let end = offset.saturating_add(data.len() as u64);
-        if end <= self.next_offset {
-            // Fully duplicate old bytes.
+        if offset.saturating_add(data.len() as u64) <= self.next_offset {
             return (0, false);
         }
-
-        // Trim any already-delivered prefix when partially overlapping `next_offset`.
         let (adj_offset, adj_data) = if offset < self.next_offset {
-            let trim = (self.next_offset - offset) as usize;
-            (self.next_offset, data.slice(trim..))
+            (self.next_offset, data.slice((self.next_offset - offset) as usize..))
         } else {
             (offset, data)
         };
-
         if adj_offset == self.next_offset {
             let mut delivered = adj_data.len();
             self.next_offset += delivered as u64;
@@ -129,13 +117,7 @@ impl StreamRecvBuffer {
             delivered += self.drain_contiguous();
             return (delivered, false);
         }
-
-        // Out-of-order chunk: store in BTreeMap within memory quota, keeping the longer slice on collision.
-        let entry = self.ooo_buffer.entry(adj_offset);
-        let old_len = match &entry {
-            Entry::Occupied(e) => e.get().len(),
-            Entry::Vacant(_) => 0,
-        };
+        let old_len = self.ooo_buffer.get(&adj_offset).map_or(0, Bytes::len);
         if old_len >= adj_data.len() {
             return (0, false);
         }
@@ -144,35 +126,23 @@ impl StreamRecvBuffer {
             return (0, true);
         }
         self.ooo_bytes += delta;
-        match entry {
-            Entry::Occupied(mut e) => {
-                e.insert(adj_data);
-            },
-            Entry::Vacant(e) => {
-                e.insert(adj_data);
-            },
-        }
+        self.ooo_buffer.insert(adj_offset, adj_data);
         (0, false)
     }
 
     fn drain_contiguous(&mut self) -> usize {
         let mut delivered = 0;
-        while let Some((&chunk_off, _)) = self.ooo_buffer.first_key_value() {
-            if chunk_off > self.next_offset {
-                break;
-            }
-            let chunk = self.ooo_buffer.remove(&chunk_off).expect("first_key_value entry exists");
+        while self.ooo_buffer.first_key_value().is_some_and(|(&off, _)| off <= self.next_offset) {
+            let (chunk_off, chunk) = self.ooo_buffer.pop_first().expect("first entry exists");
             self.ooo_bytes -= chunk.len();
             let chunk_end = chunk_off.saturating_add(chunk.len() as u64);
             if chunk_end <= self.next_offset {
                 continue;
             }
-            let trim = (self.next_offset - chunk_off) as usize;
-            let bytes = chunk.slice(trim..);
-            let len = bytes.len();
-            self.next_offset += len as u64;
+            let bytes = chunk.slice((self.next_offset - chunk_off) as usize..);
+            self.next_offset += bytes.len() as u64;
+            delivered += bytes.len();
             self.ready.push_back(bytes);
-            delivered += len;
         }
         delivered
     }
@@ -213,15 +183,6 @@ impl Stream {
         rx: mpsc::UnboundedReceiver<Bytes>,
         write_tx: mpsc::Sender<StreamWriteCmd>,
     ) -> Self {
-        Self::with_write_block_size(stream_id, rx, write_tx, STREAM_WRITE_BLOCK)
-    }
-
-    pub(crate) fn with_write_block_size(
-        stream_id: u64,
-        rx: mpsc::UnboundedReceiver<Bytes>,
-        write_tx: mpsc::Sender<StreamWriteCmd>,
-        write_block_size: usize,
-    ) -> Self {
         Self {
             stream_id,
             rx,
@@ -229,18 +190,9 @@ impl Stream {
             write_tx,
             reserve_fut: None,
             write_slab: BytesMut::new(),
-            write_block_size: write_block_size.max(1),
+            write_block_size: STREAM_WRITE_BLOCK,
             shutdown_sent: false,
         }
-    }
-
-    fn alloc_write_chunk(write_slab: &mut BytesMut, src: &[u8]) -> Bytes {
-        if write_slab.capacity() < src.len() {
-            let cap = (src.len().saturating_mul(4)).max(STREAM_WRITE_BLOCK * 4);
-            *write_slab = BytesMut::with_capacity(cap);
-        }
-        write_slab.extend_from_slice(src);
-        write_slab.split().freeze()
     }
 
     /// Returns this stream's unique identifier within the connection.
@@ -253,34 +205,36 @@ impl Stream {
         self.shutdown().await
     }
 
-    fn poll_reserve_permit(
+    fn poll_send_cmd(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<OwnedPermit<StreamWriteCmd>>> {
-        loop {
-            if let Some(fut) = self.reserve_fut.as_mut() {
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(permit)) => {
-                        self.reserve_fut = None;
-                        return Poll::Ready(Ok(permit));
-                    },
-                    Poll::Ready(Err(_)) => {
-                        self.reserve_fut = None;
-                        return Poll::Ready(Err(broken_pipe("connection closed")));
-                    },
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
-            match self.write_tx.clone().try_reserve_owned() {
-                Ok(permit) => return Poll::Ready(Ok(permit)),
-                Err(TrySendError::Full(tx)) => {
-                    self.reserve_fut = Some(Box::pin(tx.reserve_owned()))
+        make_cmd: impl FnOnce(&mut BytesMut) -> StreamWriteCmd,
+    ) -> Poll<io::Result<()>> {
+        let fut = match self.reserve_fut.as_mut() {
+            Some(fut) => fut,
+            None => match self.write_tx.try_reserve() {
+                Ok(permit) => {
+                    permit.send(make_cmd(&mut self.write_slab));
+                    return Poll::Ready(Ok(()));
                 },
-                Err(TrySendError::Closed(_)) => {
+                Err(TrySendError::Full(())) => {
+                    self.reserve_fut.insert(Box::pin(self.write_tx.clone().reserve_owned()))
+                },
+                Err(TrySendError::Closed(())) => {
                     return Poll::Ready(Err(broken_pipe("connection closed")));
                 },
-            }
+            },
+        };
+        let res = fut.as_mut().poll(cx);
+        if res.is_ready() {
+            self.reserve_fut = None;
         }
+        res.map(|r| {
+            r.map(|permit| {
+                let _ = permit.send(make_cmd(&mut self.write_slab));
+            })
+            .map_err(|_| broken_pipe("connection closed"))
+        })
     }
 }
 
@@ -290,9 +244,6 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
         let mut copied = 0usize;
         while buf.remaining() > 0 {
             if self.read_buf.is_empty() {
@@ -303,10 +254,8 @@ impl AsyncRead for Stream {
                         Poll::Pending => return Poll::Pending,
                     }
                 } else {
-                    match self.rx.try_recv() {
-                        Ok(chunk) => chunk,
-                        Err(_) => break,
-                    }
+                    let Ok(chunk) = self.rx.try_recv() else { break };
+                    chunk
                 };
                 if next.is_empty() {
                     continue;
@@ -337,27 +286,16 @@ impl AsyncWrite for Stream {
         }
         let chunk_len = buf.len().min(this.write_block_size);
         let stream_id = this.stream_id;
-        if this.reserve_fut.is_none() {
-            match this.write_tx.try_reserve() {
-                Ok(permit) => {
-                    let data = Self::alloc_write_chunk(&mut this.write_slab, &buf[..chunk_len]);
-                    permit.send(StreamWriteCmd::Data { stream_id, data });
-                    return Poll::Ready(Ok(chunk_len));
-                },
-                Err(TrySendError::Closed(())) => {
-                    return Poll::Ready(Err(broken_pipe("connection closed")));
-                },
-                Err(TrySendError::Full(())) => {},
+        this.poll_send_cmd(cx, |slab| {
+            if slab.capacity() < chunk_len {
+                *slab = BytesMut::with_capacity(
+                    chunk_len.saturating_mul(4).max(STREAM_WRITE_BLOCK * 4),
+                );
             }
-        }
-        let permit = match this.poll_reserve_permit(cx) {
-            Poll::Ready(Ok(permit)) => permit,
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Pending => return Poll::Pending,
-        };
-        let data = Self::alloc_write_chunk(&mut this.write_slab, &buf[..chunk_len]);
-        permit.send(StreamWriteCmd::Data { stream_id, data });
-        Poll::Ready(Ok(chunk_len))
+            slab.extend_from_slice(&buf[..chunk_len]);
+            StreamWriteCmd::Data { stream_id, data: slab.split().freeze() }
+        })
+        .map_ok(|()| chunk_len)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -371,15 +309,12 @@ impl AsyncWrite for Stream {
         if self.shutdown_sent {
             return Poll::Ready(Ok(()));
         }
-        let permit = match self.poll_reserve_permit(cx) {
-            Poll::Ready(Ok(permit)) => permit,
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Pending => return Poll::Pending,
-        };
         let stream_id = self.stream_id;
-        permit.send(StreamWriteCmd::Finish { stream_id });
-        self.shutdown_sent = true;
-        Poll::Ready(Ok(()))
+        let res = self.poll_send_cmd(cx, |_| StreamWriteCmd::Finish { stream_id });
+        if matches!(res, Poll::Ready(Ok(()))) {
+            self.shutdown_sent = true;
+        }
+        res
     }
 }
 
@@ -387,6 +322,19 @@ impl AsyncWrite for Stream {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    impl Stream {
+        pub(crate) fn with_write_block_size(
+            stream_id: u64,
+            rx: mpsc::UnboundedReceiver<Bytes>,
+            write_tx: mpsc::Sender<StreamWriteCmd>,
+            write_block_size: usize,
+        ) -> Self {
+            let mut s = Self::new(stream_id, rx, write_tx);
+            s.write_block_size = write_block_size.max(1);
+            s
+        }
+    }
 
     fn collect_ready(buf: &mut StreamRecvBuffer) -> Vec<u8> {
         let mut out = Vec::new();

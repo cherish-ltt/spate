@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -36,7 +36,9 @@ fn broken_pipe(msg: &'static str) -> io::Error {
 pub struct ReliabilityState {
     next_pn: u64,
     pub inflight_packets: BTreeMap<u64, (Instant, Vec<Frame>)>,
-    pending_acks: BTreeSet<u64>,
+    pending_mask: u128,
+    received_mask: u128,
+    pending_overflow: BTreeSet<u64>,
     largest_received_pn: u64,
     largest_acked_pn: u64,
     recovery_end_pn: u64,
@@ -49,7 +51,6 @@ pub struct ReliabilityState {
     min_rtt: Option<Duration>,
     rttvar: Duration,
     pto_backoff: u32,
-    recent_acks: VecDeque<u64>,
 }
 
 struct RecoveryCtx {
@@ -74,7 +75,6 @@ impl ReliabilityState {
             min_cwnd,
             max_cwnd,
             fast_loss_threshold,
-            recent_acks: VecDeque::with_capacity(64),
             ..Self::default()
         }
     }
@@ -94,10 +94,10 @@ impl ReliabilityState {
         self.inflight_packets.len() < self.cwnd
     }
     pub fn has_pending_acks(&self) -> bool {
-        !self.pending_acks.is_empty()
+        self.pending_mask != 0 || !self.pending_overflow.is_empty()
     }
     pub fn pending_ack_count(&self) -> usize {
-        self.pending_acks.len()
+        self.pending_mask.count_ones() as usize + self.pending_overflow.len()
     }
 
     /// Records a sent packet into `inflight_packets` if and only if it carries at least one `Frame::Stream`.
@@ -107,18 +107,51 @@ impl ReliabilityState {
         }
     }
 
+    fn spill_mask_to_overflow(&mut self, mut mask: u128, old_largest: u64, base_offset: u64) {
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as u64;
+            if let Some(pn) = old_largest.checked_sub(base_offset + bit) {
+                self.pending_overflow.insert(pn);
+            }
+            mask &= mask - 1;
+        }
+    }
+
     /// Records receipt of an ack-eliciting packet number and returns `true` if a gap or reordering was detected.
     pub fn on_ack_eliciting_received(&mut self, pn: u64) -> bool {
         let is_ooo_or_gap =
             if self.largest_received_pn == 0 { pn > 1 } else { pn != self.largest_received_pn + 1 };
-        self.pending_acks.insert(pn);
-        if self.recent_acks.back() != Some(&pn) {
-            if self.recent_acks.len() == 64 {
-                self.recent_acks.pop_front();
+        if self.received_mask == 0 {
+            self.pending_mask = 1;
+            self.received_mask = 1;
+            self.largest_received_pn = pn;
+        } else if pn > self.largest_received_pn {
+            let shift = pn - self.largest_received_pn;
+            if shift >= 128 {
+                self.spill_mask_to_overflow(self.pending_mask, self.largest_received_pn, 0);
+                self.pending_mask = 1;
+                self.received_mask = 1;
+            } else {
+                let s = shift as u32;
+                self.spill_mask_to_overflow(
+                    self.pending_mask >> (128 - s),
+                    self.largest_received_pn,
+                    128 - shift,
+                );
+                self.pending_mask = (self.pending_mask << s) | 1;
+                self.received_mask = (self.received_mask << s) | 1;
             }
-            self.recent_acks.push_back(pn);
+            self.largest_received_pn = pn;
+        } else {
+            let diff = self.largest_received_pn - pn;
+            if diff < 128 {
+                let bit = 1u128 << diff;
+                self.pending_mask |= bit;
+                self.received_mask |= bit;
+            } else {
+                self.pending_overflow.insert(pn);
+            }
         }
-        self.largest_received_pn = self.largest_received_pn.max(pn);
         is_ooo_or_gap
     }
 
@@ -152,45 +185,84 @@ impl ReliabilityState {
         rto.clamp(Duration::from_millis(10).min(configured_rto), configured_rto)
     }
 
-    /// Drains up to `max_pns` packet numbers into a [`Frame::Ack`], or returns `None` if empty.
-    pub fn take_ack_frame(&mut self, max_pns: usize) -> Option<Frame> {
-        if self.pending_acks.is_empty() || max_pns == 0 {
-            return None;
+    fn drain_ack_pns(&mut self, out: &mut [u64], max_pns: usize, redundant: bool) -> usize {
+        let limit = max_pns.min(out.len());
+        let mut count = 0usize;
+        let mut included_mask = 0u128;
+        while count < limit && self.pending_mask != 0 {
+            let k = self.pending_mask.trailing_zeros();
+            self.pending_mask &= self.pending_mask - 1;
+            included_mask |= 1u128 << k;
+            out[count] = self.largest_received_pn - k as u64;
+            count += 1;
         }
-        let mut acked_pns = Vec::with_capacity(self.pending_acks.len().min(max_pns));
-        while acked_pns.len() < max_pns {
-            let Some(pn) = self.pending_acks.pop_last() else {
+        while count < limit {
+            let Some(pn) = self.pending_overflow.pop_last() else {
                 break;
             };
-            acked_pns.push(pn);
+            out[count] = pn;
+            count += 1;
         }
-        acked_pns.reverse();
+        if count == 0 {
+            return 0;
+        }
+        out[..count].reverse();
+        let pad_limit = limit.min(16);
+        if redundant && count < pad_limit && !self.has_pending_acks() {
+            let mut extra = self.received_mask & !included_mask;
+            while count < pad_limit && extra != 0 {
+                let k = extra.trailing_zeros();
+                extra &= extra - 1;
+                if let Some(pn) = self.largest_received_pn.checked_sub(k as u64) {
+                    out[count] = pn;
+                    count += 1;
+                }
+            }
+            out[..count].sort_unstable();
+        }
+        count
+    }
+
+    fn take_ack_inner(&mut self, max_pns: usize, redundant: bool) -> Option<Frame> {
+        if !self.has_pending_acks() || max_pns == 0 {
+            return None;
+        }
+        let acked_pns = if max_pns <= MAX_ACK_PNS_PER_FRAME {
+            let mut buf = [0u64; MAX_ACK_PNS_PER_FRAME];
+            let n = self.drain_ack_pns(&mut buf, max_pns, redundant);
+            buf[..n].to_vec()
+        } else {
+            let mut vec = vec![0u64; max_pns.min(self.pending_ack_count().max(16))];
+            let n = self.drain_ack_pns(&mut vec, max_pns, redundant);
+            vec.truncate(n);
+            vec
+        };
         Some(Frame::Ack { largest_acked: self.largest_received_pn, acked_pns })
     }
 
+    /// Drains up to `max_pns` packet numbers into a [`Frame::Ack`], or returns `None` if empty.
+    pub fn take_ack_frame(&mut self, max_pns: usize) -> Option<Frame> {
+        self.take_ack_inner(max_pns, false)
+    }
+
     pub(crate) fn take_ack_frame_with_redundancy(&mut self, max_pns: usize) -> Option<Frame> {
-        let Some(Frame::Ack { largest_acked, mut acked_pns }) = self.take_ack_frame(max_pns) else {
-            return None;
-        };
-        let pad_limit = max_pns.min(16);
-        if acked_pns.len() < pad_limit
-            && self.pending_acks.is_empty()
-            && !self.recent_acks.is_empty()
-        {
-            let initial_len = acked_pns.len();
-            for &pn in self.recent_acks.iter().rev() {
-                if acked_pns.len() >= pad_limit {
-                    break;
-                }
-                if !acked_pns.contains(&pn) {
-                    acked_pns.push(pn);
-                }
-            }
-            if acked_pns.len() > initial_len {
-                acked_pns.sort_unstable();
-            }
+        self.take_ack_inner(max_pns, true)
+    }
+
+    pub(crate) fn encode_ack_into(&mut self, buf: &mut BytesMut, max_pns: usize) -> bool {
+        let mut pns = [0u64; MAX_ACK_PNS_PER_FRAME];
+        let n = self.drain_ack_pns(&mut pns, max_pns.min(MAX_ACK_PNS_PER_FRAME), true);
+        if n == 0 {
+            return false;
         }
-        Some(Frame::Ack { largest_acked, acked_pns })
+        buf.reserve(11 + n * 8);
+        buf.put_u8(FRAME_TYPE_ACK);
+        buf.put_u64(self.largest_received_pn);
+        buf.put_u16(n as u16);
+        for &pn in &pns[..n] {
+            buf.put_u64(pn);
+        }
+        true
     }
 
     /// Processes an incoming `Ack` frame, retires acknowledged packets, grows `cwnd`,
@@ -719,7 +791,7 @@ impl ConnectionActor {
 
         loop {
             if !self.ready_send_streams.is_empty() && self.reliability.can_send() {
-                self.drain_ready_streams(Instant::now(), 32).await;
+                self.drain_ready_streams(Instant::now(), 16).await;
                 self.sync_reliability_metrics();
                 self.maybe_notify_flush_waiters();
             }
@@ -1224,19 +1296,45 @@ impl ConnectionActor {
             Frame::Stream { data, .. } => data.len(),
             _ => 0,
         };
-        let mut frames = Vec::with_capacity(2);
         let max_udp_payload = (PACKET_HEADER_LEN + 19 + self.effective_chunk_size.max(data_len))
             .min(MAX_DATAGRAM_SIZE);
-        let used = PACKET_HEADER_LEN + frame.encoded_len();
-        frames.push(frame);
-        let avail = max_udp_payload.saturating_sub(used);
-        if avail >= 19 {
-            let max_pns = ((avail - 11) / 8).min(MAX_ACK_PNS_PER_FRAME);
-            if let Some(ack_frame) = self.reliability.take_ack_frame_with_redundancy(max_pns) {
-                frames.push(ack_frame);
+        let avail = max_udp_payload.saturating_sub(PACKET_HEADER_LEN + frame.encoded_len());
+        let pn = if self.config.outbound_filter.is_none()
+            && let Frame::Stream { stream_id, offset, data } = frame
+        {
+            if data.len() > u16::MAX as usize {
+                return;
             }
-        }
-        let pn = self.emit_packet(frames, now).await;
+            let pn = self.reliability.alloc_pn();
+            self.send_buf.clear();
+            self.send_buf.reserve(PACKET_HEADER_LEN + 19 + data.len());
+            self.send_buf.put_u64(self.cid);
+            self.send_buf.put_u64(pn);
+            self.send_buf.put_u8(FRAME_TYPE_STREAM);
+            self.send_buf.put_u64(stream_id);
+            self.send_buf.put_u64(offset);
+            self.send_buf.put_u16(data.len() as u16);
+            self.send_buf.put_slice(&data);
+            if avail >= 19 {
+                let max_pns = ((avail - 11) / 8).min(MAX_ACK_PNS_PER_FRAME);
+                self.reliability.encode_ack_into(&mut self.send_buf, max_pns);
+            }
+            self.send_buf_wire(now).await;
+            self.reliability
+                .inflight_packets
+                .insert(pn, (now, vec![Frame::Stream { stream_id, offset, data }]));
+            pn
+        } else {
+            let mut frames = Vec::with_capacity(2);
+            frames.push(frame);
+            if avail >= 19 {
+                let max_pns = ((avail - 11) / 8).min(MAX_ACK_PNS_PER_FRAME);
+                if let Some(ack_frame) = self.reliability.take_ack_frame_with_redundancy(max_pns) {
+                    frames.push(ack_frame);
+                }
+            }
+            self.emit_packet(frames, now).await
+        };
         if let Some(target) = probe_target {
             self.pmtu_probe = Some((pn, target));
             self.pmtu_attempts = self.pmtu_attempts.saturating_add(1);
@@ -1295,6 +1393,19 @@ impl ConnectionActor {
     }
 
     async fn flush_pending_acks(&mut self, now: Instant) {
+        if self.config.outbound_filter.is_none() {
+            while self.reliability.has_pending_acks() {
+                let pn = self.reliability.alloc_pn();
+                self.send_buf.clear();
+                self.send_buf.put_u64(self.cid);
+                self.send_buf.put_u64(pn);
+                if !self.reliability.encode_ack_into(&mut self.send_buf, MAX_ACK_PNS_PER_FRAME) {
+                    break;
+                }
+                self.send_buf_wire(now).await;
+            }
+            return;
+        }
         while let Some(ack_frame) =
             self.reliability.take_ack_frame_with_redundancy(MAX_ACK_PNS_PER_FRAME)
         {
@@ -1312,6 +1423,10 @@ impl ConnectionActor {
         {
             return;
         }
+        self.send_buf_wire(now).await;
+    }
+
+    async fn send_buf_wire(&mut self, now: Instant) {
         let sent = if self.is_connected {
             match self.socket.try_send(&self.send_buf) {
                 Ok(_) => true,

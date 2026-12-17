@@ -51,6 +51,7 @@ pub struct ReliabilityState {
     min_rtt: Option<Duration>,
     rttvar: Duration,
     pto_backoff: u32,
+    loss_ewma: u32,
     pn_to_group: HashMap<u64, u64>,
     group_to_pns: HashMap<u64, Vec<u64>>,
 }
@@ -320,6 +321,31 @@ impl ReliabilityState {
         self.group_to_pns.entry(group_id).or_default().push(pn);
     }
 
+    pub(crate) fn link_group_pair(&mut self, primary_pn: u64, dup_pn: u64) {
+        let gid = self.pn_to_group.get(&primary_pn).copied().unwrap_or(primary_pn);
+        if !self.pn_to_group.contains_key(&primary_pn) {
+            self.register_group_pn(gid, primary_pn);
+        }
+        self.register_group_pn(gid, dup_pn);
+    }
+
+    pub(crate) fn loss_ewma(&self) -> u32 {
+        self.loss_ewma
+    }
+
+    pub(crate) fn tail_redundancy(&self) -> usize {
+        if self.is_congested() {
+            return 0;
+        }
+        if self.loss_ewma > 550 {
+            2
+        } else if self.loss_ewma > 250 {
+            1
+        } else {
+            0
+        }
+    }
+
     fn on_ack_inner(
         &mut self,
         cid: u64,
@@ -349,6 +375,9 @@ impl ReliabilityState {
             self.update_rtt(now.saturating_duration_since(sent_at));
         }
         if newly_acked > 0 {
+            for _ in 0..newly_acked.min(16) {
+                self.loss_ewma = (self.loss_ewma * 31) >> 5;
+            }
             if adaptive {
                 self.pto_backoff = 0;
             }
@@ -446,29 +475,38 @@ impl ReliabilityState {
         if expired.is_empty() {
             return Vec::new();
         }
-        let duplicate_tail = !self.is_congested() && self.pto_backoff >= 1 && expired.len() <= 2;
+        let extra_copies = if self.is_congested() || expired.len() > 8 {
+            0
+        } else if self.loss_ewma > 600 {
+            3
+        } else if self.loss_ewma > 400 {
+            2
+        } else if self.pto_backoff >= 1 || self.loss_ewma > 180 {
+            1
+        } else {
+            0
+        };
         self.pto_backoff = self.pto_backoff.saturating_add(1).min(6);
         let mut packets = self.retransmit_pns_inner(
             cid,
             &expired,
             RecoveryCtx { now, adaptive: true, is_pto: true },
         );
-        if duplicate_tail {
-            let duplicates: Vec<Packet> = packets
-                .iter()
-                .map(|pkt| {
-                    let gid =
-                        self.pn_to_group.get(&pkt.header.pn).copied().unwrap_or(pkt.header.pn);
-                    if !self.pn_to_group.contains_key(&pkt.header.pn) {
-                        self.register_group_pn(gid, pkt.header.pn);
-                    }
+        if extra_copies > 0 {
+            let base_count = packets.len();
+            for idx in 0..base_count {
+                let primary_pn = packets[idx].header.pn;
+                let frames = packets[idx].frames.clone();
+                for _ in 0..extra_copies {
                     let dup_pn = self.alloc_pn();
-                    self.inflight_packets.insert(dup_pn, (now, pkt.frames.clone()));
-                    self.register_group_pn(gid, dup_pn);
-                    Packet { header: PacketHeader { cid, pn: dup_pn }, frames: pkt.frames.clone() }
-                })
-                .collect();
-            packets.extend(duplicates);
+                    self.inflight_packets.insert(dup_pn, (now, frames.clone()));
+                    self.link_group_pair(primary_pn, dup_pn);
+                    packets.push(Packet {
+                        header: PacketHeader { cid, pn: dup_pn },
+                        frames: frames.clone(),
+                    });
+                }
+            }
         }
         packets
     }
@@ -534,6 +572,11 @@ impl ReliabilityState {
             }
             packets
                 .push(Packet { header: PacketHeader { cid, pn: new_pn }, frames: stream_frames });
+        }
+        if adaptive && !packets.is_empty() {
+            for _ in 0..packets.len().min(16) {
+                self.loss_ewma = ((self.loss_ewma * 31) + 1024) >> 5;
+            }
         }
         if entered_recovery && !(adaptive && is_pto) {
             self.cwnd = if adaptive && !self.is_congested() {
@@ -1345,6 +1388,12 @@ impl ConnectionActor {
         probe_target: Option<usize>,
         now: Instant,
     ) {
+        let is_fin = matches!(&frame, Frame::Stream { data, .. } if data.is_empty());
+        let is_tail =
+            is_fin || (self.ready_send_streams.is_empty() && self.reliability.inflight_len() <= 4);
+        let tail_copies =
+            if is_tail && probe_target.is_none() { self.reliability.tail_redundancy() } else { 0 };
+        let tail_frame = (tail_copies > 0).then(|| frame.clone());
         let data_len = match &frame {
             Frame::Stream { data, .. } => data.len(),
             _ => 0,
@@ -1388,6 +1437,12 @@ impl ConnectionActor {
             }
             self.emit_packet(frames, now).await
         };
+        if let Some(dup_frame) = tail_frame {
+            for _ in 0..tail_copies {
+                let dup_pn = self.emit_packet(vec![dup_frame.clone()], now).await;
+                self.reliability.link_group_pair(pn, dup_pn);
+            }
+        }
         if let Some(target) = probe_target {
             self.pmtu_probe = Some((pn, target));
             self.pmtu_attempts = self.pmtu_attempts.saturating_add(1);
@@ -1408,7 +1463,13 @@ impl ConnectionActor {
         let retransmit_pn = retransmit.header.pn;
         self.reliability.inflight_packets.remove(&retransmit_pn);
         self.pmtu_probe = None;
-        if self.pmtu_attempts >= PMTU_MAX_PROBE_ATTEMPTS {
+        let max_attempts =
+            if self.reliability.loss_ewma() >= 180 && !self.reliability.is_congested() {
+                32
+            } else {
+                PMTU_MAX_PROBE_ATTEMPTS
+            };
+        if self.pmtu_attempts >= max_attempts {
             self.pmtu_done = true;
         }
         let split_size = self.config.max_chunk_size.max(1);

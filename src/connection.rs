@@ -51,6 +51,8 @@ pub struct ReliabilityState {
     min_rtt: Option<Duration>,
     rttvar: Duration,
     pto_backoff: u32,
+    pn_to_group: HashMap<u64, u64>,
+    group_to_pns: HashMap<u64, Vec<u64>>,
 }
 
 struct RecoveryCtx {
@@ -298,6 +300,26 @@ impl ReliabilityState {
         )
     }
 
+    fn retire_acked_pn(&mut self, pn: u64) -> Option<Instant> {
+        let (sent_at, _) = self.inflight_packets.remove(&pn)?;
+        if let Some(group_id) = self.pn_to_group.remove(&pn)
+            && let Some(siblings) = self.group_to_pns.remove(&group_id)
+        {
+            for sib in siblings {
+                if sib != pn {
+                    self.pn_to_group.remove(&sib);
+                    self.inflight_packets.remove(&sib);
+                }
+            }
+        }
+        Some(sent_at)
+    }
+
+    fn register_group_pn(&mut self, group_id: u64, pn: u64) {
+        self.pn_to_group.insert(pn, group_id);
+        self.group_to_pns.entry(group_id).or_default().push(pn);
+    }
+
     fn on_ack_inner(
         &mut self,
         cid: u64,
@@ -310,14 +332,21 @@ impl ReliabilityState {
             self.largest_acked_pn = largest_acked;
         }
         let mut newly_acked = 0usize;
-        if let Some((sent_at, _)) = self.inflight_packets.remove(&largest_acked) {
-            self.update_rtt(now.saturating_duration_since(sent_at));
+        let rtt_sample = self.retire_acked_pn(largest_acked).map(|sent_at| {
             newly_acked += 1;
-        }
+            (largest_acked, sent_at)
+        });
+        let mut fallback_sample: Option<(u64, Instant)> = None;
         for &pn in acked_pns {
-            if self.inflight_packets.remove(&pn).is_some() {
+            if let Some(sent_at) = self.retire_acked_pn(pn) {
                 newly_acked += 1;
+                if rtt_sample.is_none() && fallback_sample.is_none_or(|(best_pn, _)| pn > best_pn) {
+                    fallback_sample = Some((pn, sent_at));
+                }
             }
+        }
+        if let Some((_, sent_at)) = rtt_sample.or(fallback_sample) {
+            self.update_rtt(now.saturating_duration_since(sent_at));
         }
         if newly_acked > 0 {
             if adaptive {
@@ -333,7 +362,7 @@ impl ReliabilityState {
             .then(|| {
                 self.srtt.map(|srtt| {
                     let max_rtt = srtt.max(self.latest_rtt.unwrap_or(srtt));
-                    (max_rtt + max_rtt / 8).max(Duration::from_millis(1))
+                    (max_rtt + max_rtt / 8).max(Duration::from_micros(250))
                 })
             })
             .flatten();
@@ -386,14 +415,14 @@ impl ReliabilityState {
     pub(crate) fn pto_timeout(&self, configured_rto: Duration) -> Duration {
         if let Some(srtt) = self.srtt {
             let base = srtt
-                .saturating_add(self.rttvar.saturating_mul(4).max(Duration::from_micros(500)))
-                .saturating_add(Duration::from_micros(500));
-            let shift = self.pto_backoff.min(if self.is_congested() { 6 } else { 2 });
-            let floor = Duration::from_millis(1).min(configured_rto);
+                .saturating_add(self.rttvar.saturating_mul(4).max(Duration::from_micros(200)))
+                .saturating_add(Duration::from_micros(200));
+            let shift = self.pto_backoff.min(if self.is_congested() { 6 } else { 1 });
+            let floor = Duration::from_micros(400).min(configured_rto);
             base.saturating_mul(1u32 << shift).clamp(floor, configured_rto)
         } else {
             configured_rto
-                .min(Duration::from_millis(15))
+                .min(Duration::from_millis(3))
                 .saturating_mul(1u32 << self.pto_backoff.min(4))
                 .min(configured_rto)
         }
@@ -428,9 +457,15 @@ impl ReliabilityState {
             let duplicates: Vec<Packet> = packets
                 .iter()
                 .map(|pkt| {
-                    let pn = self.alloc_pn();
-                    self.inflight_packets.insert(pn, (now, pkt.frames.clone()));
-                    Packet { header: PacketHeader { cid, pn }, frames: pkt.frames.clone() }
+                    let gid =
+                        self.pn_to_group.get(&pkt.header.pn).copied().unwrap_or(pkt.header.pn);
+                    if !self.pn_to_group.contains_key(&pkt.header.pn) {
+                        self.register_group_pn(gid, pkt.header.pn);
+                    }
+                    let dup_pn = self.alloc_pn();
+                    self.inflight_packets.insert(dup_pn, (now, pkt.frames.clone()));
+                    self.register_group_pn(gid, dup_pn);
+                    Packet { header: PacketHeader { cid, pn: dup_pn }, frames: pkt.frames.clone() }
                 })
                 .collect();
             packets.extend(duplicates);
@@ -466,8 +501,23 @@ impl ReliabilityState {
     ) -> Vec<Packet> {
         let RecoveryCtx { now, adaptive, is_pto } = ctx;
         let mut packets = Vec::with_capacity(lost_pns.len());
+        let mut seen_groups = Vec::new();
         let mut entered_recovery = false;
         for &old_pn in lost_pns {
+            let existing_gid = self.pn_to_group.remove(&old_pn);
+            if let Some(gid) = existing_gid {
+                if let Some(pns) = self.group_to_pns.get_mut(&gid) {
+                    pns.retain(|&p| p != old_pn);
+                    if pns.is_empty() {
+                        self.group_to_pns.remove(&gid);
+                    }
+                }
+                if seen_groups.contains(&gid) {
+                    self.inflight_packets.remove(&old_pn);
+                    continue;
+                }
+                seen_groups.push(gid);
+            }
             let Some((_, frames)) = self.inflight_packets.remove(&old_pn) else {
                 continue;
             };
@@ -479,12 +529,15 @@ impl ReliabilityState {
             }
             let new_pn = self.alloc_pn();
             self.inflight_packets.insert(new_pn, (now, stream_frames.clone()));
+            if let Some(gid) = existing_gid {
+                self.register_group_pn(gid, new_pn);
+            }
             packets
                 .push(Packet { header: PacketHeader { cid, pn: new_pn }, frames: stream_frames });
         }
         if entered_recovery && !(adaptive && is_pto) {
             self.cwnd = if adaptive && !self.is_congested() {
-                (self.cwnd * 3 / 4).max((self.max_cwnd / 2).max(self.min_cwnd))
+                (self.cwnd * 15 / 16).max((self.max_cwnd * 3 / 4).max(self.min_cwnd))
             } else {
                 (self.cwnd / 2).max(self.min_cwnd)
             };
@@ -1792,7 +1845,7 @@ mod tests {
         assert_eq!(rel.inflight_len(), 0);
         assert_eq!(rel.srtt(), None);
         assert_eq!(rel.earliest_inflight_sent_at(), None);
-        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(15));
+        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(3));
         assert_eq!(rel.take_ack_frame_with_redundancy(16), None);
         assert_eq!(rel.take_ack_frame(0), None);
 
@@ -1816,7 +1869,7 @@ mod tests {
         assert_eq!(rel.effective_rto(Duration::from_millis(300)), Duration::from_millis(145));
         rel.srtt = None;
         rel.pto_backoff = 1;
-        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(30));
+        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(6));
     }
 
     #[test]
@@ -1874,7 +1927,32 @@ mod tests {
             RecoveryCtx { now: t0, adaptive: true, is_pto: false },
         );
         assert_eq!(retx4.len(), 1);
-        assert_eq!(rel.cwnd(), 12);
+        assert_eq!(rel.cwnd(), 15);
+
+        // ACKing any single PN in a duplicate group retires all siblings and avoids amplification.
+        let mut grp = ReliabilityState::new(16, 4, 32, None);
+        let p1 = grp.alloc_pn();
+        grp.on_packet_sent(
+            p1,
+            t0,
+            vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"g") }],
+        );
+        let first = grp.collect_pto_retransmissions(9, t0 + pto, pto);
+        assert_eq!(first.len(), 1);
+        let dup_retx = grp.collect_pto_retransmissions(9, t0 + pto * 2, pto);
+        assert_eq!(dup_retx.len(), 2);
+        assert_eq!(grp.inflight_len(), 2);
+        let (retx_after, newly) = grp.on_ack_received_fast(
+            9,
+            dup_retx[1].header.pn,
+            &[],
+            t0 + pto * 2 + Duration::from_millis(1),
+        );
+        assert!(retx_after.is_empty());
+        assert_eq!(newly, 1);
+        assert_eq!(grp.inflight_len(), 0);
+        assert!(grp.pn_to_group.is_empty());
+        assert!(grp.group_to_pns.is_empty());
     }
 
     #[test]

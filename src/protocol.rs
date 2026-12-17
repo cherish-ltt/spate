@@ -204,6 +204,47 @@ impl Packet {
         Ok(Packet { header: PacketHeader { cid, pn }, frames })
     }
 
+    /// Validates wire framing bounds without heap allocation.
+    pub(crate) fn validate_bytes(mut buf: &[u8]) -> Result<(), ProtocolError> {
+        if buf.len() < PACKET_HEADER_LEN {
+            return Err(ProtocolError::TruncatedHeader);
+        }
+        buf = &buf[PACKET_HEADER_LEN..];
+        while !buf.is_empty() {
+            let ty = buf[0];
+            buf = &buf[1..];
+            let skip = match ty {
+                FRAME_TYPE_STREAM => {
+                    if buf.len() < 18 {
+                        return Err(ProtocolError::TruncatedFrame);
+                    }
+                    18 + u16::from_be_bytes([buf[16], buf[17]]) as usize
+                },
+                FRAME_TYPE_ACK => {
+                    if buf.len() < 10 {
+                        return Err(ProtocolError::TruncatedFrame);
+                    }
+                    let pns = (u16::from_be_bytes([buf[8], buf[9]]) as usize)
+                        .checked_mul(8)
+                        .ok_or(ProtocolError::TruncatedFrame)?;
+                    10usize.checked_add(pns).ok_or(ProtocolError::TruncatedFrame)?
+                },
+                FRAME_TYPE_CONNECTION_CLOSE => {
+                    if buf.len() < 4 {
+                        return Err(ProtocolError::TruncatedFrame);
+                    }
+                    4 + u16::from_be_bytes([buf[2], buf[3]]) as usize
+                },
+                other => return Err(ProtocolError::UnknownFrameType(other)),
+            };
+            if buf.len() < skip {
+                return Err(ProtocolError::TruncatedFrame);
+            }
+            buf = &buf[skip..];
+        }
+        Ok(())
+    }
+
     /// Decodes a packet from a byte slice without panicking on malformed input.
     pub fn decode(buf: &[u8]) -> Result<Self, ProtocolError> {
         Self::decode_bytes(Bytes::copy_from_slice(buf))
@@ -268,21 +309,25 @@ mod tests {
     fn decode_corrupted_inputs_never_panic() {
         // Empty and short headers
         assert_eq!(Packet::decode(&[]), Err(ProtocolError::TruncatedHeader));
+        assert_eq!(Packet::validate_bytes(&[]), Err(ProtocolError::TruncatedHeader));
         for len in 1..PACKET_HEADER_LEN {
             let short = vec![0u8; len];
             assert_eq!(Packet::decode(&short), Err(ProtocolError::TruncatedHeader));
+            assert_eq!(Packet::validate_bytes(&short), Err(ProtocolError::TruncatedHeader));
         }
 
         // Unknown frame type
         let mut bad_type = vec![0u8; PACKET_HEADER_LEN];
         bad_type.push(0x99);
         assert_eq!(Packet::decode(&bad_type), Err(ProtocolError::UnknownFrameType(0x99)));
+        assert_eq!(Packet::validate_bytes(&bad_type), Err(ProtocolError::UnknownFrameType(0x99)));
 
         // Truncated stream frame header (< 18 bytes after type)
         let mut trunc_stream_hdr = vec![0u8; PACKET_HEADER_LEN];
         trunc_stream_hdr.push(FRAME_TYPE_STREAM);
         trunc_stream_hdr.extend_from_slice(&[0u8; 17]);
         assert_eq!(Packet::decode(&trunc_stream_hdr), Err(ProtocolError::TruncatedFrame));
+        assert_eq!(Packet::validate_bytes(&trunc_stream_hdr), Err(ProtocolError::TruncatedFrame));
 
         // Truncated stream payload (declares 10 bytes, only 4 provided)
         let mut trunc_stream_data = BytesMut::new();

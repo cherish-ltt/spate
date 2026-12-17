@@ -5,14 +5,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time;
 
-use crate::endpoint::EndpointConfig;
-use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet, PacketHeader};
+use crate::endpoint::{
+    EndpointConfig, PktBatch, recv_datagram_into_slab, try_recv_datagram_into_slab,
+};
+use crate::protocol::{
+    FRAME_TYPE_ACK, FRAME_TYPE_CONNECTION_CLOSE, FRAME_TYPE_STREAM, Frame, MAX_DATAGRAM_SIZE,
+    PACKET_HEADER_LEN, Packet, PacketHeader,
+};
 use crate::stream::{Stream, StreamRecvBuffer, StreamWriteCmd};
 
 const MAX_ACK_PNS_PER_FRAME: usize = 128;
@@ -590,8 +595,8 @@ pub(crate) struct SpawnConfig {
     pub(crate) cid: u64,
     pub(crate) socket: Arc<UdpSocket>,
     pub(crate) peer_addr: SocketAddr,
-    pub(crate) pkt_rx: mpsc::Receiver<(SocketAddr, Packet)>,
-    pub(crate) pkt_tx_self: mpsc::Sender<(SocketAddr, Packet)>,
+    pub(crate) pkt_rx: mpsc::Receiver<PktBatch>,
+    pub(crate) pkt_tx_self: mpsc::Sender<PktBatch>,
     pub(crate) config: EndpointConfig,
     pub(crate) is_server: bool,
     pub(crate) is_connected: bool,
@@ -668,8 +673,8 @@ struct ConnectionActor {
     socket: Arc<UdpSocket>,
     peer_addr: SocketAddr,
     peer_addr_tx: watch::Sender<SocketAddr>,
-    pkt_rx: mpsc::Receiver<(SocketAddr, Packet)>,
-    pkt_tx_self: mpsc::Sender<(SocketAddr, Packet)>,
+    pkt_rx: mpsc::Receiver<PktBatch>,
+    pkt_tx_self: mpsc::Sender<PktBatch>,
     cmd_rx: mpsc::Receiver<ConnCmd>,
     write_tx: mpsc::Sender<StreamWriteCmd>,
     write_rx: mpsc::Receiver<StreamWriteCmd>,
@@ -749,19 +754,24 @@ impl ConnectionActor {
             tokio::select! {
                 biased;
 
-                maybe_pkt = self.pkt_rx.recv() => {
-                    let Some((src_addr, pkt)) = maybe_pkt else { break; };
+                maybe_batch = self.pkt_rx.recv() => {
+                    let Some(batch) = maybe_batch else { break; };
                     let mut eof_streams = Vec::new();
                     let mut saw_ooo = false;
                     let mut peer_closed = false;
                     let now = Instant::now();
-                    let mut pending = Some((src_addr, pkt));
-                    for i in 0..64 {
-                        let Some((addr, pkt)) = pending.take().or_else(|| self.pkt_rx.try_recv().ok()) else { break; };
-                        let (ooo, closed) = self.handle_incoming_packet(addr, pkt, &mut eof_streams, now).await;
-                        saw_ooo |= ooo;
-                        peer_closed |= closed;
-                        if peer_closed || i == 63 { break; }
+                    let mut pending = Some(batch);
+                    let mut handled = 0usize;
+                    while handled < 128 {
+                        let Some(batch) = pending.take().or_else(|| self.pkt_rx.try_recv().ok()) else { break; };
+                        for (addr, datagram) in batch {
+                            let (ooo, closed) = self.handle_incoming_datagram(addr, datagram, &mut eof_streams, now).await;
+                            saw_ooo |= ooo;
+                            peer_closed |= closed;
+                            handled += 1;
+                            if peer_closed { break; }
+                        }
+                        if peer_closed { break; }
                     }
                     let has_ooo = self.streams.values().any(|s| s.recv_buf.ooo_bytes() > 0);
                     if !peer_closed
@@ -853,23 +863,39 @@ impl ConnectionActor {
                 let (cid, peer_addr, pkt_tx) = (self.cid, self.peer_addr, self.pkt_tx_self.clone());
                 self.migrated_reader = Some(tokio::spawn(async move {
                     let mut slab = BytesMut::with_capacity(64 * 1024);
+                    let peer_opt = connected.then_some(peer_addr);
                     loop {
                         if slab.capacity() < MAX_DATAGRAM_SIZE {
                             slab = BytesMut::with_capacity(64 * 1024);
                         }
-                        let recv_res = if connected {
-                            new_socket.recv_buf(&mut slab).await.map(|_| peer_addr)
-                        } else {
-                            new_socket.recv_buf_from(&mut slab).await.map(|(_, addr)| addr)
-                        };
-                        let Ok(src_addr) = recv_res else {
+                        let Ok(mut src_addr) =
+                            recv_datagram_into_slab(&new_socket, &mut slab, peer_opt).await
+                        else {
                             break;
                         };
-                        let datagram = slab.split().freeze();
-                        if let Ok(pkt) = Packet::decode_bytes(datagram)
-                            && pkt.header.cid == cid
-                        {
-                            let _ = pkt_tx.send((src_addr, pkt)).await;
+                        let mut batch = Vec::new();
+                        for i in 0..64 {
+                            let datagram = slab.split().freeze();
+                            if datagram.len() >= PACKET_HEADER_LEN
+                                && u64::from_be_bytes(
+                                    datagram[0..8].try_into().expect("8-byte header"),
+                                ) == cid
+                            {
+                                batch.push((src_addr, datagram));
+                            }
+                            if i == 63 {
+                                break;
+                            }
+                            if slab.capacity() < MAX_DATAGRAM_SIZE {
+                                slab = BytesMut::with_capacity(64 * 1024);
+                            }
+                            match try_recv_datagram_into_slab(&new_socket, &mut slab, peer_opt) {
+                                Ok(addr) => src_addr = addr,
+                                Err(_) => break,
+                            }
+                        }
+                        if !batch.is_empty() && pkt_tx.send(batch).await.is_err() {
+                            break;
                         }
                     }
                 }));
@@ -901,16 +927,7 @@ impl ConnectionActor {
         Stream::new(stream_id, app_rx, self.write_tx.clone())
     }
 
-    async fn handle_incoming_packet(
-        &mut self,
-        src_addr: SocketAddr,
-        pkt: Packet,
-        eof_streams: &mut Vec<u64>,
-        now: Instant,
-    ) -> (bool, bool) {
-        self.last_activity = now;
-        self.metrics.packets_received.fetch_add(1, Ordering::Relaxed);
-        self.metrics.bytes_received.fetch_add(pkt.encoded_len() as u64, Ordering::Relaxed);
+    fn maybe_record_migration(&mut self, src_addr: SocketAddr) {
         if src_addr != self.peer_addr {
             let old_addr = self.peer_addr;
             self.peer_addr = src_addr;
@@ -924,53 +941,103 @@ impl ConnectionActor {
                 );
             }
         }
+    }
 
-        let is_ack_eliciting = pkt.is_ack_eliciting();
-        let pn = pkt.header.pn;
-        let mut peer_closed = false;
-        let mut data_dropped = false;
-        for frame in pkt.frames {
-            match frame {
-                Frame::Ack { largest_acked, acked_pns } => {
-                    let probe_acked = self.pmtu_probe.is_some_and(|(probe_pn, _)| {
-                        largest_acked == probe_pn || acked_pns.contains(&probe_pn)
-                    });
-                    let (fast_retransmits, newly_acked) = self.reliability.on_ack_received_fast(
-                        self.cid,
-                        largest_acked,
-                        &acked_pns,
-                        now,
-                    );
-                    self.pmtu_acked_packets =
-                        self.pmtu_acked_packets.saturating_add(newly_acked as u64);
-                    if probe_acked && let Some((_, target)) = self.pmtu_probe.take() {
-                        self.effective_chunk_size = target;
-                        self.pmtu_attempts = 0;
-                        self.pmtu_stage += 1;
-                        while self.pmtu_stage < PMTU_PROBE_CANDIDATES.len()
-                            && PMTU_PROBE_CANDIDATES[self.pmtu_stage] <= target
-                        {
-                            self.pmtu_stage += 1;
-                        }
-                        if self.pmtu_stage >= PMTU_PROBE_CANDIDATES.len() {
-                            self.pmtu_done = true;
-                        }
-                    }
-                    for retransmit in fast_retransmits {
-                        self.send_retransmission(retransmit, now).await;
-                    }
-                },
-                Frame::Stream { stream_id, offset, data } => {
-                    let (eof, dropped) = self.handle_stream_frame(stream_id, offset, data);
+    async fn process_ack(&mut self, largest_acked: u64, acked_pns: &[u64], now: Instant) {
+        let probe_acked = self.pmtu_probe.is_some_and(|(probe_pn, _)| {
+            largest_acked == probe_pn || acked_pns.contains(&probe_pn)
+        });
+        let (fast_retransmits, newly_acked) =
+            self.reliability.on_ack_received_fast(self.cid, largest_acked, acked_pns, now);
+        self.pmtu_acked_packets = self.pmtu_acked_packets.saturating_add(newly_acked as u64);
+        if probe_acked && let Some((_, target)) = self.pmtu_probe.take() {
+            self.effective_chunk_size = target;
+            self.pmtu_attempts = 0;
+            self.pmtu_stage += 1;
+            while self.pmtu_stage < PMTU_PROBE_CANDIDATES.len()
+                && PMTU_PROBE_CANDIDATES[self.pmtu_stage] <= target
+            {
+                self.pmtu_stage += 1;
+            }
+            if self.pmtu_stage >= PMTU_PROBE_CANDIDATES.len() {
+                self.pmtu_done = true;
+            }
+        }
+        for retransmit in fast_retransmits {
+            self.send_retransmission(retransmit, now).await;
+        }
+    }
+
+    async fn decode_and_handle_ack(
+        &mut self,
+        buf: &mut Bytes,
+        largest_acked: u64,
+        count: usize,
+        now: Instant,
+    ) {
+        let mut stack_pns = [0u64; MAX_ACK_PNS_PER_FRAME];
+        let mut heap_pns = Vec::new();
+        let acked_pns: &[u64] = if count <= MAX_ACK_PNS_PER_FRAME {
+            for slot in &mut stack_pns[..count] {
+                *slot = buf.get_u64();
+            }
+            &stack_pns[..count]
+        } else {
+            heap_pns.reserve_exact(count);
+            for _ in 0..count {
+                heap_pns.push(buf.get_u64());
+            }
+            &heap_pns
+        };
+        self.process_ack(largest_acked, acked_pns, now).await;
+    }
+
+    async fn handle_incoming_datagram(
+        &mut self,
+        src_addr: SocketAddr,
+        mut buf: Bytes,
+        eof_streams: &mut Vec<u64>,
+        now: Instant,
+    ) -> (bool, bool) {
+        if Packet::validate_bytes(&buf).is_err() {
+            return (false, false);
+        }
+        self.last_activity = now;
+        self.metrics.packets_received.fetch_add(1, Ordering::Relaxed);
+        self.metrics.bytes_received.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        self.maybe_record_migration(src_addr);
+
+        let _cid = buf.get_u64();
+        let pn = buf.get_u64();
+        let (mut is_ack_eliciting, mut peer_closed, mut data_dropped) = (false, false, false);
+        while buf.has_remaining() {
+            match buf.get_u8() {
+                FRAME_TYPE_STREAM => {
+                    is_ack_eliciting = true;
+                    let stream_id = buf.get_u64();
+                    let offset = buf.get_u64();
+                    let len = buf.get_u16() as usize;
+                    let (eof, dropped) =
+                        self.handle_stream_frame(stream_id, offset, buf.split_to(len));
                     if eof {
                         eof_streams.push(stream_id);
                     }
                     data_dropped |= dropped;
                 },
-                Frame::ConnectionClose { .. } => peer_closed = true,
+                FRAME_TYPE_ACK => {
+                    let largest_acked = buf.get_u64();
+                    let count = buf.get_u16() as usize;
+                    self.decode_and_handle_ack(&mut buf, largest_acked, count, now).await;
+                },
+                FRAME_TYPE_CONNECTION_CLOSE => {
+                    buf.advance(2);
+                    let len = buf.get_u16() as usize;
+                    buf.advance(len);
+                    peer_closed = true;
+                },
+                _ => break,
             }
         }
-
         let saw_ooo = if is_ack_eliciting && !peer_closed && !data_dropped {
             self.reliability.on_ack_eliciting_received(pn)
         } else {
@@ -980,18 +1047,20 @@ impl ConnectionActor {
     }
 
     fn handle_stream_frame(&mut self, stream_id: u64, offset: u64, data: Bytes) -> (bool, bool) {
-        if self.closed_streams.contains(&stream_id) {
-            return (false, false);
-        }
-        if !self.streams.contains_key(&stream_id) {
-            if self.streams.len() >= self.config.max_concurrent_streams {
+        let state = if let Some(state) = self.streams.get_mut(&stream_id) {
+            state
+        } else {
+            if self.closed_streams.contains(&stream_id)
+                || self.streams.len() >= self.config.max_concurrent_streams
+            {
                 return (false, false);
             }
             let stream = self.add_stream(stream_id);
             let _ = self.accept_stream_tx.send(stream);
-        }
-        let Some(state) = self.streams.get_mut(&stream_id) else {
-            return (false, false);
+            let Some(state) = self.streams.get_mut(&stream_id) else {
+                return (false, false);
+            };
+            state
         };
         if state.recv_buf.try_deliver_in_order(offset, data.len()) {
             if let Some(tx) = state.app_tx.as_ref()
@@ -1585,6 +1654,12 @@ mod tests {
         ActorHarness { actor, peer, cmd_tx, accept_rx }
     }
 
+    fn encode_pkt(pkt: &Packet) -> Bytes {
+        let mut buf = BytesMut::new();
+        pkt.encode(&mut buf).unwrap();
+        buf.freeze()
+    }
+
     async fn recv_packet(sock: &UdpSocket) -> Packet {
         let mut buf = [0u8; MAX_DATAGRAM_SIZE];
         let (n, _) = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut buf))
@@ -1799,10 +1874,13 @@ mod tests {
             .encode(&mut buf)
             .unwrap();
         h.peer.send_to(&buf, new_addr).await.unwrap();
-        let (addr, pkt) = tokio::time::timeout(Duration::from_secs(1), h.actor.pkt_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (addr, pkt) = tokio::time::timeout(Duration::from_secs(1), async {
+            let batch = h.actor.pkt_rx.recv().await.unwrap();
+            let (addr, dg) = batch.into_iter().next().unwrap();
+            (addr, Packet::decode_bytes(dg).unwrap())
+        })
+        .await
+        .unwrap();
         assert_eq!(pkt.header.cid, h.actor.cid);
         assert_eq!(addr, h.actor.peer_addr);
 
@@ -1816,10 +1894,16 @@ mod tests {
             .encode(&mut good2)
             .unwrap();
         h.peer.send_to(&good2, new_addr).await.unwrap();
-        let (_, pkt2) = tokio::time::timeout(Duration::from_secs(1), h.actor.pkt_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, pkt2) = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let batch = h.actor.pkt_rx.recv().await.unwrap();
+                if let Some((addr, dg)) = batch.into_iter().next() {
+                    return (addr, Packet::decode_bytes(dg).unwrap());
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(pkt2.header.pn, 3);
 
         // Force a failed connect so the reader takes the recv_buf_from branch.
@@ -1838,10 +1922,13 @@ mod tests {
             .encode(&mut pkt3_buf)
             .unwrap();
         raw.send_to(&pkt3_buf, new_addr2).await.unwrap();
-        let (addr, pkt3) = tokio::time::timeout(Duration::from_secs(1), h.actor.pkt_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (addr, pkt3) = tokio::time::timeout(Duration::from_secs(1), async {
+            let batch = h.actor.pkt_rx.recv().await.unwrap();
+            let (addr, dg) = batch.into_iter().next().unwrap();
+            (addr, Packet::decode_bytes(dg).unwrap())
+        })
+        .await
+        .unwrap();
         assert_eq!(pkt3.header.pn, 4);
         assert_eq!(addr, raw_addr);
     }
@@ -1860,7 +1947,12 @@ mod tests {
             }],
         };
         let mut eofs = Vec::new();
-        let (saw_ooo, closed) = h.actor.handle_incoming_packet(src2, pkt, &mut eofs, t0).await;
+        assert_eq!(
+            h.actor.handle_incoming_datagram(src2, Bytes::from_static(b"bad"), &mut eofs, t0).await,
+            (false, false)
+        );
+        let (saw_ooo, closed) =
+            h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(!closed);
         assert!(!saw_ooo);
         assert_eq!(h.actor.peer_addr, src2);
@@ -1876,7 +1968,8 @@ mod tests {
             header: PacketHeader { cid: 7, pn: 2 },
             frames: vec![Frame::Stream { stream_id: 1, offset: 2, data: Bytes::from_static(b"x") }],
         };
-        let (_, closed) = h.actor.handle_incoming_packet(src2, pkt, &mut eofs, t0).await;
+        let (_, closed) =
+            h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(!closed);
 
         h.actor.config.max_stream_ooo_bytes = 1;
@@ -1889,7 +1982,8 @@ mod tests {
                 data: Bytes::from_static(b"toolong"),
             }],
         };
-        let (saw_ooo, _) = h.actor.handle_incoming_packet(src2, pkt, &mut eofs, t0).await;
+        let (saw_ooo, _) =
+            h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(!saw_ooo);
         assert_eq!(h.actor.reliability.pending_ack_count(), before);
         let s2 = h.accept_rx.try_recv().unwrap();
@@ -1900,14 +1994,15 @@ mod tests {
             header: PacketHeader { cid: 7, pn: 4 },
             frames: vec![Frame::Stream { stream_id: 3, offset: 0, data: Bytes::from_static(b"z") }],
         };
-        h.actor.handle_incoming_packet(src2, pkt, &mut eofs, t0).await;
+        h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(h.accept_rx.try_recv().is_err());
 
         let pkt = Packet {
             header: PacketHeader { cid: 7, pn: 5 },
             frames: vec![Frame::ConnectionClose { error_code: 0, reason: Bytes::new() }],
         };
-        let (saw_ooo, closed) = h.actor.handle_incoming_packet(src2, pkt, &mut eofs, t0).await;
+        let (saw_ooo, closed) =
+            h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(closed);
         assert!(!saw_ooo);
 
@@ -1921,7 +2016,7 @@ mod tests {
                 data: Bytes::from_static(b"ok"),
             }],
         };
-        h.actor.handle_incoming_packet(src2, pkt, &mut eofs, t0).await;
+        h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(h.actor.streams.get(&2).unwrap().app_tx.is_none());
 
         let st = h.actor.streams.get_mut(&1).unwrap();
@@ -1969,7 +2064,9 @@ mod tests {
             header: PacketHeader { cid: 7, pn: 1 },
             frames: vec![Frame::Ack { largest_acked: 50, acked_pns: vec![50] }],
         };
-        h.actor.handle_incoming_packet(h.actor.peer_addr, ack_pkt, &mut eofs, t0).await;
+        h.actor
+            .handle_incoming_datagram(h.actor.peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0)
+            .await;
         assert_eq!(h.actor.effective_chunk_size, 4096);
         assert_eq!(h.actor.pmtu_stage, 1);
         assert_eq!(h.actor.pmtu_probe, None);
@@ -1981,7 +2078,9 @@ mod tests {
             header: PacketHeader { cid: 7, pn: 2 },
             frames: vec![Frame::Ack { largest_acked: 51, acked_pns: vec![] }],
         };
-        h.actor.handle_incoming_packet(h.actor.peer_addr, ack_pkt, &mut eofs, t0).await;
+        h.actor
+            .handle_incoming_datagram(h.actor.peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0)
+            .await;
         assert_eq!(h.actor.effective_chunk_size, PMTU_MAX_CANDIDATE);
         assert_eq!(h.actor.pmtu_stage, 2);
         assert!(h.actor.pmtu_done);
@@ -2006,7 +2105,7 @@ mod tests {
             frames: vec![Frame::Ack { largest_acked: 5, acked_pns: vec![4] }],
         };
         let mut eofs = Vec::new();
-        h.actor.handle_incoming_packet(peer_addr, ack_pkt, &mut eofs, t0).await;
+        h.actor.handle_incoming_datagram(peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0).await;
         assert_eq!(h.actor.metrics.packets_retransmitted.load(Ordering::Relaxed), 2);
         let _ = recv_packet(&h.peer).await;
         let _ = recv_packet(&h.peer).await;
@@ -2217,7 +2316,7 @@ mod tests {
                         acked_pns: vec![pkt.header.pn],
                     }],
                 };
-                pkt_tx.send((peer_addr, ack)).await.unwrap();
+                pkt_tx.send(vec![(peer_addr, encode_pkt(&ack))]).await.unwrap();
                 acked = true;
             }
             if acked && conn.stats().packets_retransmitted >= 1 {
@@ -2236,7 +2335,7 @@ mod tests {
                 data: Bytes::from_static(b"in"),
             }],
         };
-        pkt_tx.send((peer_addr, stream_pkt)).await.unwrap();
+        pkt_tx.send(vec![(peer_addr, encode_pkt(&stream_pkt))]).await.unwrap();
         let ack = recv_packet(&peer).await;
         assert!(matches!(ack.frames[0], Frame::Ack { largest_acked: 200, .. }));
         drop(conn);

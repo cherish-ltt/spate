@@ -5,16 +5,18 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use tokio::net::{ToSocketAddrs, UdpSocket};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::connection::{Connection, SpawnConfig, spawn_connection};
-use crate::protocol::{MAX_DATAGRAM_SIZE, Packet};
+use crate::protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
 
-const DEMUX_CONN_CHANNEL_CAP: usize = 2048;
+const DEMUX_CONN_CHANNEL_CAP: usize = 128;
 const PACKET_OVERHEAD_BYTES: usize = 16 + 1 + 8 + 8 + 2; // PacketHeader(16) + StreamFrameHdr(19)
+
+pub(crate) type PktBatch = Vec<(SocketAddr, Bytes)>;
 
 /// Optional outbound packet hook invoked immediately before `UdpSocket::send_to`.
 /// Returning `false` simulates dropping the packet on the wire.
@@ -206,51 +208,88 @@ struct DemuxContext<'a> {
     config: &'a EndpointConfig,
 }
 
-fn dispatch_datagram(
-    src_addr: SocketAddr,
-    datagram: bytes::Bytes,
-    routes: &mut HashMap<u64, mpsc::Sender<(SocketAddr, Packet)>>,
-    ctx: &DemuxContext<'_>,
-) -> bool {
-    let Ok(pkt) = Packet::decode_bytes(datagram) else {
-        return false;
-    };
-    let cid = pkt.header.cid;
-    let pkt = if let Some(tx) = routes.get(&cid) {
-        match tx.try_send((src_addr, pkt)) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return false,
-            Err(mpsc::error::TrySendError::Closed((_, returned))) => {
-                routes.remove(&cid);
-                returned
-            },
-        }
-    } else {
-        pkt
-    };
-    if routes.len() >= ctx.config.max_connections {
-        routes.retain(|_, tx| !tx.is_closed());
-        if routes.len() >= ctx.config.max_connections {
-            return false;
-        }
-    }
-    let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
-    let conn = spawn_connection(SpawnConfig {
-        cid,
-        socket: ctx.socket.clone(),
-        peer_addr: src_addr,
-        pkt_rx,
-        pkt_tx_self: pkt_tx.clone(),
-        config: ctx.config.clone(),
-        is_server: true,
-        is_connected: false,
-    });
-    let _ = pkt_tx.try_send((src_addr, pkt));
-    routes.insert(cid, pkt_tx);
-    let _ = ctx.accept_tx.send(conn);
-    true
+#[derive(Default)]
+struct DemuxRouter {
+    routes: HashMap<u64, mpsc::Sender<PktBatch>>,
+    last_route: Option<(u64, mpsc::Sender<PktBatch>)>,
+    pending: Option<(u64, mpsc::Sender<PktBatch>, PktBatch)>,
 }
 
-async fn recv_datagram(
+impl DemuxRouter {
+    fn flush(&mut self) {
+        let Some((cid, tx, batch)) = self.pending.take() else {
+            return;
+        };
+        if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(batch) {
+            self.routes.remove(&cid);
+            if self.last_route.as_ref().is_some_and(|(lcid, _)| *lcid == cid) {
+                self.last_route = None;
+            }
+        }
+    }
+
+    fn queue_or_flush(&mut self, cid: u64, tx: mpsc::Sender<PktBatch>, item: (SocketAddr, Bytes)) {
+        self.flush();
+        self.last_route = Some((cid, tx.clone()));
+        self.pending = Some((cid, tx, vec![item]));
+    }
+
+    fn dispatch(&mut self, src_addr: SocketAddr, datagram: Bytes, ctx: &DemuxContext<'_>) -> bool {
+        if datagram.len() < PACKET_HEADER_LEN {
+            return false;
+        }
+        let cid = u64::from_be_bytes(datagram[0..8].try_into().expect("8-byte header prefix"));
+        if let Some((pcid, _, batch)) = self.pending.as_mut()
+            && *pcid == cid
+        {
+            batch.push((src_addr, datagram));
+            return false;
+        }
+        if let Some((lcid, tx)) = self.last_route.as_ref()
+            && *lcid == cid
+            && !tx.is_closed()
+        {
+            let tx = tx.clone();
+            self.queue_or_flush(cid, tx, (src_addr, datagram));
+            return false;
+        }
+        if let Some(tx) = self.routes.get(&cid) {
+            if !tx.is_closed() {
+                let tx = tx.clone();
+                self.queue_or_flush(cid, tx, (src_addr, datagram));
+                return false;
+            }
+            self.routes.remove(&cid);
+        }
+        if Packet::validate_bytes(&datagram).is_err() {
+            return false;
+        }
+        if self.routes.len() >= ctx.config.max_connections {
+            self.routes.retain(|_, tx| !tx.is_closed());
+            if self.routes.len() >= ctx.config.max_connections {
+                return false;
+            }
+        }
+        let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
+        let conn = spawn_connection(SpawnConfig {
+            cid,
+            socket: ctx.socket.clone(),
+            peer_addr: src_addr,
+            pkt_rx,
+            pkt_tx_self: pkt_tx.clone(),
+            config: ctx.config.clone(),
+            is_server: true,
+            is_connected: false,
+        });
+        let _ = pkt_tx.try_send(vec![(src_addr, datagram)]);
+        self.routes.insert(cid, pkt_tx.clone());
+        self.last_route = Some((cid, pkt_tx));
+        let _ = ctx.accept_tx.send(conn);
+        true
+    }
+}
+
+pub(crate) async fn recv_datagram_into_slab(
     socket: &UdpSocket,
     slab: &mut BytesMut,
     connected_peer: Option<SocketAddr>,
@@ -264,7 +303,7 @@ async fn recv_datagram(
     })
 }
 
-fn try_recv_datagram(
+pub(crate) fn try_recv_datagram_into_slab(
     socket: &UdpSocket,
     slab: &mut BytesMut,
     connected_peer: Option<SocketAddr>,
@@ -284,8 +323,8 @@ async fn run_demux(
     accept_tx: mpsc::UnboundedSender<Connection>,
     config: EndpointConfig,
 ) {
-    const DEMUX_SLAB_CAP: usize = 512 * 1024;
-    let mut routes: HashMap<u64, mpsc::Sender<(SocketAddr, Packet)>> = HashMap::new();
+    const DEMUX_SLAB_CAP: usize = 256 * 1024;
+    let mut router = DemuxRouter::default();
     let mut slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
     let mut connected_peer: Option<SocketAddr> = None;
     let mut has_accepted_inbound = false;
@@ -296,31 +335,32 @@ async fn run_demux(
             slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
         }
         tokio::select! {
-            recv_res = recv_datagram(&socket, &mut slab, connected_peer) => {
+            recv_res = recv_datagram_into_slab(&socket, &mut slab, connected_peer) => {
                 let Ok(mut src_addr) = recv_res else { break; };
                 for i in 0..64 {
                     let datagram = slab.split().freeze();
-                    has_accepted_inbound |= dispatch_datagram(src_addr, datagram, &mut routes, &demux_ctx);
+                    has_accepted_inbound |= router.dispatch(src_addr, datagram, &demux_ctx);
                     if i == 63 { break; }
                     if slab.capacity() < MAX_DATAGRAM_SIZE {
                         slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
                     }
-                    match try_recv_datagram(&socket, &mut slab, connected_peer) {
+                    match try_recv_datagram_into_slab(&socket, &mut slab, connected_peer) {
                         Ok(addr) => src_addr = addr,
                         Err(_) => break,
                     }
                 }
+                router.flush();
             }
 
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
                     DemuxCmd::RegisterClient { cid, peer_addr, reply } => {
-                        if routes.get(&cid).is_some_and(|tx| !tx.is_closed()) {
+                        if router.routes.get(&cid).is_some_and(|tx| !tx.is_closed()) {
                             let _ = reply.send(Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("CID {cid} already registered on endpoint"))));
                             continue;
                         }
-                        if !has_accepted_inbound && routes.is_empty() && socket.connect(peer_addr).await.is_ok() {
+                        if !has_accepted_inbound && router.routes.is_empty() && socket.connect(peer_addr).await.is_ok() {
                             connected_peer = Some(peer_addr);
                         }
                         let is_connected = connected_peer == Some(peer_addr);
@@ -335,7 +375,8 @@ async fn run_demux(
                             is_server: false,
                             is_connected,
                         });
-                        routes.insert(cid, pkt_tx);
+                        router.routes.insert(cid, pkt_tx.clone());
+                        router.last_route = Some((cid, pkt_tx));
                         let _ = reply.send(Ok(conn));
                     }
                     DemuxCmd::Shutdown { reply } => {
@@ -503,50 +544,69 @@ mod tests {
         let (accept_tx, mut accept_rx) = mpsc::unbounded_channel();
         let config = EndpointConfig { max_connections: 1, ..EndpointConfig::default() };
         let ctx = DemuxContext { socket: &socket, accept_tx: &accept_tx, config: &config };
-        let mut routes: HashMap<u64, mpsc::Sender<(SocketAddr, Packet)>> = HashMap::new();
+        let mut router = DemuxRouter::default();
         let src: SocketAddr = "127.0.0.1:40000".parse().unwrap();
 
-        assert!(!dispatch_datagram(src, bytes::Bytes::from_static(b"bad"), &mut routes, &ctx));
+        assert!(!router.dispatch(src, bytes::Bytes::from_static(b"bad"), &ctx));
 
         let mut buf = BytesMut::new();
         Packet { header: crate::protocol::PacketHeader { cid: 42, pn: 1 }, frames: vec![] }
             .encode(&mut buf)
             .unwrap();
         let datagram = bytes::Bytes::from(buf.to_vec());
+        let mut bad_frame = buf.clone();
+        bad_frame.extend_from_slice(&[0x99]);
+        assert!(!router.dispatch(src, bad_frame.freeze(), &ctx));
 
         // Closed route is removed and a new connection is created.
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
-        routes.insert(42, tx);
-        assert!(dispatch_datagram(src, datagram.clone(), &mut routes, &ctx));
+        router.routes.insert(42, tx);
+        assert!(router.dispatch(src, datagram.clone(), &ctx));
         assert!(accept_rx.try_recv().is_ok());
 
         // Open route with free capacity consumes the datagram without accepting a new connection.
-        let (tx, _rx) = mpsc::channel(1);
-        routes.insert(42, tx);
-        assert!(!dispatch_datagram(src, datagram.clone(), &mut routes, &ctx));
+        let (tx, mut rx) = mpsc::channel(1);
+        router.routes.insert(42, tx);
+        router.last_route = None;
+        assert!(!router.dispatch(src, datagram.clone(), &ctx));
+        assert!(!router.dispatch(src, datagram.clone(), &ctx));
+        router.flush();
+        assert_eq!(rx.try_recv().unwrap().len(), 2);
 
-        // Full route drops the datagram.
+        // Closed route detected during flush removes route & clears last_route.
+        let (tx, rx2) = mpsc::channel(1);
+        router.routes.insert(42, tx);
+        router.last_route = None;
+        assert!(!router.dispatch(src, datagram.clone(), &ctx));
+        drop(rx2);
+        router.flush();
+        assert!(!router.routes.contains_key(&42));
+        assert!(router.last_route.is_none());
+
+        // Full route drops the datagram on flush.
         let (tx, _rx) = mpsc::channel(1);
-        tx.try_send((
-            src,
-            Packet { header: crate::protocol::PacketHeader { cid: 42, pn: 2 }, frames: vec![] },
-        ))
-        .unwrap();
-        routes.insert(42, tx);
-        assert!(!dispatch_datagram(src, datagram.clone(), &mut routes, &ctx));
+        tx.try_send(vec![(src, datagram.clone())]).unwrap();
+        router.routes.insert(42, tx);
+        assert!(!router.dispatch(src, datagram.clone(), &ctx));
+        router.flush();
 
         // max_connections reached while an open route remains.
         let (tx2, _rx2) = mpsc::channel(1);
-        routes.insert(43, tx2);
-        assert!(!dispatch_datagram(src, datagram.clone(), &mut routes, &ctx));
+        router.routes.insert(43, tx2);
+        let mut buf99 = BytesMut::new();
+        Packet { header: crate::protocol::PacketHeader { cid: 99, pn: 1 }, frames: vec![] }
+            .encode(&mut buf99)
+            .unwrap();
+        let dg99 = buf99.freeze();
+        assert!(!router.dispatch(src, dg99.clone(), &ctx));
 
         // Closed routes are purged before enforcing the connection limit.
-        routes.clear();
+        router.routes.clear();
         let (tx3, rx3) = mpsc::channel(1);
         drop(rx3);
-        routes.insert(43, tx3);
-        assert!(dispatch_datagram(src, datagram, &mut routes, &ctx));
+        router.routes.insert(43, tx3);
+        assert!(router.dispatch(src, dg99, &ctx));
         assert!(accept_rx.try_recv().is_ok());
     }
 
@@ -558,7 +618,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 sock.readable().await.unwrap();
-                match try_recv_datagram(sock, slab, connected_peer) {
+                match try_recv_datagram_into_slab(sock, slab, connected_peer) {
                     Ok(addr) => return addr,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(e) => panic!("unexpected recv error: {e}"),
@@ -578,10 +638,10 @@ mod tests {
         let mut slab = BytesMut::with_capacity(64);
 
         client.send_to(b"abc", server_addr).await.unwrap();
-        assert_eq!(recv_datagram(&server, &mut slab, None).await.unwrap(), client_addr);
+        assert_eq!(recv_datagram_into_slab(&server, &mut slab, None).await.unwrap(), client_addr);
         assert_eq!(&slab[..], b"abc");
         slab.clear();
-        assert!(try_recv_datagram(&server, &mut slab, None).is_err());
+        assert!(try_recv_datagram_into_slab(&server, &mut slab, None).is_err());
 
         client.send_to(b"def", server_addr).await.unwrap();
         assert_eq!(try_recv_ready(&server, &mut slab, None).await, client_addr);
@@ -593,12 +653,12 @@ mod tests {
         let conn_addr = conn_sock.local_addr().unwrap();
         client.send_to(b"ghi", conn_addr).await.unwrap();
         assert_eq!(
-            recv_datagram(&conn_sock, &mut slab, Some(client_addr)).await.unwrap(),
+            recv_datagram_into_slab(&conn_sock, &mut slab, Some(client_addr)).await.unwrap(),
             client_addr
         );
         assert_eq!(&slab[..], b"ghi");
         slab.clear();
-        assert!(try_recv_datagram(&conn_sock, &mut slab, Some(client_addr)).is_err());
+        assert!(try_recv_datagram_into_slab(&conn_sock, &mut slab, Some(client_addr)).is_err());
 
         client.send_to(b"jkl", conn_addr).await.unwrap();
         assert_eq!(try_recv_ready(&conn_sock, &mut slab, Some(client_addr)).await, client_addr);

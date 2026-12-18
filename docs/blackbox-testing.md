@@ -24,7 +24,7 @@
 | [`tests/blackbox_functional_test.rs`](../tests/blackbox_functional_test.rs) | 9 | 是 | 正常功能与状态流程 |
 | [`tests/blackbox_boundary_test.rs`](../tests/blackbox_boundary_test.rs) | 11 | 是 | 边界、畸形输入、协议编解码、乱序缓冲 |
 | [`tests/blackbox_concurrency_test.rs`](../tests/blackbox_concurrency_test.rs) | 6 | 是 | 并发竞争、丢包、连接限额 |
-| [`tests/repro_stream_quota_leak.rs`](../tests/repro_stream_quota_leak.rs) | 3 | `#[ignore]` | 缺陷 #1 最小复现（修复前失败） |
+| [`tests/repro_stream_quota_leak.rs`](../tests/repro_stream_quota_leak.rs) | 6 | 是 | 缺陷 #1 回归测试（双向 FIN 释放配额、双顺序与超限抑制静默 ACK） |
 | [`tests/repro_close_reason.rs`](../tests/repro_close_reason.rs) | 2 | `#[ignore]` | 缺陷 #2 最小复现（修复前失败） |
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
@@ -38,8 +38,10 @@ cargo test --test blackbox_functional_test
 cargo test --test blackbox_boundary_test
 cargo test --test blackbox_concurrency_test
 
+# Issue #1 并发流配额回归测试（已默认启用）
+cargo test --test repro_stream_quota_leak
+
 # 缺陷复现（修复前应失败，因此默认 #[ignore]）
-cargo test --test repro_stream_quota_leak -- --ignored --nocapture --test-threads=1
 cargo test --test repro_close_reason -- --ignored --nocapture --test-threads=1
 
 # 限时阶梯压测（约 100s，硬超时 120s）
@@ -71,7 +73,7 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | Endpoint 与配置校验 | 默认/自定义配置绑定、`local_addr`、`validate` 非法组合矩阵、`AddrInUse`、Endpoint close 幂等并拒绝新工作 | IPv6、多地址族 | PASS |
 | 连接建立与状态 | `connect`/`accept`、`Connection::clone` 共享状态、`is_closed`、close 通知并阻断后续操作、重复 connect/close 循环、`max_connections` 上限与关闭后回收 | — | PASS |
 | 空闲超时 | `idle_timeout` 超时关闭、`idle_timeout: None` 保持连接可用 | 超时与迁移组合 | PASS |
-| 流生命周期 | `open_stream`/`accept_stream`、服务端发起流、双向半关闭、极端/重复 `stream_id`、同 id 竞争仅 1 成功 | 完成后配额回收（缺陷 #1） | FAIL（#1） |
+| 流生命周期 | `open_stream`/`accept_stream`、服务端发起流、双向半关闭、极端/重复 `stream_id`、同 id 竞争仅 1 成功、完成后配额回收与超限抑制 ACK（#1 已修复） | — | PASS |
 | 流数据传输 | `max_chunk_size` 1/64/1337/9181 + `initial_cwnd=1`、1 MiB 大包、读写 EOF 边界、backpressure | — | PASS |
 | 多路复用 | 4 客户端 × 4 流 × 16 KiB 完整性、无队头阻塞、5% 丢包 3 流完整性 | — | PASS |
 | 丢包与可靠性 | 5% 丢包完整性（新增）；30%/50%/70% 丢包与 OOO 配额溢出（既有 e2e） | 真实跨网络丢包 | PASS |
@@ -91,16 +93,19 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 
 ## 4. 已确认缺陷
 
-### 缺陷 #1：双向完成的流不释放 `max_concurrent_streams` 配额
+### 缺陷 #1：双向完成的流不释放 `max_concurrent_streams` 配额（已修复）
 
 - **类型 / 优先级**：Bug / P1
 - **Issue**：https://github.com/cherish-ltt/spate/issues/1
-- **复现**：`tests/repro_stream_quota_leak.rs` 的 3 个 `#[ignore]` 测试（修复前 3/3 失败）
+- **回归**：`tests/repro_stream_quota_leak.rs` 的 6 个测试（已移除 `#[ignore]` 默认执行，6/6 通过）
   - `completed_stream_should_allow_next_peer_stream_to_be_accepted`
   - `completed_stream_should_release_server_side_open_stream_quota`
   - `default_limit_sequential_streams_exhaust_quota`
-- **现象**：`max_concurrent_streams=1` 时，双向 FIN 均完成后服务端配额未释放：`srv_conn.open_stream(2)` 报 `max concurrent streams exceeded`；客户端新流可开、`flush()` 返回 `Ok`，但服务端 `accept_stream()` 永不返回（新流被静默丢弃）。默认上限 1024 下，连续 1024 条顺序双向流后第 1025 条被静默丢弃。
-- **根因线索**：`retire_if_done` 仅在收到对端 EOF 时调用，本端随后 `finish()` 未再触发回收；入站超限时 `handle_stream_frame` 静默丢弃新流。
+  - `max_concurrent_streams_two_allows_new_stream_alongside_active_after_one_completes`
+  - `reversed_fin_order_releases_client_side_quota`
+  - `over_limit_inbound_stream_is_not_silently_acked_and_recovers_on_slot_release`
+- **原现象**：`max_concurrent_streams=1` 时，双向 FIN 均完成后服务端配额未释放：`srv_conn.open_stream(2)` 报 `max concurrent streams exceeded`；客户端新流可开、`flush()` 返回 `Ok`，但服务端 `accept_stream()` 永不返回（新流被静默丢弃）。默认上限 1024 下，连续 1024 条顺序双向流后第 1025 条被静默丢弃。
+- **修复**：`retire_if_done` 仅在 `recv_buf.is_eof()` 时清理 `app_tx` 并在双向完成后移除流释放配额；`send_one_from_stream` 发送 FIN 后同步触发 `retire_if_done`；`handle_stream_frame` 对超限入站新流返回 `dropped = true` 以抑制静默 ACK，待槽位释放后通过重传恢复。
 
 ### 缺陷 #2：`Connection::close` 对超长 reason 返回 `Ok` 但 `ConnectionClose` 未送达对端
 

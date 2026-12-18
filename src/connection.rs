@@ -23,7 +23,7 @@ const WRITE_CHANNEL_CAPACITY: usize = 8;
 const MAX_INFLIGHT_BYTES: usize = 512 * 1024;
 const PMTU_MAX_CANDIDATE: usize = MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19;
 const PMTU_PROBE_CANDIDATES: [usize; 2] = [4096, PMTU_MAX_CANDIDATE];
-const PMTU_WARMUP_ACKS: u64 = 4;
+const PMTU_WARMUP_ACKS: u64 = 2;
 const PMTU_MAX_PROBE_ATTEMPTS: u8 = 8;
 
 fn broken_pipe(msg: &'static str) -> io::Error {
@@ -360,7 +360,12 @@ impl ReliabilityState {
             .filter(|&(&pn, &(sent_at, _))| is_lost(pn, sent_at))
             .map(|(&pn, _)| pn)
             .collect();
-        (self.retransmit_pns_inner(cid, &lost_pns, now, (adaptive, false, 0)), newly_acked)
+        let fast_extra = match (adaptive && !self.is_congested(), lost_pns.len(), self.loss_ewma) {
+            (true, 1..=8, 601..) => 2,
+            (true, 1..=16, 481..) => 1,
+            _ => 0,
+        };
+        (self.retransmit_pns_inner(cid, &lost_pns, now, (adaptive, false, fast_extra)), newly_acked)
     }
 
     fn is_congested(&self) -> bool {
@@ -370,16 +375,20 @@ impl ReliabilityState {
     pub(crate) fn pto_timeout(&self, configured_rto: Duration) -> Duration {
         let Some(srtt) = self.srtt else {
             return configured_rto
-                .min(Duration::from_millis(3))
+                .min(Duration::from_millis(2))
                 .saturating_mul(1u32 << self.pto_backoff.min(4))
                 .min(configured_rto);
         };
         let base = srtt
             + self.rttvar.saturating_mul(4).max(Duration::from_micros(200))
             + Duration::from_micros(200);
-        let shift = self.pto_backoff.min(if self.is_congested() { 6 } else { 1 });
+        let shift = if !self.is_congested() && self.loss_ewma > 400 {
+            0
+        } else {
+            self.pto_backoff.min(if self.is_congested() { 6 } else { 1 })
+        };
         base.saturating_mul(1u32 << shift)
-            .clamp(Duration::from_micros(400).min(configured_rto), configured_rto)
+            .clamp(Duration::from_micros(300).min(configured_rto), configured_rto)
     }
 
     fn collect_expired_pns(&self, now: Instant, timeout: Duration) -> Vec<u64> {
@@ -400,10 +409,10 @@ impl ReliabilityState {
         if expired.is_empty() {
             return Vec::new();
         }
-        let extra = match (self.is_congested() || expired.len() > 8, self.loss_ewma) {
+        let extra = match (self.is_congested() || expired.len() > 16, self.loss_ewma) {
             (true, _) => 0,
-            (false, 601..) => 3,
-            (false, 401..) => 2,
+            (false, 551..) => 3,
+            (false, 351..) => 2,
             (false, l) if self.pto_backoff >= 1 || l > 180 => 1,
             _ => 0,
         };
@@ -1227,10 +1236,11 @@ impl ConnectionActor {
         let frame_len = frame.encoded_len();
         let data_len = frame_len.saturating_sub(19);
         let is_tail = data_len == 0
-            || (self.ready_send_streams.is_empty() && self.reliability.inflight_len() <= 4);
+            || (self.ready_send_streams.is_empty() && self.reliability.inflight_len() <= 12);
         let tail_copies = if is_tail && probe_target.is_none() && !self.reliability.is_congested() {
-            (self.reliability.loss_ewma > 550) as usize
-                + (self.reliability.loss_ewma > 250) as usize
+            (self.reliability.loss_ewma > 580) as usize
+                + (self.reliability.loss_ewma > 420) as usize
+                + (self.reliability.loss_ewma > 220) as usize
         } else {
             0
         };
@@ -1703,7 +1713,7 @@ mod tests {
         assert_eq!(rel.inflight_len(), 0);
         assert_eq!(rel.srtt(), None);
         assert_eq!(rel.inflight_packets.first_key_value().map(|(_, (t, _))| *t), None);
-        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(3));
+        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(2));
         assert_eq!(rel.take_ack_frame_with_redundancy(16), None);
         assert_eq!(rel.take_ack_frame(0), None);
 
@@ -1727,7 +1737,7 @@ mod tests {
         assert_eq!(rel.effective_rto(Duration::from_millis(300)), Duration::from_millis(145));
         rel.srtt = None;
         rel.pto_backoff = 1;
-        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(6));
+        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(4));
     }
 
     #[test]

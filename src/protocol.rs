@@ -17,6 +17,10 @@ pub const FRAME_TYPE_CONNECTION_CLOSE: u8 = 0x03;
 /// Maximum UDP datagram payload size safe for macOS loopback (`net.inet.udp.maxdgram = 9216`).
 pub const MAX_DATAGRAM_SIZE: usize = 9216;
 
+/// Maximum byte length of a [`Frame::ConnectionClose`] `reason` payload that fits in a single
+/// [`MAX_DATAGRAM_SIZE`] UDP datagram (`9216 - 16 - 5 = 9195` bytes).
+pub const MAX_CLOSE_REASON_LEN: usize = MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 5;
+
 /// Errors produced during binary packet encoding or decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -391,6 +395,18 @@ mod tests {
             too_long.encode(&mut buf),
             Err(ProtocolError::PayloadTooLarge(u16::MAX as usize + 1))
         );
+
+        assert_eq!(MAX_CLOSE_REASON_LEN, 9195);
+        let max_close_pkt = Packet {
+            header: PacketHeader { cid: 1, pn: 1 },
+            frames: vec![Frame::ConnectionClose {
+                error_code: 1,
+                reason: Bytes::from(vec![b'x'; MAX_CLOSE_REASON_LEN]),
+            }],
+        };
+        buf.clear();
+        max_close_pkt.encode(&mut buf).unwrap();
+        assert_eq!(buf.len(), MAX_DATAGRAM_SIZE);
     }
 
     #[test]

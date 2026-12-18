@@ -17,7 +17,9 @@ cargo test --test smoke_test --test blackbox_functional_test --test blackbox_bou
 
 # 已知缺陷最小复现（修复前应失败）
 cargo test --test repro_stream_quota_leak -- --ignored --nocapture --test-threads=1
-cargo test --test repro_close_reason -- --ignored --nocapture --test-threads=1
+
+# Issue #2 关闭原因边界与送达回归测试（已默认启用，4 个测试）
+cargo test --test repro_close_reason
 
 # 限时阶梯压力测试（约 100 秒，120 秒硬超时）
 cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1
@@ -63,7 +65,8 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 - 单元测试：39/39 通过
 - 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（含 OOO 配额溢出不截断回归测试 `e2e_ooo_quota_overflow_retransmits_instead_of_truncating`、30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
 - 新增黑盒测试：`tests/smoke_test.rs` 2/2、`tests/blackbox_functional_test.rs` 9/9、`tests/blackbox_boundary_test.rs` 11/11、`tests/blackbox_concurrency_test.rs` 6/6，共 **28/28 通过**
-- 已知缺陷复现（`#[ignore]`）：`tests/repro_stream_quota_leak.rs` 3 个（Issue #1）、`tests/repro_close_reason.rs` 2 个（Issue #2），修复前按预期失败
+- Issue #2 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_close_reason.rs` **4/4 通过**
+- 已知缺陷复现（`#[ignore]`）：`tests/repro_stream_quota_leak.rs` 3 个（Issue #1），修复前按预期失败
 - 限时阶梯压力测试（`#[ignore]`）：`tests/performance_stress_test.rs` 1/1 通过（100.12s，0 错误）
 - 文档测试 (`doctest`)：3/3 通过
 - 代码行覆盖率：实测 **98.74%**（`2986/3024` 行，区域覆盖率 `98.69%`，函数覆盖率 `98.61%`，`cargo llvm-cov --fail-under-lines 80` 通过）
@@ -83,7 +86,7 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 | `tests/blackbox_boundary_test.rs` | 11 | 是 | 配置校验矩阵 + AddrInUse、协议极端字段往返、截断/超长帧拒绝、2000 + 500 次确定性 fuzz、非法 UDP 不扰动活连接、stream_id 0/u64::MAX/重复 id、读写 EOF 边界、1 MiB 大包、Endpoint close 幂等、StreamRecvBuffer 重叠插入模型 fuzz（2000 轮）+ quota/EOF 边界 |
 | `tests/blackbox_concurrency_test.rs` | 6 | 是 | 4 客户端 × 4 流 × 16 KiB 完整性、同 stream id 8 任务竞争仅 1 成功、4 个并发 flush、8 轮 connect/close、5% 丢包 3 流完整性、max_connections=1 拒绝新 CID 及关闭后路由回收 |
 | `tests/repro_stream_quota_leak.rs` | 3 | `#[ignore]` | Issue #1 最小复现：完成后配额泄漏（客户端/服务端两侧）与默认 1024 上限 |
-| `tests/repro_close_reason.rs` | 2 | `#[ignore]` | Issue #2 最小复现：reason 9196（超过单包上限）与 70000（超过 u16 长度上限） |
+| `tests/repro_close_reason.rs` | 4 | 是 | Issue #2 回归：reason 边界 0 / 9195（送达）与 9196 / 65535 / 65536 / 70000（返回 `InvalidInput` 且保持连接可用） |
 | `tests/performance_stress_test.rs` | 1 | `#[ignore]` | 7 阶段 64B 回显阶梯压测：预热 10s → 基准 20s → 阶梯 4×15s（并发 4/16/64/128）→ 恢复 10s |
 
 ### 5.2 已确认缺陷与回归说明
@@ -91,7 +94,7 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 | Issue | 优先级 | 摘要 | 复现测试 | 修复后验证 |
 | :--- | :--- | :--- | :--- | :--- |
 | [#1](https://github.com/cherish-ltt/spate/issues/1) | P1 | 双向完成的流不释放 `max_concurrent_streams` 配额，后续新流被静默丢弃 | `tests/repro_stream_quota_leak.rs`（3 个） | 移除 `#[ignore]` 后 `cargo test --test repro_stream_quota_leak` 3/3 通过 |
-| [#2](https://github.com/cherish-ltt/spate/issues/2) | P3 | `Connection::close` 对超长 reason 返回 `Ok` 但 `ConnectionClose` 未送达对端 | `tests/repro_close_reason.rs`（2 个） | 移除 `#[ignore]` 后 `cargo test --test repro_close_reason` 2/2 通过 |
+| [#2](https://github.com/cherish-ltt/spate/issues/2) | P3 | `Connection::close` 对超长 reason 返回 `Ok` 但 `ConnectionClose` 未送达对端 | `tests/repro_close_reason.rs`（4 个） | **已修复**：`cargo test --test repro_close_reason` 4/4 通过 |
 
 ### 5.3 限时阶梯压测实测（dev profile，单轮 100.12s，0 错误）
 

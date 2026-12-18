@@ -16,7 +16,7 @@ pub(crate) enum StreamWriteCmd {
 }
 
 const DEFAULT_MAX_OOO_BYTES: usize = 4 * 1024 * 1024;
-const STREAM_WRITE_BLOCK: usize = 64 * 1024;
+const STREAM_WRITE_BLOCK: usize = 256 * 1024;
 
 fn broken_pipe(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, msg)
@@ -289,7 +289,7 @@ impl AsyncWrite for Stream {
         this.poll_send_cmd(cx, |slab| {
             if slab.capacity() < chunk_len {
                 *slab = BytesMut::with_capacity(
-                    chunk_len.saturating_mul(4).max(STREAM_WRITE_BLOCK * 4),
+                    chunk_len.saturating_mul(2).max(STREAM_WRITE_BLOCK * 2),
                 );
             }
             slab.extend_from_slice(&buf[..chunk_len]);

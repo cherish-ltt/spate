@@ -14,7 +14,7 @@ use crate::connection::{Connection, SpawnConfig, spawn_connection};
 use crate::protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 128;
-const DEMUX_SLAB_CAP: usize = 256 * 1024;
+const DEMUX_SLAB_CAP: usize = 1024 * 1024;
 const PACKET_OVERHEAD_BYTES: usize = 16 + 1 + 8 + 8 + 2; // PacketHeader(16) + StreamFrameHdr(19)
 
 pub(crate) type PktBatch = Vec<(SocketAddr, Bytes)>;
@@ -234,7 +234,6 @@ impl DemuxRouter {
             socket: ctx.socket.clone(),
             peer_addr,
             pkt_rx,
-            pkt_tx_self: pkt_tx.clone(),
             config: ctx.config.clone(),
             is_server,
             is_connected,

@@ -19,7 +19,8 @@ use crate::protocol::{
 use crate::stream::{Stream, StreamRecvBuffer, StreamWriteCmd};
 
 const MAX_ACK_PNS_PER_FRAME: usize = 128;
-const WRITE_CHANNEL_CAPACITY: usize = 32;
+const WRITE_CHANNEL_CAPACITY: usize = 8;
+const MAX_INFLIGHT_BYTES: usize = 512 * 1024;
 const PMTU_MAX_CANDIDATE: usize = MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19;
 const PMTU_PROBE_CANDIDATES: [usize; 2] = [4096, PMTU_MAX_CANDIDATE];
 const PMTU_WARMUP_ACKS: u64 = 4;
@@ -643,7 +644,6 @@ pub(crate) struct SpawnConfig {
     pub(crate) socket: Arc<UdpSocket>,
     pub(crate) peer_addr: SocketAddr,
     pub(crate) pkt_rx: mpsc::Receiver<PktBatch>,
-    pub(crate) pkt_tx_self: mpsc::Sender<PktBatch>,
     pub(crate) config: EndpointConfig,
     pub(crate) is_server: bool,
     pub(crate) is_connected: bool,
@@ -663,7 +663,6 @@ pub(crate) fn spawn_connection(cfg: SpawnConfig) -> Connection {
         peer_addr: cfg.peer_addr,
         peer_addr_tx,
         pkt_rx: cfg.pkt_rx,
-        pkt_tx_self: cfg.pkt_tx_self,
         cmd_rx,
         write_tx,
         write_rx,
@@ -677,7 +676,8 @@ pub(crate) fn spawn_connection(cfg: SpawnConfig) -> Connection {
         streams: HashMap::new(),
         closed_streams: HashSet::new(),
         send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
-        migrated_reader: None,
+        recv_slab: BytesMut::new(),
+        own_socket: false,
         flush_waiters: Vec::new(),
         metrics: metrics.clone(),
         last_activity: Instant::now(),
@@ -705,7 +705,6 @@ struct ConnectionActor {
     peer_addr: SocketAddr,
     peer_addr_tx: watch::Sender<SocketAddr>,
     pkt_rx: mpsc::Receiver<PktBatch>,
-    pkt_tx_self: mpsc::Sender<PktBatch>,
     cmd_rx: mpsc::Receiver<ConnCmd>,
     write_tx: mpsc::Sender<StreamWriteCmd>,
     write_rx: mpsc::Receiver<StreamWriteCmd>,
@@ -714,7 +713,8 @@ struct ConnectionActor {
     streams: HashMap<u64, StreamState>,
     closed_streams: HashSet<u64>,
     send_buf: BytesMut,
-    migrated_reader: Option<JoinHandle<()>>,
+    recv_slab: BytesMut,
+    own_socket: bool,
     flush_waiters: Vec<oneshot::Sender<io::Result<()>>>,
     metrics: Arc<ConnectionMetrics>,
     last_activity: Instant,
@@ -725,15 +725,13 @@ struct ConnectionActor {
     is_connected: bool,
 }
 
-impl Drop for ConnectionActor {
-    fn drop(&mut self) {
-        if let Some(handle) = self.migrated_reader.take() {
-            handle.abort();
-        }
-    }
-}
-
 impl ConnectionActor {
+    #[inline]
+    fn can_send_more(&self) -> bool {
+        let inflight = self.reliability.inflight_len();
+        self.reliability.can_send()
+            && (inflight == 0 || inflight * self.pmtu.chunk_size < MAX_INFLIGHT_BYTES)
+    }
     async fn handle_pkt_batch(&mut self, batch: PktBatch, ack_timer_armed: &mut bool) -> bool {
         let mut eof_streams = Vec::new();
         let (mut saw_ooo, mut peer_closed, mut pending, mut handled) =
@@ -799,8 +797,13 @@ impl ConnectionActor {
         let mut armed_loss_deadline: Option<Instant> = None;
 
         loop {
-            if !self.ready_send_streams.is_empty() && self.reliability.can_send() {
-                self.drain_ready_streams(Instant::now(), 16).await;
+            while let Ok(batch) = self.pkt_rx.try_recv() {
+                if self.handle_pkt_batch(batch, &mut ack_timer_armed).await {
+                    return;
+                }
+            }
+            if !self.ready_send_streams.is_empty() && self.can_send_more() {
+                self.drain_ready_streams(Instant::now(), 32).await;
                 self.sync_reliability_metrics();
                 self.maybe_notify_flush_waiters();
             }
@@ -841,12 +844,38 @@ impl ConnectionActor {
                     let Some(batch) = maybe_batch else { break; };
                     if self.handle_pkt_batch(batch, &mut ack_timer_armed).await { break; }
                 }
-                _ = tokio::task::yield_now(), if !self.ready_send_streams.is_empty() && self.reliability.can_send() => {}
+                recv_res = recv_datagram_into_slab(
+                    &self.socket,
+                    &mut self.recv_slab,
+                    self.is_connected.then_some(self.peer_addr),
+                ), if self.own_socket => {
+                    let Ok(src_addr) = recv_res else {
+                        self.own_socket = false;
+                        continue;
+                    };
+                    let cid_bytes = self.cid.to_be_bytes();
+                    let mut batch = Vec::new();
+                    drain_slab_burst(
+                        &self.socket,
+                        &mut self.recv_slab,
+                        self.is_connected.then_some(self.peer_addr),
+                        src_addr,
+                        |addr, dg| {
+                            if dg.len() >= PACKET_HEADER_LEN && dg[..8] == cid_bytes {
+                                batch.push((addr, dg));
+                            }
+                        },
+                    );
+                    if !batch.is_empty() && self.handle_pkt_batch(batch, &mut ack_timer_armed).await {
+                        break;
+                    }
+                }
+                _ = tokio::task::yield_now(), if !self.ready_send_streams.is_empty() && self.can_send_more() => {}
                 maybe_cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else { break; };
                     if self.handle_cmd(cmd).await { break; }
                 }
-                Some(write_cmd) = self.write_rx.recv(), if self.reliability.can_send() && self.ready_send_streams.is_empty() => {
+                Some(write_cmd) = self.write_rx.recv(), if self.can_send_more() && self.ready_send_streams.is_empty() => {
                     self.enqueue_write_cmd(write_cmd);
                     while let Ok(cmd) = self.write_rx.try_recv() {
                         self.enqueue_write_cmd(cmd);
@@ -885,30 +914,8 @@ impl ConnectionActor {
             ConnCmd::MigrateSocket { new_socket, reply } => {
                 let connected = new_socket.connect(self.peer_addr).await.is_ok();
                 self.is_connected = connected;
-                self.socket = new_socket.clone();
-                if let Some(prev) = self.migrated_reader.take() {
-                    prev.abort();
-                }
-                let (cid, peer_opt, pkt_tx) =
-                    (self.cid, connected.then_some(self.peer_addr), self.pkt_tx_self.clone());
-                self.migrated_reader = Some(tokio::spawn(async move {
-                    let mut slab = BytesMut::with_capacity(64 * 1024);
-                    while let Ok(src_addr) =
-                        recv_datagram_into_slab(&new_socket, &mut slab, peer_opt).await
-                    {
-                        let mut batch = Vec::new();
-                        drain_slab_burst(&new_socket, &mut slab, peer_opt, src_addr, |addr, dg| {
-                            if dg.get(..8) == Some(&cid.to_be_bytes())
-                                && dg.len() >= PACKET_HEADER_LEN
-                            {
-                                batch.push((addr, dg));
-                            }
-                        });
-                        if !batch.is_empty() && pkt_tx.send(batch).await.is_err() {
-                            break;
-                        }
-                    }
-                }));
+                self.own_socket = true;
+                self.socket = new_socket;
                 self.pmtu.reset(self.config.max_chunk_size);
                 let _ = reply.send(Ok(()));
                 false
@@ -1114,7 +1121,7 @@ impl ConnectionActor {
 
     async fn drain_ready_streams(&mut self, now: Instant, budget: usize) {
         for _ in 0..budget {
-            if !self.reliability.can_send() {
+            if !self.can_send_more() {
                 break;
             }
             let Some(stream_id) = self.ready_send_streams.pop_front() else {
@@ -1539,8 +1546,10 @@ mod tests {
     struct ActorHarness {
         actor: ConnectionActor,
         peer: UdpSocket,
+        pkt_tx: mpsc::Sender<PktBatch>,
         cmd_tx: mpsc::Sender<ConnCmd>,
         accept_rx: mpsc::UnboundedReceiver<Stream>,
+        peer_addr_rx: watch::Receiver<SocketAddr>,
     }
 
     async fn make_actor(config: EndpointConfig) -> ActorHarness {
@@ -1551,7 +1560,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         let (write_tx, write_rx) = mpsc::channel(16);
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
-        let (peer_addr_tx, _peer_addr_rx) = watch::channel(peer_addr);
+        let (peer_addr_tx, peer_addr_rx) = watch::channel(peer_addr);
         let metrics = Arc::new(ConnectionMetrics::default());
         let actor = ConnectionActor {
             cid: 7,
@@ -1559,7 +1568,6 @@ mod tests {
             peer_addr,
             peer_addr_tx,
             pkt_rx,
-            pkt_tx_self: pkt_tx.clone(),
             cmd_rx,
             write_tx,
             write_rx,
@@ -1573,7 +1581,8 @@ mod tests {
             streams: HashMap::new(),
             closed_streams: HashSet::new(),
             send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
-            migrated_reader: None,
+            recv_slab: BytesMut::new(),
+            own_socket: false,
             flush_waiters: Vec::new(),
             metrics,
             last_activity: Instant::now(),
@@ -1583,7 +1592,7 @@ mod tests {
             is_server: true,
             is_connected: false,
         };
-        ActorHarness { actor, peer, cmd_tx, accept_rx }
+        ActorHarness { actor, peer, pkt_tx, cmd_tx, accept_rx, peer_addr_rx }
     }
 
     fn encode_pkt(pkt: &Packet) -> Bytes {
@@ -1816,70 +1825,76 @@ mod tests {
             .handle_cmd(ConnCmd::MigrateSocket { new_socket: Arc::new(new_socket), reply: tx })
             .await;
         rx.await.unwrap().unwrap();
-        assert!(h.actor.migrated_reader.is_some());
+        assert!(h.actor.own_socket);
+        let cid = h.actor.cid;
+        let _pkt_tx = h.pkt_tx;
+        let mut peer_addr_rx = h.peer_addr_rx;
+        let mut accept_rx = h.accept_rx;
+        let cmd_tx = h.cmd_tx;
+        let handle = tokio::spawn(h.actor.run());
 
-        let mut buf = BytesMut::new();
-        Packet { header: PacketHeader { cid: h.actor.cid, pn: 1 }, frames: vec![] }
-            .encode(&mut buf)
+        // Wrong CID is ignored; valid CID stream packet is received directly via own_socket.
+        h.peer
+            .send_to(
+                &encode_pkt(&Packet {
+                    header: PacketHeader { cid: cid + 1, pn: 1 },
+                    frames: vec![],
+                }),
+                new_addr,
+            )
+            .await
             .unwrap();
-        h.peer.send_to(&buf, new_addr).await.unwrap();
-        let (addr, pkt) = tokio::time::timeout(Duration::from_secs(1), async {
-            let batch = h.actor.pkt_rx.recv().await.unwrap();
-            let (addr, dg) = batch.into_iter().next().unwrap();
-            (addr, Packet::decode_bytes(dg).unwrap())
-        })
-        .await
-        .unwrap();
-        assert_eq!(pkt.header.cid, h.actor.cid);
-        assert_eq!(addr, h.actor.peer_addr);
+        h.peer
+            .send_to(
+                &encode_pkt(&Packet {
+                    header: PacketHeader { cid, pn: 2 },
+                    frames: vec![Frame::Stream {
+                        stream_id: 1,
+                        offset: 0,
+                        data: Bytes::from_static(b"hi"),
+                    }],
+                }),
+                new_addr,
+            )
+            .await
+            .unwrap();
+        let mut st =
+            tokio::time::timeout(Duration::from_secs(1), accept_rx.recv()).await.unwrap().unwrap();
+        let mut buf = [0u8; 2];
+        st.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
 
-        let mut bad = BytesMut::new();
-        Packet { header: PacketHeader { cid: h.actor.cid + 1, pn: 2 }, frames: vec![] }
-            .encode(&mut bad)
-            .unwrap();
-        h.peer.send_to(&bad, new_addr).await.unwrap();
-        let mut good2 = BytesMut::new();
-        Packet { header: PacketHeader { cid: h.actor.cid, pn: 3 }, frames: vec![] }
-            .encode(&mut good2)
-            .unwrap();
-        h.peer.send_to(&good2, new_addr).await.unwrap();
-        let (_, pkt2) = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let batch = h.actor.pkt_rx.recv().await.unwrap();
-                if let Some((addr, dg)) = batch.into_iter().next() {
-                    return (addr, Packet::decode_bytes(dg).unwrap());
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(pkt2.header.pn, 3);
-
-        // Force a failed connect so the reader takes the recv_buf_from branch.
-        h.actor.peer_addr = "[::1]:9".parse().unwrap();
-        let new_socket2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let new_addr2 = new_socket2.local_addr().unwrap();
+        // Force failed connect so migrated socket takes the unconnected recv_buf_from branch.
+        let v6_sock = UdpSocket::bind("[::1]:0").await.unwrap();
+        let v6_addr = v6_sock.local_addr().unwrap();
         let (tx, rx) = oneshot::channel();
-        h.actor
-            .handle_cmd(ConnCmd::MigrateSocket { new_socket: Arc::new(new_socket2), reply: tx })
-            .await;
-        rx.await.unwrap().unwrap();
-        let raw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let raw_addr = raw.local_addr().unwrap();
-        let mut pkt3_buf = BytesMut::new();
-        Packet { header: PacketHeader { cid: h.actor.cid, pn: 4 }, frames: vec![] }
-            .encode(&mut pkt3_buf)
+        cmd_tx
+            .send(ConnCmd::MigrateSocket { new_socket: Arc::new(v6_sock), reply: tx })
+            .await
             .unwrap();
-        raw.send_to(&pkt3_buf, new_addr2).await.unwrap();
-        let (addr, pkt3) = tokio::time::timeout(Duration::from_secs(1), async {
-            let batch = h.actor.pkt_rx.recv().await.unwrap();
-            let (addr, dg) = batch.into_iter().next().unwrap();
-            (addr, Packet::decode_bytes(dg).unwrap())
-        })
-        .await
-        .unwrap();
-        assert_eq!(pkt3.header.pn, 4);
-        assert_eq!(addr, raw_addr);
+        rx.await.unwrap().unwrap();
+        let raw_v6 = UdpSocket::bind("[::1]:0").await.unwrap();
+        let raw_v6_addr = raw_v6.local_addr().unwrap();
+        raw_v6
+            .send_to(
+                &encode_pkt(&Packet { header: PacketHeader { cid, pn: 4 }, frames: vec![] }),
+                v6_addr,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), peer_addr_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*peer_addr_rx.borrow(), raw_v6_addr);
+
+        let (tx, rx) = oneshot::channel();
+        cmd_tx
+            .send(ConnCmd::Close { error_code: 0, reason: Bytes::new(), reply: tx })
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+        handle.await.unwrap();
     }
 
     #[tokio::test]
@@ -2238,7 +2253,6 @@ mod tests {
             socket,
             peer_addr,
             pkt_rx,
-            pkt_tx_self: pkt_tx.clone(),
             config,
             is_server: false,
             is_connected: false,

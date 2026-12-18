@@ -28,7 +28,7 @@
 ## 2. 安全防护与资源回收
 
 - **连接数限额**：`run_demux` 在创建新连接前先清理已关闭通道的失效路由；若仍达到 `max_connections`，直接丢弃新连接首包。
-- **并发流与乱序内存防护**：单连接超出 `max_concurrent_streams` 时拒绝创建新流；单流乱序缓冲达到 `max_stream_ooo_bytes` 时丢弃超限乱序分片且不再回传 ACK，形成真实接收窗口背压，缺口补齐后由发送端可靠重传恢复，确保大流量高丢包不截断。
+- **并发流与乱序内存防护**：双向 `finish()` 均已完成的流会立即释放 `max_concurrent_streams` 配额（本地 `open_stream` 超限返回错误；对端超出 `max_concurrent_streams` 的新建流帧会被丢弃且不回传 ACK，避免静默确认并允许空位释放后由重传恢复）；单流乱序缓冲达到 `max_stream_ooo_bytes` 时丢弃超限乱序分片且不再回传 ACK，形成真实接收窗口背压，缺口补齐后由发送端可靠重传恢复，确保大流量高丢包不截断。
 - **优雅关闭与空闲回收**：调用 `conn.close(error_code, reason)` 会发送 `ConnectionClose`（`0x03`）帧通知对端立即退出；`reason` 上限为 `MAX_CLOSE_REASON_LEN`（`9195` 字节），超限时返回 `InvalidInput` 且保持原连接打开以便重试，底层发送失败时如实返回 `io::Error`，对已关闭连接重复调用则幂等返回 `Ok(())`；超过 `idle_timeout` 无任何收发活动的连接会由惰性动态 `loss_timer` 自动回收，释放任务与通道资源。
 
 ## 3. 实时遥测 (`ConnectionStats`)

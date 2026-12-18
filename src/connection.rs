@@ -1084,10 +1084,11 @@ impl ConnectionActor {
 
     fn handle_stream_frame(&mut self, stream_id: u64, offset: u64, data: Bytes) -> (bool, bool) {
         if !self.streams.contains_key(&stream_id) {
-            if self.closed_streams.contains(&stream_id)
-                || self.streams.len() >= self.config.max_concurrent_streams
-            {
+            if self.closed_streams.contains(&stream_id) {
                 return (false, false);
+            }
+            if self.streams.len() >= self.config.max_concurrent_streams {
+                return (false, true);
             }
             let stream = self.add_stream(stream_id);
             let _ = self.accept_stream_tx.send(stream);
@@ -1109,8 +1110,12 @@ impl ConnectionActor {
 
     fn retire_if_done(&mut self, stream_id: u64) {
         let done = self.streams.get_mut(&stream_id).is_some_and(|state| {
-            state.app_tx = None;
-            state.fin_sent && state.recv_buf.is_eof()
+            if state.recv_buf.is_eof() {
+                state.app_tx = None;
+                state.fin_sent
+            } else {
+                false
+            }
         });
         if done {
             self.streams.remove(&stream_id);
@@ -1186,33 +1191,44 @@ impl ConnectionActor {
         }
     }
 
-    async fn send_one_from_stream(&mut self, stream_id: u64, now: Instant) {
-        let probe_target = self.pmtu.next_target();
-        let (frame, armed_probe) = {
-            let Some(state) = self.streams.get_mut(&stream_id) else {
-                return;
-            };
-            if !state.send_queue.is_empty() && !state.fin_sent {
-                let limit = probe_target.unwrap_or(self.pmtu.chunk_size).max(1);
-                let data = Self::pop_stream_chunk(&mut state.send_queue, limit);
-                let armed_probe = probe_target.filter(|&t| data.len() == t);
-                let offset = state.send_offset;
-                state.send_offset += data.len() as u64;
-                state.in_ready_queue = !state.send_queue.is_empty() || state.fin_queued;
-                if state.in_ready_queue {
-                    self.ready_send_streams.push_back(stream_id);
-                }
-                (Frame::Stream { stream_id, offset, data }, armed_probe)
-            } else if state.fin_queued && !state.fin_sent {
-                state.fin_sent = true;
-                state.in_ready_queue = false;
-                (Frame::Stream { stream_id, offset: state.send_offset, data: Bytes::new() }, None)
-            } else {
-                state.in_ready_queue = false;
-                return;
+    fn next_stream_frame(
+        &mut self,
+        stream_id: u64,
+        probe_target: Option<usize>,
+    ) -> Option<(Frame, Option<usize>, bool)> {
+        let state = self.streams.get_mut(&stream_id)?;
+        if !state.send_queue.is_empty() && !state.fin_sent {
+            let limit = probe_target.unwrap_or(self.pmtu.chunk_size).max(1);
+            let data = Self::pop_stream_chunk(&mut state.send_queue, limit);
+            let armed_probe = probe_target.filter(|&t| data.len() == t);
+            let offset = state.send_offset;
+            state.send_offset += data.len() as u64;
+            state.in_ready_queue = !state.send_queue.is_empty() || state.fin_queued;
+            if state.in_ready_queue {
+                self.ready_send_streams.push_back(stream_id);
             }
+            Some((Frame::Stream { stream_id, offset, data }, armed_probe, false))
+        } else if state.fin_queued && !state.fin_sent {
+            state.fin_sent = true;
+            state.in_ready_queue = false;
+            let frame = Frame::Stream { stream_id, offset: state.send_offset, data: Bytes::new() };
+            Some((frame, None, true))
+        } else {
+            state.in_ready_queue = false;
+            None
+        }
+    }
+
+    async fn send_one_from_stream(&mut self, stream_id: u64, now: Instant) {
+        let Some((frame, armed_probe, is_fin)) =
+            self.next_stream_frame(stream_id, self.pmtu.next_target())
+        else {
+            return;
         };
         self.send_stream_frame_packet(frame, armed_probe, now).await;
+        if is_fin {
+            self.retire_if_done(stream_id);
+        }
     }
 
     async fn send_stream_frame_packet(
@@ -2112,7 +2128,10 @@ mod tests {
             header: PacketHeader { cid: 7, pn: 4 },
             frames: vec![Frame::Stream { stream_id: 3, offset: 0, data: Bytes::from_static(b"z") }],
         };
-        h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
+        let (saw_ooo, _, _) =
+            h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
+        assert!(!saw_ooo);
+        assert_eq!(h.actor.reliability.pending_ack_count(), before);
         assert!(h.accept_rx.try_recv().is_err());
 
         let pkt = Packet {
@@ -2139,7 +2158,10 @@ mod tests {
 
         let st = h.actor.streams.get_mut(&1).unwrap();
         st.fin_sent = true;
-        st.recv_buf.insert(2, Bytes::new());
+        h.actor.retire_if_done(1);
+        assert!(h.actor.streams.contains_key(&1));
+        assert!(h.actor.streams.get(&1).unwrap().app_tx.is_some());
+        h.actor.streams.get_mut(&1).unwrap().recv_buf.insert(2, Bytes::new());
         h.actor.retire_if_done(1);
         assert!(!h.actor.streams.contains_key(&1));
         assert!(h.actor.closed_streams.contains(&1));

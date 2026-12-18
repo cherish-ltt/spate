@@ -35,16 +35,16 @@ pub enum ProtocolError {
 impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ProtocolError::TruncatedHeader => {
+            Self::TruncatedHeader => {
                 write!(f, "packet shorter than {PACKET_HEADER_LEN}-byte header")
             },
-            ProtocolError::TruncatedFrame => write!(f, "truncated frame in packet"),
-            ProtocolError::UnknownFrameType(ty) => write!(f, "unknown frame type: 0x{ty:02x}"),
-            ProtocolError::PayloadTooLarge(len) => {
-                write!(f, "stream frame payload too large: {len} bytes (max {})", u16::MAX)
+            Self::TruncatedFrame => f.write_str("truncated frame in packet"),
+            Self::UnknownFrameType(ty) => write!(f, "unknown frame type: 0x{ty:02x}"),
+            Self::PayloadTooLarge(n) => {
+                write!(f, "stream frame payload too large: {n} bytes (max {})", u16::MAX)
             },
-            ProtocolError::TooManyAckedPns(count) => {
-                write!(f, "too many acked packet numbers: {count} (max {})", u16::MAX)
+            Self::TooManyAckedPns(n) => {
+                write!(f, "too many acked packet numbers: {n} (max {})", u16::MAX)
             },
         }
     }
@@ -81,9 +81,9 @@ impl Frame {
     /// Returns the serialized byte length of this frame.
     pub fn encoded_len(&self) -> usize {
         match self {
-            Frame::Stream { data, .. } => 1 + 8 + 8 + 2 + data.len(),
-            Frame::Ack { acked_pns, .. } => 1 + 8 + 2 + acked_pns.len() * 8,
-            Frame::ConnectionClose { reason, .. } => 1 + 2 + 2 + reason.len(),
+            Frame::Stream { data, .. } => 19 + data.len(),
+            Frame::Ack { acked_pns, .. } => 11 + acked_pns.len() * 8,
+            Frame::ConnectionClose { reason, .. } => 5 + reason.len(),
         }
     }
 }
@@ -96,50 +96,46 @@ impl Packet {
 
     /// Returns `true` if this packet contains at least one ack-eliciting frame (`Frame::Stream`).
     pub fn is_ack_eliciting(&self) -> bool {
-        self.frames.iter().any(|frame| matches!(frame, Frame::Stream { .. }))
+        self.frames.iter().any(|f| matches!(f, Frame::Stream { .. }))
     }
 
     /// Encodes the packet in big-endian TLV format into `buf`.
     pub fn encode(&self, buf: &mut BytesMut) -> Result<(), ProtocolError> {
         let start = buf.len();
-        buf.reserve(PACKET_HEADER_LEN);
+        buf.reserve(self.encoded_len());
         buf.put_u64(self.header.cid);
         buf.put_u64(self.header.pn);
-
         for frame in &self.frames {
-            buf.reserve(frame.encoded_len());
             match frame {
                 Frame::Stream { stream_id, offset, data } => {
-                    if data.len() > u16::MAX as usize {
+                    let Ok(len) = u16::try_from(data.len()) else {
                         buf.truncate(start);
                         return Err(ProtocolError::PayloadTooLarge(data.len()));
-                    }
+                    };
                     buf.put_u8(FRAME_TYPE_STREAM);
                     buf.put_u64(*stream_id);
                     buf.put_u64(*offset);
-                    buf.put_u16(data.len() as u16);
+                    buf.put_u16(len);
                     buf.put_slice(data);
                 },
                 Frame::Ack { largest_acked, acked_pns } => {
-                    if acked_pns.len() > u16::MAX as usize {
+                    let Ok(count) = u16::try_from(acked_pns.len()) else {
                         buf.truncate(start);
                         return Err(ProtocolError::TooManyAckedPns(acked_pns.len()));
-                    }
+                    };
                     buf.put_u8(FRAME_TYPE_ACK);
                     buf.put_u64(*largest_acked);
-                    buf.put_u16(acked_pns.len() as u16);
-                    for pn in acked_pns {
-                        buf.put_u64(*pn);
-                    }
+                    buf.put_u16(count);
+                    acked_pns.iter().for_each(|&pn| buf.put_u64(pn));
                 },
                 Frame::ConnectionClose { error_code, reason } => {
-                    if reason.len() > u16::MAX as usize {
+                    let Ok(len) = u16::try_from(reason.len()) else {
                         buf.truncate(start);
                         return Err(ProtocolError::PayloadTooLarge(reason.len()));
-                    }
+                    };
                     buf.put_u8(FRAME_TYPE_CONNECTION_CLOSE);
                     buf.put_u16(*error_code);
-                    buf.put_u16(reason.len() as u16);
+                    buf.put_u16(len);
                     buf.put_slice(reason);
                 },
             }
@@ -183,8 +179,9 @@ impl Packet {
         }
         buf = &buf[PACKET_HEADER_LEN..];
         let u16_at = |b: &[u8], i: usize| -> Result<usize, ProtocolError> {
-            let s = b.get(i..i + 2).ok_or(ProtocolError::TruncatedFrame)?;
-            Ok(u16::from_be_bytes([s[0], s[1]]) as usize)
+            b.get(i..i + 2)
+                .map(|s| u16::from_be_bytes([s[0], s[1]]) as usize)
+                .ok_or(ProtocolError::TruncatedFrame)
         };
         while let Some((&ty, rest)) = buf.split_first() {
             let skip = match ty {

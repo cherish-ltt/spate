@@ -57,22 +57,15 @@ impl StreamRecvBuffer {
         }
     }
 
-    /// Returns the number of bytes currently buffered out of order.
     pub fn ooo_bytes(&self) -> usize {
         self.ooo_bytes
     }
-
-    /// Returns the next contiguous byte offset expected by the application.
     pub fn next_offset(&self) -> u64 {
         self.next_offset
     }
-
-    /// Returns `true` when all bytes up to the FIN offset have been delivered and queued data is empty.
     pub fn is_eof(&self) -> bool {
         self.ready.is_empty() && self.fin_offset.is_some_and(|fin| self.next_offset >= fin)
     }
-
-    /// Pops the next contiguous chunk ready for delivery to the application.
     pub fn pop_ready(&mut self) -> Option<Bytes> {
         self.ready.pop_front()
     }
@@ -82,21 +75,15 @@ impl StreamRecvBuffer {
             && self.ready.is_empty()
             && offset == self.next_offset
             && len > 0;
-        if ok {
-            self.next_offset += len as u64;
-        }
+        self.next_offset += (ok as u64) * len as u64;
         ok
     }
 
     /// Inserts a received `(offset, data)` frame into the reassembly buffer.
-    ///
-    /// An empty `data` slice indicates FIN at `offset`.
-    /// Returns the number of newly contiguous bytes appended to the ready queue.
     pub fn insert(&mut self, offset: u64, data: Bytes) -> usize {
         self.insert_tracked(offset, data).0
     }
 
-    /// Inserts a frame and reports whether out-of-order bytes were rejected due to the memory quota.
     pub(crate) fn insert_tracked(&mut self, offset: u64, data: Bytes) -> (usize, bool) {
         if data.is_empty() {
             self.fin_offset = Some(self.fin_offset.map_or(offset, |prev| prev.min(offset)));
@@ -111,11 +98,20 @@ impl StreamRecvBuffer {
             (offset, data)
         };
         if adj_offset == self.next_offset {
-            let mut delivered = adj_data.len();
-            self.next_offset += delivered as u64;
+            let start = self.next_offset;
+            self.next_offset += adj_data.len() as u64;
             self.ready.push_back(adj_data);
-            delivered += self.drain_contiguous();
-            return (delivered, false);
+            while self.ooo_buffer.first_key_value().is_some_and(|(&off, _)| off <= self.next_offset)
+            {
+                let (off, chunk) = self.ooo_buffer.pop_first().expect("entry exists");
+                self.ooo_bytes -= chunk.len();
+                if off.saturating_add(chunk.len() as u64) > self.next_offset {
+                    let bytes = chunk.slice((self.next_offset - off) as usize..);
+                    self.next_offset += bytes.len() as u64;
+                    self.ready.push_back(bytes);
+                }
+            }
+            return ((self.next_offset - start) as usize, false);
         }
         let old_len = self.ooo_buffer.get(&adj_offset).map_or(0, Bytes::len);
         if old_len >= adj_data.len() {
@@ -129,26 +125,9 @@ impl StreamRecvBuffer {
         self.ooo_buffer.insert(adj_offset, adj_data);
         (0, false)
     }
-
-    fn drain_contiguous(&mut self) -> usize {
-        let mut delivered = 0;
-        while self.ooo_buffer.first_key_value().is_some_and(|(&off, _)| off <= self.next_offset) {
-            let (chunk_off, chunk) = self.ooo_buffer.pop_first().expect("first entry exists");
-            self.ooo_bytes -= chunk.len();
-            let chunk_end = chunk_off.saturating_add(chunk.len() as u64);
-            if chunk_end <= self.next_offset {
-                continue;
-            }
-            let bytes = chunk.slice((self.next_offset - chunk_off) as usize..);
-            self.next_offset += bytes.len() as u64;
-            delivered += bytes.len();
-            self.ready.push_back(bytes);
-        }
-        delivered
-    }
 }
 
-type ReserveFuture = Pin<
+type ReserveFut = Pin<
     Box<
         dyn Future<Output = Result<OwnedPermit<StreamWriteCmd>, mpsc::error::SendError<()>>> + Send,
     >,
@@ -160,7 +139,7 @@ pub struct Stream {
     rx: mpsc::UnboundedReceiver<Bytes>,
     read_buf: Bytes,
     write_tx: mpsc::Sender<StreamWriteCmd>,
-    reserve_fut: Option<ReserveFuture>,
+    reserve_fut: Option<ReserveFut>,
     write_slab: BytesMut,
     write_block_size: usize,
     shutdown_sent: bool,
@@ -168,12 +147,7 @@ pub struct Stream {
 
 impl std::fmt::Debug for Stream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Stream")
-            .field("stream_id", &self.stream_id)
-            .field("read_buf_len", &self.read_buf.len())
-            .field("write_block_size", &self.write_block_size)
-            .field("shutdown_sent", &self.shutdown_sent)
-            .finish()
+        f.debug_struct("Stream").field("stream_id", &self.stream_id).finish_non_exhaustive()
     }
 }
 
@@ -195,12 +169,10 @@ impl Stream {
         }
     }
 
-    /// Returns this stream's unique identifier within the connection.
     pub fn stream_id(&self) -> u64 {
         self.stream_id
     }
 
-    /// Gracefully finishes the write half of this stream (sends a FIN).
     pub async fn finish(&mut self) -> io::Result<()> {
         self.shutdown().await
     }
@@ -210,31 +182,28 @@ impl Stream {
         cx: &mut Context<'_>,
         make_cmd: impl FnOnce(&mut BytesMut) -> StreamWriteCmd,
     ) -> Poll<io::Result<()>> {
-        let fut = match self.reserve_fut.as_mut() {
-            Some(fut) => fut,
-            None => match self.write_tx.try_reserve() {
+        if self.reserve_fut.is_none() {
+            match self.write_tx.try_reserve() {
                 Ok(permit) => {
                     permit.send(make_cmd(&mut self.write_slab));
                     return Poll::Ready(Ok(()));
                 },
                 Err(TrySendError::Full(())) => {
-                    self.reserve_fut.insert(Box::pin(self.write_tx.clone().reserve_owned()))
+                    self.reserve_fut = Some(Box::pin(self.write_tx.clone().reserve_owned()));
                 },
                 Err(TrySendError::Closed(())) => {
                     return Poll::Ready(Err(broken_pipe("connection closed")));
                 },
-            },
-        };
-        let res = fut.as_mut().poll(cx);
-        if res.is_ready() {
-            self.reserve_fut = None;
+            }
         }
-        res.map(|r| {
-            r.map(|permit| {
-                let _ = permit.send(make_cmd(&mut self.write_slab));
+        let res = std::task::ready!(self.reserve_fut.as_mut().expect("fut").as_mut().poll(cx));
+        self.reserve_fut = None;
+        Poll::Ready(
+            res.map(|p| {
+                let _ = p.send(make_cmd(&mut self.write_slab));
             })
-            .map_err(|_| broken_pipe("connection closed"))
-        })
+            .map_err(|_| broken_pipe("connection closed")),
+        )
     }
 }
 
@@ -247,15 +216,13 @@ impl AsyncRead for Stream {
         let mut copied = 0usize;
         while buf.remaining() > 0 {
             if self.read_buf.is_empty() {
-                let next = if copied == 0 {
-                    match self.rx.poll_recv(cx) {
-                        Poll::Ready(Some(chunk)) => chunk,
-                        Poll::Ready(None) => return Poll::Ready(Ok(())),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                } else {
-                    let Ok(chunk) = self.rx.try_recv() else { break };
-                    chunk
+                let next = match (copied, self.rx.try_recv()) {
+                    (_, Ok(chunk)) => chunk,
+                    (0, _) => match std::task::ready!(self.rx.poll_recv(cx)) {
+                        Some(chunk) => chunk,
+                        None => return Poll::Ready(Ok(())),
+                    },
+                    _ => break,
                 };
                 if next.is_empty() {
                     continue;
@@ -273,20 +240,18 @@ impl AsyncRead for Stream {
 
 impl AsyncWrite for Stream {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if this.shutdown_sent {
+        if self.shutdown_sent {
             return Poll::Ready(Err(broken_pipe("stream already finished")));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let chunk_len = buf.len().min(this.write_block_size);
-        let stream_id = this.stream_id;
-        this.poll_send_cmd(cx, |slab| {
+        let (chunk_len, stream_id) = (buf.len().min(self.write_block_size), self.stream_id);
+        self.poll_send_cmd(cx, |slab| {
             if slab.capacity() < chunk_len {
                 *slab = BytesMut::with_capacity(
                     chunk_len.saturating_mul(2).max(STREAM_WRITE_BLOCK * 2),
@@ -299,10 +264,11 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.write_tx.is_closed() {
-            return Poll::Ready(Err(broken_pipe("connection closed")));
-        }
-        Poll::Ready(Ok(()))
+        Poll::Ready(if self.write_tx.is_closed() {
+            Err(broken_pipe("connection closed"))
+        } else {
+            Ok(())
+        })
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

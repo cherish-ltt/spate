@@ -12,8 +12,8 @@
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **73/73 通过**；新增黑盒 28/28 通过；ignored 缺陷复现 5/5 按预期失败；限时压测 1/1 通过（0 错误） |
-| 覆盖率 | 行 **98.74%**（2986/3024）、区域 98.69%、函数 98.61%（`cargo llvm-cov --fail-under-lines 80` 通过） |
+| 结果 | 默认套件 **83/83 通过**（`1 ignored`）；新增黑盒 28/28 通过；Issue #1/#2 回归 10/10 通过；限时压测 1/1 通过（0 错误） |
+| 覆盖率 | 行 **98.72%**（3092/3132）、区域 98.64%、函数 98.62%（`cargo llvm-cov --fail-under-lines 80` 通过） |
 
 ## 2. 新增测试文件与运行命令
 
@@ -29,7 +29,7 @@
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：39 单元 + 2 smoke + 9 functional + 11 boundary + 6 concurrency + 3 e2e + 3 doctest = 73 通过
+# 默认套件：39 单元 + 2 smoke + 9 functional + 11 boundary + 6 concurrency + 3 e2e + 6 #1 回归 + 4 #2 回归 + 3 doctest = 83 通过
 cargo test --workspace --all-features
 
 # 新增黑盒测试

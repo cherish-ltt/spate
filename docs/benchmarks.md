@@ -69,9 +69,9 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 - Issue #2 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_close_reason.rs` **4/4 通过**
 - 限时阶梯压力测试（`#[ignore]`）：`tests/performance_stress_test.rs` 1/1 通过（100.12s，0 错误）
 - 文档测试 (`doctest`)：3/3 通过
-- 代码行覆盖率：实测 **98.74%**（`2986/3024` 行，区域覆盖率 `98.69%`，函数覆盖率 `98.61%`，`cargo llvm-cov --fail-under-lines 80` 通过）
+- 代码行覆盖率：实测 **98.72%**（`3092/3132` 行，区域覆盖率 `98.64%`，函数覆盖率 `98.62%`，`cargo llvm-cov --fail-under-lines 80` 通过）
 
-默认 `cargo test --workspace --all-features`：**73 passed, 6 ignored**（39 单元 + 2 smoke + 9 functional + 11 boundary + 6 concurrency + 3 e2e + 3 doctest）。
+默认 `cargo test --workspace --all-features`：**83 passed, 1 ignored**（39 单元 + 2 smoke + 9 functional + 11 boundary + 6 concurrency + 3 e2e + 6 Issue #1 回归 + 4 Issue #2 回归 + 3 doctest；`performance_stress_test` 1 个 `#[ignore]`）。
 
 ## 5. 黑盒测试与限时阶梯压测（`v0.1.2026121809`，commit `63d3375`）
 

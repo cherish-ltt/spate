@@ -25,7 +25,7 @@
 | [`tests/blackbox_boundary_test.rs`](../tests/blackbox_boundary_test.rs) | 11 | 是 | 边界、畸形输入、协议编解码、乱序缓冲 |
 | [`tests/blackbox_concurrency_test.rs`](../tests/blackbox_concurrency_test.rs) | 6 | 是 | 并发竞争、丢包、连接限额 |
 | [`tests/repro_stream_quota_leak.rs`](../tests/repro_stream_quota_leak.rs) | 6 | 是 | 缺陷 #1 回归测试（双向 FIN 释放配额、双顺序与超限抑制静默 ACK） |
-| [`tests/repro_close_reason.rs`](../tests/repro_close_reason.rs) | 2 | `#[ignore]` | 缺陷 #2 最小复现（修复前失败） |
+| [`tests/repro_close_reason.rs`](../tests/repro_close_reason.rs) | 4 | 是 | 缺陷 #2 回归测试（0/9195 送达；9196/65535/65536/70000 返回 `InvalidInput`） |
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
@@ -41,8 +41,8 @@ cargo test --test blackbox_concurrency_test
 # Issue #1 并发流配额回归测试（已默认启用）
 cargo test --test repro_stream_quota_leak
 
-# 缺陷复现（修复前应失败，因此默认 #[ignore]）
-cargo test --test repro_close_reason -- --ignored --nocapture --test-threads=1
+# Issue #2 关闭原因边界回归测试（已默认启用）
+cargo test --test repro_close_reason
 
 # 限时阶梯压测（约 100s，硬超时 120s）
 cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1
@@ -107,15 +107,17 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - **原现象**：`max_concurrent_streams=1` 时，双向 FIN 均完成后服务端配额未释放：`srv_conn.open_stream(2)` 报 `max concurrent streams exceeded`；客户端新流可开、`flush()` 返回 `Ok`，但服务端 `accept_stream()` 永不返回（新流被静默丢弃）。默认上限 1024 下，连续 1024 条顺序双向流后第 1025 条被静默丢弃。
 - **修复**：`retire_if_done` 仅在 `recv_buf.is_eof()` 时清理 `app_tx` 并在双向完成后移除流释放配额；`send_one_from_stream` 发送 FIN 后同步触发 `retire_if_done`；`handle_stream_frame` 对超限入站新流返回 `dropped = true` 以抑制静默 ACK，待槽位释放后通过重传恢复。
 
-### 缺陷 #2：`Connection::close` 对超长 reason 返回 `Ok` 但 `ConnectionClose` 未送达对端
+### 缺陷 #2：`Connection::close` 对超长 reason 返回 `Ok` 但 `ConnectionClose` 未送达对端（已修复）
 
 - **类型 / 优先级**：Bug / P3
 - **Issue**：https://github.com/cherish-ltt/spate/issues/2
-- **复现**：`tests/repro_close_reason.rs` 的 2 个 `#[ignore]` 测试（修复前 2/2 失败）
+- **回归**：`tests/repro_close_reason.rs` 的 4 个测试（已移除 `#[ignore]` 默认执行，4/4 通过）
   - `close_with_reason_over_datagram_limit_must_not_report_success_without_notifying_peer`
   - `close_with_reason_over_u16_limit_must_not_report_success_without_notifying_peer`
-- **现象**：`reason` 长度 0/9000/9195 正常送达；9196、10000、65535、70000 时 `close()` 返回 `Ok(())`、本地 `is_closed()==true`，但对端 300ms 内未收到 `ConnectionClose`、`is_closed()==false`。9195 = `9216 - 16 - 5` 为单包上限。
-- **根因线索**：`Connection::close` 忽略 `request(...)` 结果并恒返回 `Ok(())`；编码/发送失败路径未向调用方反馈。
+  - `close_with_empty_and_max_reason_delivers_to_peer`
+  - `close_rejects_oversized_reasons_and_keeps_connection_usable`
+- **原现象**：`reason` 长度 0/9000/9195 正常送达；9196、10000、65535、70000 时 `close()` 返回 `Ok(())`、本地 `is_closed()==true`，但对端 300ms 内未收到 `ConnectionClose`、`is_closed()==false`。9195 = `9216 - 16 - 5` 为单包上限。
+- **修复**：新增 `MAX_CLOSE_REASON_LEN`（9195 字节），在 `Connection::close` 入口及 `ConnectionActor::send_close_packet` 校验长度超限返回 `InvalidInput`（保持连接打开以便重试）；仅在 `ConnectionClose` 实际发送成功后才终止 actor 并返回 `Ok(())`，同时保留已关闭连接重复 `close()` 的幂等 `Ok(())` 契约。
 
 ## 5. 限时阶梯压力测试
 
@@ -157,4 +159,4 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - 所有测试只在 macOS 27.2.1（arm64）本地回环执行，未在 Linux/Windows 或真实网络验证。
 - 压测为 dev profile（opt-level 1）单轮观测，不能代表 release 构建或生产网络性能。
 - 未覆盖长时间稳定性（>100s）、大规模连接/流、IPv6、真实 MTU 探测路径。
-- 已报告的缺陷 #1/#2 仍未修复；对应复现测试保持 `#[ignore]`，修复后应移除 `#[ignore]` 并纳入默认套件。
+- 已报告的缺陷 #1 与 #2 均已修复，对应回归测试已移除 `#[ignore]` 并纳入默认测试套件。

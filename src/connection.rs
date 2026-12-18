@@ -13,8 +13,8 @@ use tokio::time;
 
 use crate::endpoint::{EndpointConfig, PktBatch, drain_slab_burst, recv_datagram_into_slab};
 use crate::protocol::{
-    FRAME_TYPE_ACK, FRAME_TYPE_CONNECTION_CLOSE, FRAME_TYPE_STREAM, Frame, MAX_DATAGRAM_SIZE,
-    PACKET_HEADER_LEN, Packet, PacketHeader,
+    FRAME_TYPE_ACK, FRAME_TYPE_CONNECTION_CLOSE, FRAME_TYPE_STREAM, Frame, MAX_CLOSE_REASON_LEN,
+    MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet, PacketHeader,
 };
 use crate::stream::{Stream, StreamRecvBuffer, StreamWriteCmd};
 
@@ -28,6 +28,16 @@ const PMTU_MAX_PROBE_ATTEMPTS: u8 = 8;
 
 fn broken_pipe(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, msg)
+}
+
+fn validate_close_reason(reason: &[u8]) -> io::Result<()> {
+    if reason.len() > MAX_CLOSE_REASON_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("close reason too long: {} bytes (max {MAX_CLOSE_REASON_LEN})", reason.len()),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -645,10 +655,21 @@ impl Connection {
     }
 
     /// Gracefully closes the connection by sending a `ConnectionClose` frame to the peer.
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if `reason` exceeds [`MAX_CLOSE_REASON_LEN`] bytes
+    /// (`9195` bytes), leaving the connection open. Calling `close` on an already-closed
+    /// connection is idempotent and returns `Ok(())`.
     pub async fn close(&self, error_code: u16, reason: impl Into<Bytes>) -> io::Result<()> {
-        let _ =
-            self.request(|reply| ConnCmd::Close { error_code, reason: reason.into(), reply }).await;
-        Ok(())
+        let reason = reason.into();
+        validate_close_reason(&reason)?;
+        let (tx, rx) = oneshot::channel();
+        if self.inner.cmd_tx.send(ConnCmd::Close { error_code, reason, reply: tx }).await.is_err() {
+            return Ok(());
+        }
+        match rx.await {
+            Ok(res) => res,
+            Err(_) => Ok(()),
+        }
     }
 }
 
@@ -942,11 +963,14 @@ impl ConnectionActor {
                 }
             },
             ConnCmd::Close { error_code, reason, reply } => {
-                let f = Frame::ConnectionClose { error_code, reason };
-                self.emit_packet(vec![f], Instant::now()).await;
-                self.terminate_actor();
-                let _ = reply.send(Ok(()));
-                return true;
+                let res =
+                    Box::pin(self.send_close_packet(error_code, reason, Instant::now())).await;
+                let ok = res.is_ok();
+                if ok {
+                    self.terminate_actor();
+                }
+                let _ = reply.send(res);
+                return ok;
             },
         }
         false
@@ -1290,6 +1314,39 @@ impl ConnectionActor {
         self.send_raw_packet(&pkt, now).await;
         self.reliability.on_packet_sent(pn, now, pkt.frames);
         pn
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn send_close_packet(
+        &mut self,
+        error_code: u16,
+        reason: Bytes,
+        now: Instant,
+    ) -> io::Result<()> {
+        validate_close_reason(&reason)?;
+        let pn = self.reliability.alloc_pn();
+        let pkt = Packet {
+            header: PacketHeader { cid: self.cid, pn },
+            frames: vec![Frame::ConnectionClose { error_code, reason }],
+        };
+        self.send_buf.clear();
+        pkt.encode(&mut self.send_buf).expect("validated close packet encodes");
+        if let Some(filter) = &self.config.outbound_filter
+            && !filter(&pkt, self.peer_addr)
+        {
+            return Ok(());
+        }
+        drop(pkt);
+        if self.is_connected {
+            self.socket.send(&self.send_buf).await?;
+        } else {
+            self.socket.send_to(&self.send_buf, self.peer_addr).await?;
+        }
+        self.last_activity = now;
+        self.metrics.pkts_sent.fetch_add(1, Ordering::Relaxed);
+        self.metrics.bytes_sent.fetch_add(self.send_buf.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn flush_pending_acks(&mut self, now: Instant) {
@@ -1863,6 +1920,19 @@ mod tests {
         h.actor.maybe_notify_flush_waiters();
         rx.await.unwrap().unwrap();
 
+        let (tx, rx) = oneshot::channel();
+        let over_limit = h
+            .actor
+            .handle_cmd(ConnCmd::Close {
+                error_code: 3,
+                reason: Bytes::from(vec![b'x'; MAX_CLOSE_REASON_LEN + 1]),
+                reply: tx,
+            })
+            .await;
+        assert!(!over_limit);
+        assert_eq!(rx.await.unwrap().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(!h.actor.metrics.closed.load(Ordering::Acquire));
+
         let pn2 = h.actor.reliability.alloc_pn();
         h.actor.reliability.on_packet_sent(
             pn2,
@@ -1888,6 +1958,31 @@ mod tests {
         assert!(h.actor.metrics.closed.load(Ordering::Acquire));
         let pkt = recv_packet(&h.peer).await;
         assert!(matches!(pkt.frames.as_slice(), [Frame::ConnectionClose { error_code: 3, .. }]));
+
+        let mut h_filt = make_actor(EndpointConfig {
+            outbound_filter: Some(Arc::new(|_, _| false)),
+            ..EndpointConfig::default()
+        })
+        .await;
+        h_filt
+            .actor
+            .send_close_packet(1, Bytes::from_static(b"drop"), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(h_filt.actor.metrics.snapshot().packets_sent, 0);
+
+        let mut h_conn = make_actor(EndpointConfig::default()).await;
+        h_conn.actor.socket.connect(h_conn.actor.peer_addr).await.unwrap();
+        h_conn.actor.is_connected = true;
+        h_conn
+            .actor
+            .send_close_packet(9, Bytes::from_static(b"conn"), Instant::now())
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_packet(&h_conn.peer).await.frames.as_slice(),
+            [Frame::ConnectionClose { error_code: 9, .. }]
+        ));
     }
 
     #[tokio::test]

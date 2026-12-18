@@ -29,7 +29,7 @@ Spate 采用大端序定长包头 + TLV（Type-Length-Value）帧结构，完全
 | :--- | :--- | :--- | :--- |
 | `0x01` | `Stream` | `stream_id(u64)` + `offset(u64)` + `length(u16)` + `data([u8; length])` | 承载流数据；`length == 0` 表示对应 `offset` 的 `FIN` 结束标记 |
 | `0x02` | `Ack` | `largest_acked(u64)` + `count(u16)` + `acked_pns([u64; count])` | 向对端通告已成功接收的包序号集合 |
-| `0x03` | `ConnectionClose` | `error_code(u16)` + `reason_len(u16)` + `reason([u8; reason_len])` | 优雅终止连接并附带错误码与诊断原因 |
+| `0x03` | `ConnectionClose` | `error_code(u16)` + `reason_len(u16)` + `reason([u8; reason_len])` | 优雅终止连接并附带错误码与诊断原因；为保证单 UDP 数据报送达，`Connection::close` 限制 `reason.len() <= MAX_CLOSE_REASON_LEN`（`9195` 字节 = `9216 - 16 - 5`），超限返回 `InvalidInput` |
 
 解码器 `Packet::decode_bytes` 对截断包头、未知帧类型、载荷长度越界与 `count * 8` 整数溢出均进行显式边界检查，安全返回 `Err(ProtocolError)`，绝不 panic。
 

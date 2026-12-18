@@ -10,7 +10,7 @@ use tokio::net::{ToSocketAddrs, UdpSocket};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::connection::{Connection, SpawnConfig, spawn_connection};
+use crate::connection::{Connection, spawn_connection};
 use crate::protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 128;
@@ -210,15 +210,12 @@ impl DemuxRouter {
         is_connected: bool,
     ) -> (mpsc::Sender<PktBatch>, Connection) {
         let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
-        let conn = spawn_connection(SpawnConfig {
-            cid,
-            socket: self.socket.clone(),
-            peer_addr,
-            pkt_rx,
-            config: self.config.clone(),
-            is_server,
-            is_connected,
-        });
+        let conn = spawn_connection(
+            (cid, peer_addr),
+            (self.socket.clone(), pkt_rx),
+            self.config.clone(),
+            (is_server, is_connected),
+        );
         self.routes.insert(cid, pkt_tx.clone());
         (pkt_tx, conn)
     }

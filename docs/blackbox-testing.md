@@ -1,0 +1,155 @@
+# 黑盒测试报告（`spate-udp` v0.1.2026121809）
+
+本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次工作只新增 `tests/` 与文档，不修改 `src/`、依赖或配置。
+
+## 1. 测试概况
+
+| 项目 | 值 |
+| :--- | :--- |
+| 被测版本 | `spate-udp` `0.1.2026121809` |
+| 基线 Commit | `63d33759f166fd0ed74001ac97aec56972c1bd00`（`main`） |
+| 测试环境 | Apple M1 Pro（8 逻辑核，16 GiB），macOS 27.2.1（26B131，arm64） |
+| 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
+| 网络 | 本地回环 `127.0.0.1:0`，真实 UDP 套接字，无 mock 服务 |
+| 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
+| 结果 | 默认套件 **73/73 通过**；新增黑盒 28/28 通过；ignored 缺陷复现 5/5 按预期失败；限时压测 1/1 通过（0 错误） |
+| 覆盖率 | 行 **98.74%**（2986/3024）、区域 98.69%、函数 98.61%（`cargo llvm-cov --fail-under-lines 80` 通过） |
+
+## 2. 新增测试文件与运行命令
+
+| 文件 | 用例数 | 默认运行 | 内容 |
+| :--- | ---: | :--- | :--- |
+| [`tests/common/mod.rs`](../tests/common/mod.rs) | — | — | 共享辅助：`bind_pair`、`make_payload`、`sha256_digest`、`IO_TIMEOUT` |
+| [`tests/smoke_test.rs`](../tests/smoke_test.rs) | 2 | 是 | 基础流往返 + 优雅关闭；非法配置 + 畸形 UDP 后仍可用 |
+| [`tests/blackbox_functional_test.rs`](../tests/blackbox_functional_test.rs) | 9 | 是 | 正常功能与状态流程 |
+| [`tests/blackbox_boundary_test.rs`](../tests/blackbox_boundary_test.rs) | 11 | 是 | 边界、畸形输入、协议编解码、乱序缓冲 |
+| [`tests/blackbox_concurrency_test.rs`](../tests/blackbox_concurrency_test.rs) | 6 | 是 | 并发竞争、丢包、连接限额 |
+| [`tests/repro_stream_quota_leak.rs`](../tests/repro_stream_quota_leak.rs) | 3 | `#[ignore]` | 缺陷 #1 最小复现（修复前失败） |
+| [`tests/repro_close_reason.rs`](../tests/repro_close_reason.rs) | 2 | `#[ignore]` | 缺陷 #2 最小复现（修复前失败） |
+| [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
+
+```bash
+# 默认套件：39 单元 + 2 smoke + 9 functional + 11 boundary + 6 concurrency + 3 e2e + 3 doctest = 73 通过
+cargo test --workspace --all-features
+
+# 新增黑盒测试
+cargo test --test smoke_test
+cargo test --test blackbox_functional_test
+cargo test --test blackbox_boundary_test
+cargo test --test blackbox_concurrency_test
+
+# 缺陷复现（修复前应失败，因此默认 #[ignore]）
+cargo test --test repro_stream_quota_leak -- --ignored --nocapture --test-threads=1
+cargo test --test repro_close_reason -- --ignored --nocapture --test-threads=1
+
+# 限时阶梯压测（约 100s，硬超时 120s）
+cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1
+
+# 覆盖率（要求 >= 80%）
+cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
+```
+
+测试等待均使用 `tokio::time::timeout` 或 channel 事件，未使用固定 `sleep` 等待就绪；所有测试只绑定 `127.0.0.1:0`，无外部副作用。
+
+## 3. 覆盖矩阵
+
+### 3.1 按测试类型
+
+| 测试类型 | 覆盖情况 | 未覆盖 | 结果 |
+| :--- | :--- | :--- | :--- |
+| 冒烟测试 | 2/2 | 无 | PASS |
+| 正常功能 | 9/9 | 无 | PASS |
+| 异常及边界 | 11/11 | 无 | PASS |
+| 业务流程 | 双向半关闭、服务端发起流、close 通知、idle_timeout、迁移 + 统计 | — | PASS |
+| 并发及稳定性 | 6/6 | 长时间稳定性（>100s） | PASS |
+| 性能及限时压力 | 1/1（7 阶段，100.12s） | 多连接、跨主机 | PASS |
+
+### 3.2 按功能领域
+
+| 功能领域 | 已覆盖场景 | 未覆盖 / 备注 | 结果 |
+| :--- | :--- | :--- | :--- |
+| Endpoint 与配置校验 | 默认/自定义配置绑定、`local_addr`、`validate` 非法组合矩阵、`AddrInUse`、Endpoint close 幂等并拒绝新工作 | IPv6、多地址族 | PASS |
+| 连接建立与状态 | `connect`/`accept`、`Connection::clone` 共享状态、`is_closed`、close 通知并阻断后续操作、重复 connect/close 循环、`max_connections` 上限与关闭后回收 | — | PASS |
+| 空闲超时 | `idle_timeout` 超时关闭、`idle_timeout: None` 保持连接可用 | 超时与迁移组合 | PASS |
+| 流生命周期 | `open_stream`/`accept_stream`、服务端发起流、双向半关闭、极端/重复 `stream_id`、同 id 竞争仅 1 成功 | 完成后配额回收（缺陷 #1） | FAIL（#1） |
+| 流数据传输 | `max_chunk_size` 1/64/1337/9181 + `initial_cwnd=1`、1 MiB 大包、读写 EOF 边界、backpressure | — | PASS |
+| 多路复用 | 4 客户端 × 4 流 × 16 KiB 完整性、无队头阻塞、5% 丢包 3 流完整性 | — | PASS |
+| 丢包与可靠性 | 5% 丢包完整性（新增）；30%/50%/70% 丢包与 OOO 配额溢出（既有 e2e） | 真实跨网络丢包 | PASS |
+| 连接迁移与统计 | `stats()`、`migrate()` 后数据连续、`peer_addr`/`migrations` 更新（新增）；e2e 迁移（既有） | `migrate_socket` 直接调用 | PASS |
+| 协议编解码 | `Frame`/`Packet` 极端字段 roundtrip、截断/超长帧拒绝、2000 + 500 次确定性 fuzz | 覆盖率引导 fuzz | PASS |
+| 乱序重组 | `StreamRecvBuffer` 重叠插入模型 fuzz（2000 轮）、quota/EOF 边界 | — | PASS |
+| 并发竞争 | 同 stream id 竞争、并发 flush、connect/close 循环、多客户端多流 | 超大规模并发 | PASS |
+| 限时压力 | 7 阶段 64B 回显阶梯压测（并发 1 → 4 → 16 → 64 → 128 → 1） | 多连接、跨主机、长时间稳定 | PASS |
+
+### 3.3 尚未覆盖的场景
+
+- 跨主机/公网路径、真实网络 RTT/丢包/乱序、路径 MTU 变化与 DPLPMTUD 真实探测。
+- IPv6 地址族、非 macOS 平台（Linux/Windows）。
+- 超过 100s 的长时间稳定性、超过 128 并发流/单连接的规模压力。
+- `Connection::migrate_socket` 直接调用（`migrate()` 与既有 e2e 迁移已覆盖）。
+- 覆盖率引导的模糊测试（仅确定性随机用例）。
+
+## 4. 已确认缺陷
+
+### 缺陷 #1：双向完成的流不释放 `max_concurrent_streams` 配额
+
+- **类型 / 优先级**：Bug / P1
+- **Issue**：https://github.com/cherish-ltt/spate/issues/1
+- **复现**：`tests/repro_stream_quota_leak.rs` 的 3 个 `#[ignore]` 测试（修复前 3/3 失败）
+  - `completed_stream_should_allow_next_peer_stream_to_be_accepted`
+  - `completed_stream_should_release_server_side_open_stream_quota`
+  - `default_limit_sequential_streams_exhaust_quota`
+- **现象**：`max_concurrent_streams=1` 时，双向 FIN 均完成后服务端配额未释放：`srv_conn.open_stream(2)` 报 `max concurrent streams exceeded`；客户端新流可开、`flush()` 返回 `Ok`，但服务端 `accept_stream()` 永不返回（新流被静默丢弃）。默认上限 1024 下，连续 1024 条顺序双向流后第 1025 条被静默丢弃。
+- **根因线索**：`retire_if_done` 仅在收到对端 EOF 时调用，本端随后 `finish()` 未再触发回收；入站超限时 `handle_stream_frame` 静默丢弃新流。
+
+### 缺陷 #2：`Connection::close` 对超长 reason 返回 `Ok` 但 `ConnectionClose` 未送达对端
+
+- **类型 / 优先级**：Bug / P3
+- **Issue**：https://github.com/cherish-ltt/spate/issues/2
+- **复现**：`tests/repro_close_reason.rs` 的 2 个 `#[ignore]` 测试（修复前 2/2 失败）
+  - `close_with_reason_over_datagram_limit_must_not_report_success_without_notifying_peer`
+  - `close_with_reason_over_u16_limit_must_not_report_success_without_notifying_peer`
+- **现象**：`reason` 长度 0/9000/9195 正常送达；9196、10000、65535、70000 时 `close()` 返回 `Ok(())`、本地 `is_closed()==true`，但对端 300ms 内未收到 `ConnectionClose`、`is_closed()==false`。9195 = `9216 - 16 - 5` 为单包上限。
+- **根因线索**：`Connection::close` 忽略 `request(...)` 结果并恒返回 `Ok(())`；编码/发送失败路径未向调用方反馈。
+
+## 5. 限时阶梯压力测试
+
+### 5.1 方法
+
+- 文件：`tests/performance_stress_test.rs`，单测试 `limited_ladder_stress_echo`，`#[ignore]`，4 线程 Tokio 多线程运行时。
+- 负载：1 条连接、128 条常驻回显流；每次 64B 确定性负载的 `write_all` → `read_exact` → 逐字节比较。
+- 阶段：预热 10s（并发 1）→ 基准 20s（并发 1）→ 阶梯 4×15s（并发 4/16/64/128）→ 恢复 10s（并发 1），合计 100s；外层 `tokio::time::timeout(120s)` 硬超时。
+- 指标：ops/s、双向 payload MiB/s、延迟样本（每 16 次采样一次，微秒）、成功率、进程 RSS（`ps -o rss=`）、进程 CPU 时间（`ps -o time=`）。
+- 实测耗时：**单轮 100.12s**（阶段合计 100.01s）；累计执行 1 轮 100.12s（预算 ≤10 分钟）。
+
+### 5.2 实测结果
+
+环境：Apple M1 Pro 8 逻辑核，macOS 27.2.1，dev profile，`cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1`。
+
+| 阶段 | 并发 | 耗时 | ops | ops/s | 双向 MiB/s | p50 µs | p95 µs | p99 µs | max µs | 成功率 | RSS (KiB) | 进程 CPU 时间（占墙钟） |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 预热 | 1 | 10.00s | 220,828 | 22,083 | 2.70 | 36 | 83 | 161 | 3,440 | 100% | 8,880 → 10,672 | 8.10s（81%） |
+| 基准 | 1 | 20.00s | 410,147 | 20,507 | 2.50 | 40 | 94 | 178 | 4,620 | 100% | 10,704 → 9,760 | 15.75s（79%） |
+| 阶梯-4 | 4 | 15.00s | 633,526 | 42,235 | 5.16 | 81 | 181 | 281 | 2,492 | 100% | 9,776 → 14,912 | 25.36s（169%） |
+| 阶梯-16 | 16 | 15.00s | 776,161 | 51,731 | 6.31 | 249 | 591 | 1,090 | 43,723 | 100% | 14,928 → 32,528 | 29.13s（194%） |
+| 阶梯-64 | 64 | 15.00s | 1,055,574 | 70,368 | 8.59 | 852 | 1,406 | 1,937 | 24,752 | 100% | 32,544 → 102,064 | 38.11s（254%） |
+| 阶梯-128 | 128 | 15.00s | 1,096,512 | 73,094 | 8.92 | 1,698 | 2,491 | 3,122 | 50,370 | 100% | 101,904 → 149,280 | 39.85s（266%） |
+| 恢复 | 1 | 10.00s | 231,975 | 23,197 | 2.83 | 37 | 74 | 146 | 38,482 | 100% | 149,296 → 108,832 | 8.37s（84%） |
+
+合计：**4,424,723 次回显，0 错误，成功率 100%**，阶段合计 100.01s，总墙钟 100.12s。
+
+### 5.3 趋势与观察
+
+- **扩展性**：并发 1 → 4 → 16 → 64 时吞吐持续上升（20,507 → 42,235 → 51,731 → 70,368 ops/s）；64 → 128 仅 +3.9%（73,094 ops/s），p99 从 1,937µs 升至 3,122µs（+61%），说明在该负载模型下约 64 并发接近饱和拐点。
+- **延迟**：并发 1 时 p50 40µs / p99 178µs；并发 128 时 p50 1,698µs / p99 3,122µs。最大值 50,370µs 出现在 128 并发阶段。
+- **恢复**：恢复阶段（并发 1）23,197 ops/s，较基准 20,507 ops/s +13.1%，p99 146µs（基准 178µs），负载解除后性能恢复至基准或更好。
+- **资源**：进程 CPU 时间从基准 79% 墙钟升至 128 并发 266% 墙钟；RSS 峰值 149,280 KiB（约 145.8 MiB），恢复后 108,832 KiB（约 106.3 MiB），未回落到基准起点的 10,704 KiB。该现象为单轮观测，未观察到持续增长，尚不能判定为泄漏（可能是分配器高水位保留）。
+- **与历史基线对比**：`docs/benchmarks.md` 的 50 MiB 单向大块吞吐（1,331.20 MiB/s）与本测试的 64B 请求-响应回显负载模型不同，**不可直接比较**；本压测仅用于观察并发扩展与恢复趋势，不设合格阈值。
+- **结论**：7 阶段 0 错误、数据逐次校验一致、恢复良好；未发现新的性能缺陷。
+
+## 6. 审查限制与待验证
+
+- 所有测试只在 macOS 27.2.1（arm64）本地回环执行，未在 Linux/Windows 或真实网络验证。
+- 压测为 dev profile（opt-level 1）单轮观测，不能代表 release 构建或生产网络性能。
+- 未覆盖长时间稳定性（>100s）、大规模连接/流、IPv6、真实 MTU 探测路径。
+- 已报告的缺陷 #1/#2 仍未修复；对应复现测试保持 `#[ignore]`，修复后应移除 `#[ignore]` 并纳入默认套件。

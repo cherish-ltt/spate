@@ -11,6 +11,16 @@ cargo llvm-cov --fail-under-lines 80
 
 # 运行 Criterion 吞吐基准测试（0%、0.1%、1%、5%、10%、30%、50%、70% 丢包）
 cargo bench --bench spate_bench
+
+# 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发）
+cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test
+
+# 已知缺陷最小复现（修复前应失败）
+cargo test --test repro_stream_quota_leak -- --ignored --nocapture --test-threads=1
+cargo test --test repro_close_reason -- --ignored --nocapture --test-threads=1
+
+# 限时阶梯压力测试（约 100 秒，120 秒硬超时）
+cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1
 ```
 
 ## 2. 实测数据（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD，`64/128` 窗口）
@@ -52,5 +62,47 @@ cargo bench --bench spate_bench
 
 - 单元测试：39/39 通过
 - 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（含 OOO 配额溢出不截断回归测试 `e2e_ooo_quota_overflow_retransmits_instead_of_truncating`、30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
+- 新增黑盒测试：`tests/smoke_test.rs` 2/2、`tests/blackbox_functional_test.rs` 9/9、`tests/blackbox_boundary_test.rs` 11/11、`tests/blackbox_concurrency_test.rs` 6/6，共 **28/28 通过**
+- 已知缺陷复现（`#[ignore]`）：`tests/repro_stream_quota_leak.rs` 3 个（Issue #1）、`tests/repro_close_reason.rs` 2 个（Issue #2），修复前按预期失败
+- 限时阶梯压力测试（`#[ignore]`）：`tests/performance_stress_test.rs` 1/1 通过（100.12s，0 错误）
 - 文档测试 (`doctest`)：3/3 通过
-- 代码行覆盖率：实测 **98.61%**（`2982/3024` 行，区域覆盖率 `98.56%`，函数覆盖率 `98.61%`，`cargo llvm-cov --fail-under-lines 80` 通过）
+- 代码行覆盖率：实测 **98.74%**（`2986/3024` 行，区域覆盖率 `98.69%`，函数覆盖率 `98.61%`，`cargo llvm-cov --fail-under-lines 80` 通过）
+
+默认 `cargo test --workspace --all-features`：**73 passed, 6 ignored**（39 单元 + 2 smoke + 9 functional + 11 boundary + 6 concurrency + 3 e2e + 3 doctest）。
+
+## 5. 黑盒测试与限时阶梯压测（`v0.1.2026121809`，commit `63d3375`）
+
+完整覆盖矩阵、缺陷复现与限制见 [docs/blackbox-testing.md](blackbox-testing.md)。测试环境：Apple M1 Pro（8 逻辑核，16 GiB）、macOS 27.2.1（26B131，arm64）、`rustc 1.100.1`、dev profile、本地回环。
+
+### 5.1 新增黑盒场景枚举
+
+| 文件 | 数量 | 默认运行 | 覆盖场景 |
+| :--- | ---: | :--- | :--- |
+| `tests/smoke_test.rs` | 2 | 是 | 基础流往返 + 优雅关闭；非法配置 + 畸形 UDP 后连接仍可用 |
+| `tests/blackbox_functional_test.rs` | 9 | 是 | 双向半关闭、服务端发起流、无 HOL 阻塞、stats + migrate、close 通知并阻断后续操作、idle_timeout 开启/关闭、Connection clone 共享状态、chunk_size 1/64/1337/9181 + cwnd=1 |
+| `tests/blackbox_boundary_test.rs` | 11 | 是 | 配置校验矩阵 + AddrInUse、协议极端字段往返、截断/超长帧拒绝、2000 + 500 次确定性 fuzz、非法 UDP 不扰动活连接、stream_id 0/u64::MAX/重复 id、读写 EOF 边界、1 MiB 大包、Endpoint close 幂等、StreamRecvBuffer 重叠插入模型 fuzz（2000 轮）+ quota/EOF 边界 |
+| `tests/blackbox_concurrency_test.rs` | 6 | 是 | 4 客户端 × 4 流 × 16 KiB 完整性、同 stream id 8 任务竞争仅 1 成功、4 个并发 flush、8 轮 connect/close、5% 丢包 3 流完整性、max_connections=1 拒绝新 CID 及关闭后路由回收 |
+| `tests/repro_stream_quota_leak.rs` | 3 | `#[ignore]` | Issue #1 最小复现：完成后配额泄漏（客户端/服务端两侧）与默认 1024 上限 |
+| `tests/repro_close_reason.rs` | 2 | `#[ignore]` | Issue #2 最小复现：reason 9196（超过单包上限）与 70000（超过 u16 长度上限） |
+| `tests/performance_stress_test.rs` | 1 | `#[ignore]` | 7 阶段 64B 回显阶梯压测：预热 10s → 基准 20s → 阶梯 4×15s（并发 4/16/64/128）→ 恢复 10s |
+
+### 5.2 已确认缺陷与回归说明
+
+| Issue | 优先级 | 摘要 | 复现测试 | 修复后验证 |
+| :--- | :--- | :--- | :--- | :--- |
+| [#1](https://github.com/cherish-ltt/spate/issues/1) | P1 | 双向完成的流不释放 `max_concurrent_streams` 配额，后续新流被静默丢弃 | `tests/repro_stream_quota_leak.rs`（3 个） | 移除 `#[ignore]` 后 `cargo test --test repro_stream_quota_leak` 3/3 通过 |
+| [#2](https://github.com/cherish-ltt/spate/issues/2) | P3 | `Connection::close` 对超长 reason 返回 `Ok` 但 `ConnectionClose` 未送达对端 | `tests/repro_close_reason.rs`（2 个） | 移除 `#[ignore]` 后 `cargo test --test repro_close_reason` 2/2 通过 |
+
+### 5.3 限时阶梯压测实测（dev profile，单轮 100.12s，0 错误）
+
+| 阶段 | 并发 | ops/s | 双向 MiB/s | p50 µs | p95 µs | p99 µs | 成功率 | RSS (KiB) | CPU 占墙钟 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 预热 10s | 1 | 22,083 | 2.70 | 36 | 83 | 161 | 100% | 8,880 → 10,672 | 81% |
+| 基准 20s | 1 | 20,507 | 2.50 | 40 | 94 | 178 | 100% | 10,704 → 9,760 | 79% |
+| 阶梯 15s | 4 | 42,235 | 5.16 | 81 | 181 | 281 | 100% | 9,776 → 14,912 | 169% |
+| 阶梯 15s | 16 | 51,731 | 6.31 | 249 | 591 | 1,090 | 100% | 14,928 → 32,528 | 194% |
+| 阶梯 15s | 64 | 70,368 | 8.59 | 852 | 1,406 | 1,937 | 100% | 32,544 → 102,064 | 254% |
+| 阶梯 15s | 128 | 73,094 | 8.92 | 1,698 | 2,491 | 3,122 | 100% | 101,904 → 149,280 | 266% |
+| 恢复 10s | 1 | 23,197 | 2.83 | 37 | 74 | 146 | 100% | 149,296 → 108,832 | 84% |
+
+合计 4,424,723 次回显，0 错误。64 → 128 并发吞吐仅 +3.9% 而 p99 +61%，约 64 并发为饱和拐点；恢复阶段吞吐较基准 +13.1%。本测试为 64B 请求-响应回显模型（单连接 128 条常驻流），与上表单向 50 MiB 大块吞吐不可直接比较，仅作并发扩展与恢复趋势观测，不设合格阈值。

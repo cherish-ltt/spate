@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -219,45 +219,54 @@ impl ReliabilityState {
             .clamp(Duration::from_millis(10).min(configured_rto), configured_rto)
     }
 
-    fn take_ack_inner(&mut self, max_pns: usize, redundant: bool) -> Option<Frame> {
+    pub(crate) fn take_ack_pns(
+        &mut self,
+        max_pns: usize,
+        redundant: bool,
+        out: &mut Vec<u64>,
+    ) -> Option<u64> {
+        out.clear();
         if !self.has_pending_acks() || max_pns == 0 {
             return None;
         }
-        let mut acked_pns = Vec::with_capacity(max_pns.min(self.pending_ack_count().max(16)));
         let mut included_mask = 0u128;
-        while acked_pns.len() < max_pns && self.pending_mask != 0 {
+        while out.len() < max_pns && self.pending_mask != 0 {
             let k = self.pending_mask.trailing_zeros();
             self.pending_mask &= self.pending_mask - 1;
             included_mask |= 1u128 << k;
-            acked_pns.push(self.largest_received_pn - k as u64);
+            out.push(self.largest_received_pn - k as u64);
         }
-        while acked_pns.len() < max_pns
+        while out.len() < max_pns
             && let Some(pn) = self.pending_overflow.pop_last()
         {
-            acked_pns.push(pn);
+            out.push(pn);
         }
-        acked_pns.reverse();
-        if redundant && acked_pns.len() < max_pns.min(16) && !self.has_pending_acks() {
+        out.reverse();
+        if redundant && out.len() < max_pns.min(16) && !self.has_pending_acks() {
             let mut extra = self.received_mask & !included_mask;
-            while acked_pns.len() < max_pns.min(16) && extra != 0 {
+            while out.len() < max_pns.min(16) && extra != 0 {
                 let k = extra.trailing_zeros();
                 extra &= extra - 1;
                 if let Some(pn) = self.largest_received_pn.checked_sub(k as u64) {
-                    acked_pns.push(pn);
+                    out.push(pn);
                 }
             }
-            acked_pns.sort_unstable();
+            out.sort_unstable();
         }
-        Some(Frame::Ack { largest_acked: self.largest_received_pn, acked_pns })
+        Some(self.largest_received_pn)
     }
 
     /// Drains up to `max_pns` packet numbers into a [`Frame::Ack`], or returns `None` if empty.
     pub fn take_ack_frame(&mut self, max_pns: usize) -> Option<Frame> {
-        self.take_ack_inner(max_pns, false)
+        let mut acked_pns = Vec::new();
+        let largest_acked = self.take_ack_pns(max_pns, false, &mut acked_pns)?;
+        Some(Frame::Ack { largest_acked, acked_pns })
     }
 
     pub(crate) fn take_ack_frame_with_redundancy(&mut self, max_pns: usize) -> Option<Frame> {
-        self.take_ack_inner(max_pns, true)
+        let mut acked_pns = Vec::new();
+        let largest_acked = self.take_ack_pns(max_pns, true, &mut acked_pns)?;
+        Some(Frame::Ack { largest_acked, acked_pns })
     }
 
     /// Processes an incoming `Ack` frame, retires acknowledged packets, grows `cwnd`,
@@ -275,7 +284,9 @@ impl ReliabilityState {
     #[inline]
     fn retire_acked_pn(&mut self, pn: u64) -> Option<Instant> {
         let (sent_at, _) = self.inflight_packets.remove(&pn)?;
-        if let Some(gid) = self.dup_group.remove(&pn) {
+        if !self.dup_group.is_empty()
+            && let Some(gid) = self.dup_group.remove(&pn)
+        {
             self.dup_group.retain(|&sib, &mut g| {
                 if g == gid {
                     self.inflight_packets.remove(&sib);
@@ -300,7 +311,9 @@ impl ReliabilityState {
     ) -> (Vec<Packet>, usize) {
         self.largest_acked_pn = self.largest_acked_pn.max(largest_acked);
         let (mut newly_acked, mut primary, mut fallback) = (0usize, None, None::<(u64, Instant)>);
-        for pn in std::iter::once(largest_acked).chain(acked_pns.iter().copied()) {
+        for pn in std::iter::once(largest_acked)
+            .chain(acked_pns.iter().copied().filter(|&pn| pn != largest_acked))
+        {
             if let Some(s) = self.retire_acked_pn(pn) {
                 newly_acked += 1;
                 if pn == largest_acked {
@@ -676,6 +689,10 @@ pub(crate) fn spawn_connection(cfg: SpawnConfig) -> Connection {
         streams: HashMap::new(),
         closed_streams: HashSet::new(),
         send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
+        ack_scratch: Vec::with_capacity(MAX_ACK_PNS_PER_FRAME),
+        defer_send_metrics: false,
+        pending_sent_pkts: 0,
+        pending_sent_bytes: 0,
         recv_slab: BytesMut::new(),
         own_socket: false,
         flush_waiters: Vec::new(),
@@ -713,6 +730,10 @@ struct ConnectionActor {
     streams: HashMap<u64, StreamState>,
     closed_streams: HashSet<u64>,
     send_buf: BytesMut,
+    ack_scratch: Vec<u64>,
+    defer_send_metrics: bool,
+    pending_sent_pkts: u64,
+    pending_sent_bytes: u64,
     recv_slab: BytesMut,
     own_socket: bool,
     flush_waiters: Vec<oneshot::Sender<io::Result<()>>>,
@@ -736,13 +757,18 @@ impl ConnectionActor {
         let mut eof_streams = Vec::new();
         let (mut saw_ooo, mut peer_closed, mut pending, mut handled) =
             (false, false, Some(batch), 0usize);
+        let (mut recv_pkts, mut recv_bytes) = (0u64, 0u64);
         let now = Instant::now();
         'drain: while handled < 128
             && let Some(batch) = pending.take().or_else(|| self.pkt_rx.try_recv().ok())
         {
             for (addr, datagram) in batch {
-                let (ooo, closed) =
+                let (ooo, closed, valid_bytes) =
                     self.handle_incoming_datagram(addr, datagram, &mut eof_streams, now).await;
+                if valid_bytes > 0 {
+                    recv_pkts += 1;
+                    recv_bytes += valid_bytes as u64;
+                }
                 saw_ooo |= ooo;
                 handled += 1;
                 if closed {
@@ -750,6 +776,10 @@ impl ConnectionActor {
                     break 'drain;
                 }
             }
+        }
+        if recv_pkts > 0 {
+            self.metrics.add(STAT_PKT_RECV, recv_pkts);
+            self.metrics.add(STAT_BYTES_RECV, recv_bytes);
         }
         if peer_closed {
             self.terminate_actor();
@@ -994,13 +1024,28 @@ impl ConnectionActor {
         mut buf: Bytes,
         eof_streams: &mut Vec<u64>,
         now: Instant,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, usize) {
+        let dg_len = buf.len();
+        if dg_len >= 35 && buf[16] == FRAME_TYPE_STREAM {
+            let payload_len = u16::from_be_bytes([buf[33], buf[34]]) as usize;
+            if 35 + payload_len == dg_len {
+                self.last_activity = now;
+                self.maybe_record_migration(src_addr);
+                let pn = u64::from_be_bytes(buf[8..16].try_into().expect("8B pn"));
+                let stream_id = u64::from_be_bytes(buf[17..25].try_into().expect("8B stream_id"));
+                let offset = u64::from_be_bytes(buf[25..33].try_into().expect("8B offset"));
+                let (eof, dropped) = self.handle_stream_frame(stream_id, offset, buf.slice(35..));
+                if eof {
+                    eof_streams.push(stream_id);
+                }
+                let saw_ooo = !dropped && self.reliability.on_ack_eliciting_received(pn);
+                return (saw_ooo, false, dg_len);
+            }
+        }
         if Packet::validate_bytes(&buf).is_err() {
-            return (false, false);
+            return (false, false, 0);
         }
         self.last_activity = now;
-        self.metrics.add(STAT_PKT_RECV, 1);
-        self.metrics.add(STAT_BYTES_RECV, buf.len() as u64);
         self.maybe_record_migration(src_addr);
 
         let _cid = buf.get_u64();
@@ -1032,7 +1077,7 @@ impl ConnectionActor {
             && !peer_closed
             && !data_dropped
             && self.reliability.on_ack_eliciting_received(pn);
-        (saw_ooo, peer_closed)
+        (saw_ooo, peer_closed, dg_len)
     }
 
     fn handle_stream_frame(&mut self, stream_id: u64, offset: u64, data: Bytes) -> (bool, bool) {
@@ -1120,6 +1165,7 @@ impl ConnectionActor {
     }
 
     async fn drain_ready_streams(&mut self, now: Instant, budget: usize) {
+        self.defer_send_metrics = true;
         for _ in 0..budget {
             if !self.can_send_more() {
                 break;
@@ -1128,6 +1174,18 @@ impl ConnectionActor {
                 break;
             };
             self.send_one_from_stream(stream_id, now).await;
+        }
+        self.defer_send_metrics = false;
+        self.flush_send_metrics();
+    }
+
+    #[inline]
+    fn flush_send_metrics(&mut self) {
+        if self.pending_sent_pkts > 0 {
+            self.metrics.add(STAT_PKT_SENT, self.pending_sent_pkts);
+            self.metrics.add(STAT_BYTES_SENT, self.pending_sent_bytes);
+            self.pending_sent_pkts = 0;
+            self.pending_sent_bytes = 0;
         }
     }
 
@@ -1245,11 +1303,29 @@ impl ConnectionActor {
     }
 
     async fn flush_pending_acks(&mut self, now: Instant) {
-        while let Some(ack_frame) =
-            self.reliability.take_ack_frame_with_redundancy(MAX_ACK_PNS_PER_FRAME)
+        let mut scratch = std::mem::take(&mut self.ack_scratch);
+        while let Some(largest_acked) =
+            self.reliability.take_ack_pns(MAX_ACK_PNS_PER_FRAME, true, &mut scratch)
         {
-            self.emit_packet(vec![ack_frame], now).await;
+            if self.config.outbound_filter.is_some() {
+                let frame = Frame::Ack { largest_acked, acked_pns: scratch.clone() };
+                self.emit_packet(vec![frame], now).await;
+            } else {
+                let pn = self.reliability.alloc_pn();
+                self.send_buf.clear();
+                self.send_buf.reserve(PACKET_HEADER_LEN + 11 + scratch.len() * 8);
+                self.send_buf.put_u64(self.cid);
+                self.send_buf.put_u64(pn);
+                self.send_buf.put_u8(FRAME_TYPE_ACK);
+                self.send_buf.put_u64(largest_acked);
+                self.send_buf.put_u16(scratch.len() as u16);
+                for &acked in &scratch {
+                    self.send_buf.put_u64(acked);
+                }
+                self.send_buf_wire(now).await;
+            }
         }
+        self.ack_scratch = scratch;
     }
 
     async fn send_raw_packet(&mut self, pkt: &Packet, now: Instant) {
@@ -1275,8 +1351,13 @@ impl ConnectionActor {
         };
         if ok {
             self.last_activity = now;
-            self.metrics.add(STAT_PKT_SENT, 1);
-            self.metrics.add(STAT_BYTES_SENT, self.send_buf.len() as u64);
+            if self.defer_send_metrics {
+                self.pending_sent_pkts += 1;
+                self.pending_sent_bytes += self.send_buf.len() as u64;
+            } else {
+                self.metrics.add(STAT_PKT_SENT, 1);
+                self.metrics.add(STAT_BYTES_SENT, self.send_buf.len() as u64);
+            }
         }
     }
 
@@ -1581,6 +1662,10 @@ mod tests {
             streams: HashMap::new(),
             closed_streams: HashSet::new(),
             send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
+            ack_scratch: Vec::with_capacity(MAX_ACK_PNS_PER_FRAME),
+            defer_send_metrics: false,
+            pending_sent_pkts: 0,
+            pending_sent_bytes: 0,
             recv_slab: BytesMut::new(),
             own_socket: false,
             flush_waiters: Vec::new(),
@@ -1913,9 +1998,9 @@ mod tests {
         let mut eofs = Vec::new();
         assert_eq!(
             h.actor.handle_incoming_datagram(src2, Bytes::from_static(b"bad"), &mut eofs, t0).await,
-            (false, false)
+            (false, false, 0)
         );
-        let (saw_ooo, closed) =
+        let (saw_ooo, closed, _) =
             h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(!closed);
         assert!(!saw_ooo);
@@ -1932,7 +2017,7 @@ mod tests {
             header: PacketHeader { cid: 7, pn: 2 },
             frames: vec![Frame::Stream { stream_id: 1, offset: 2, data: Bytes::from_static(b"x") }],
         };
-        let (_, closed) =
+        let (_, closed, _) =
             h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(!closed);
 
@@ -1946,7 +2031,7 @@ mod tests {
                 data: Bytes::from_static(b"toolong"),
             }],
         };
-        let (saw_ooo, _) =
+        let (saw_ooo, _, _) =
             h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(!saw_ooo);
         assert_eq!(h.actor.reliability.pending_ack_count(), before);
@@ -1965,7 +2050,7 @@ mod tests {
             header: PacketHeader { cid: 7, pn: 5 },
             frames: vec![Frame::ConnectionClose { error_code: 0, reason: Bytes::new() }],
         };
-        let (saw_ooo, closed) =
+        let (saw_ooo, closed, _) =
             h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(closed);
         assert!(!saw_ooo);

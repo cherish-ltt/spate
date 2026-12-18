@@ -87,14 +87,14 @@ async fn main() -> std::io::Result<()> {
 
 | 场景 | 传输量 | 平均耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
 | :--- | :--- | :--- | :--- | :--- |
-| 无丢包基准 | 50 MiB | 42.70 ms | **1,170.94 MiB/s (`1.14 GiB/s`)** | ~9,823 Mbps |
-| `0.1%` 丢包 | 10 MiB | 8.93 ms | **1,119.44 MiB/s (`1.09 GiB/s`)** | ~9,391 Mbps |
-| `1%` 丢包 | 10 MiB | 9.12 ms | **1,097.11 MiB/s (`1.07 GiB/s`)** | ~9,203 Mbps |
-| `5%` 丢包 | 10 MiB | 9.96 ms | **1,004.40 MiB/s** | ~8,426 Mbps |
-| `10%` 丢包 | 10 MiB | 10.28 ms | **972.58 MiB/s** | ~8,159 Mbps |
-| `30%` 丢包 | 10 MiB | 11.35 ms | **880.84 MiB/s** | ~7,389 Mbps |
-| `50%` 丢包 | 5 MiB | 8.28 ms | **604.12 MiB/s** | ~5,068 Mbps |
-| `70%` 丢包 | 1 MiB | 8.23 ms | **121.55 MiB/s** | ~1,020 Mbps |
+| 无丢包基准 | 50 MiB | 37.56 ms | **1,331.20 MiB/s (`1.30 GiB/s`)** | ~11,167 Mbps |
+| `0.1%` 丢包 | 10 MiB | 8.42 ms | **1,187.12 MiB/s (`1.16 GiB/s`)** | ~9,958 Mbps |
+| `1%` 丢包 | 10 MiB | 8.37 ms | **1,195.01 MiB/s (`1.17 GiB/s`)** | ~10,024 Mbps |
+| `5%` 丢包 | 10 MiB | 8.78 ms | **1,138.38 MiB/s (`1.11 GiB/s`)** | ~9,549 Mbps |
+| `10%` 丢包 | 10 MiB | 9.32 ms | **1,073.36 MiB/s (`1.05 GiB/s`)** | ~9,004 Mbps |
+| `30%` 丢包 | 10 MiB | 10.33 ms | **968.40 MiB/s** | ~8,124 Mbps |
+| `50%` 丢包 | 5 MiB | 6.54 ms | **765.01 MiB/s** | ~6,417 Mbps |
+| `70%` 丢包 | 1 MiB | 3.88 ms | **257.46 MiB/s** | ~2,160 Mbps |
 
 ## 补充文档
 
@@ -102,6 +102,7 @@ async fn main() -> std::io::Result<()> {
 - [docs/architecture.md](docs/architecture.md) — 并发架构、可靠性状态机与连接迁移流程
 - [docs/production-guide.md](docs/production-guide.md) — 生产配置项、DoS 资源限额、监控指标与系统调优
 - [docs/benchmarks.md](docs/benchmarks.md) — 基准测试复现方法、全量实测数据与调优演进
+- [docs/update/v0.1.2026121809.md](docs/update/v0.1.2026121809.md) — 版本更新日志与发版说明（`v0.1.2026121809`）
 - [docs/update/v0.1.2026121723.md](docs/update/v0.1.2026121723.md) — 版本更新日志与发版说明（`v0.1.2026121723`）
 
 ## 贡献指南

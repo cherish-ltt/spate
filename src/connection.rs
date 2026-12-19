@@ -19,6 +19,7 @@ use crate::protocol::{
 use crate::stream::{Stream, StreamRecvBuffer, StreamWriteCmd};
 
 const MAX_ACK_PNS_PER_FRAME: usize = 128;
+const MAX_RETX_ALIASES: usize = 4096;
 const WRITE_CHANNEL_CAPACITY: usize = 8;
 const MAX_INFLIGHT_BYTES: usize = 512 * 1024;
 const PMTU_MAX_CANDIDATE: usize = MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19;
@@ -113,6 +114,7 @@ pub struct ReliabilityState {
     pto_backoff: u32,
     loss_ewma: u32,
     dup_group: HashMap<u64, u64>,
+    retx_aliases: HashMap<u64, (u64, Instant)>,
 }
 
 impl ReliabilityState {
@@ -292,18 +294,35 @@ impl ReliabilityState {
 
     #[inline]
     fn retire_acked_pn(&mut self, pn: u64) -> Option<Instant> {
-        let (sent_at, _) = self.inflight_packets.remove(&pn)?;
-        if !self.dup_group.is_empty()
-            && let Some(gid) = self.dup_group.remove(&pn)
-        {
-            self.dup_group.retain(|&sib, &mut g| {
-                if g == gid {
-                    self.inflight_packets.remove(&sib);
+        if let Some((sent_at, _)) = self.inflight_packets.remove(&pn) {
+            if !self.dup_group.is_empty()
+                && let Some(gid) = self.dup_group.remove(&pn)
+            {
+                self.dup_group.retain(|&sib, &mut g| {
+                    if g == gid {
+                        self.inflight_packets.remove(&sib);
+                    }
+                    g != gid
+                });
+                if !self.retx_aliases.is_empty() {
+                    self.retx_aliases.retain(|_, (g, _)| *g != gid);
                 }
-                g != gid
-            });
+            }
+            return Some(sent_at);
         }
-        Some(sent_at)
+        if let Some((gid, orig_sent_at)) = self.retx_aliases.remove(&pn) {
+            if !self.dup_group.is_empty() {
+                self.dup_group.retain(|&sib, &mut g| {
+                    if g == gid {
+                        self.inflight_packets.remove(&sib);
+                    }
+                    g != gid
+                });
+            }
+            self.retx_aliases.retain(|_, (g, _)| *g != gid);
+            return Some(orig_sent_at);
+        }
+        None
     }
 
     fn link_group_pair(&mut self, primary_pn: u64, dup_pn: u64) {
@@ -377,10 +396,10 @@ impl ReliabilityState {
 
     pub(crate) fn pto_timeout(&self, configured_rto: Duration) -> Duration {
         let Some(srtt) = self.srtt else {
+            let max_initial_pto = Duration::from_secs(5).max(configured_rto);
             return configured_rto
-                .min(Duration::from_millis(2))
                 .saturating_mul(1u32 << self.pto_backoff.min(4))
-                .min(configured_rto);
+                .min(max_initial_pto);
         };
         let base = srtt
             + self.rttvar.saturating_mul(4).max(Duration::from_micros(200))
@@ -390,8 +409,9 @@ impl ReliabilityState {
         } else {
             self.pto_backoff.min(if self.is_congested() { 6 } else { 1 })
         };
-        base.saturating_mul(1u32 << shift)
-            .clamp(Duration::from_micros(300).min(configured_rto), configured_rto)
+        let min_pto = Duration::from_micros(300).min(configured_rto);
+        let max_pto = configured_rto.max(base).min(Duration::from_secs(10).max(configured_rto));
+        base.saturating_mul(1u32 << shift).clamp(min_pto, max_pto)
     }
 
     fn collect_expired_retransmissions(
@@ -460,32 +480,31 @@ impl ReliabilityState {
         let mut seen_groups = Vec::new();
         let mut entered_recovery = false;
         for &old_pn in lost_pns {
-            let gid = self.dup_group.remove(&old_pn);
-            let Some((_, frames)) = self.inflight_packets.remove(&old_pn) else { continue };
-            if let Some(g) = gid {
-                if seen_groups.contains(&g) {
-                    continue;
-                }
-                seen_groups.push(g);
+            let Some((old_sent_at, frames)) = self.inflight_packets.remove(&old_pn) else {
+                continue;
+            };
+            let existing_gid = self.dup_group.remove(&old_pn);
+            let gid = existing_gid.unwrap_or(old_pn);
+            let has_stream = frames.iter().any(|f| matches!(f, Frame::Stream { .. }));
+            if has_stream && self.retx_aliases.len() < MAX_RETX_ALIASES {
+                self.retx_aliases.insert(old_pn, (gid, old_sent_at));
             }
+            if let Some(g) = existing_gid
+                && seen_groups.contains(&g)
+            {
+                continue;
+            }
+            seen_groups.push(gid);
             entered_recovery |= old_pn > self.recovery_end_pn;
             let stream_frames: Vec<Frame> =
                 frames.into_iter().filter(|f| matches!(f, Frame::Stream { .. })).collect();
             if stream_frames.is_empty() {
                 continue;
             }
-            let mut primary = 0;
-            for copy in 0..=extra {
+            for _copy in 0..=extra {
                 let new_pn = self.alloc_pn();
                 self.inflight_packets.insert(new_pn, (now, stream_frames.clone()));
-                if copy == 0 {
-                    primary = new_pn;
-                    if let Some(g) = gid {
-                        self.dup_group.insert(new_pn, g);
-                    }
-                } else {
-                    self.link_group_pair(primary, new_pn);
-                }
+                self.dup_group.insert(new_pn, gid);
                 packets.push(Packet {
                     header: PacketHeader { cid, pn: new_pn },
                     frames: stream_frames.clone(),
@@ -1750,7 +1769,7 @@ mod tests {
         assert_eq!(rel.inflight_len(), 0);
         assert_eq!(rel.srtt(), None);
         assert_eq!(rel.inflight_packets.first_key_value().map(|(_, (t, _))| *t), None);
-        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(2));
+        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(300));
         assert_eq!(rel.take_ack_frame_with_redundancy(16), None);
         assert_eq!(rel.take_ack_frame(0), None);
 
@@ -1774,7 +1793,7 @@ mod tests {
         assert_eq!(rel.effective_rto(Duration::from_millis(300)), Duration::from_millis(145));
         rel.srtt = None;
         rel.pto_backoff = 1;
-        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(4));
+        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(600));
     }
 
     #[test]
@@ -1850,6 +1869,38 @@ mod tests {
         assert_eq!(newly, 1);
         assert_eq!(grp.inflight_len(), 0);
         assert!(grp.dup_group.is_empty());
+        assert!(grp.retx_aliases.is_empty());
+    }
+
+    #[test]
+    fn reliability_late_ack_for_evicted_pn_retires_group_and_sets_srtt() {
+        let mut rel = ReliabilityState::new(16, 4, 32, None);
+        let t0 = Instant::now();
+        let pto = Duration::from_millis(50);
+
+        let p1 = rel.alloc_pn();
+        rel.on_packet_sent(
+            p1,
+            t0,
+            vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"wan") }],
+        );
+        // Two PTO retransmissions evict p1 and its first retry from inflight_packets.
+        let r1 = rel.collect_pto_retransmissions(7, t0 + pto, pto);
+        assert_eq!(r1.len(), 1);
+        let r2 = rel.collect_pto_retransmissions(7, t0 + pto * 2, pto);
+        assert_eq!(r2.len(), 2);
+        assert!(!rel.inflight_packets.contains_key(&p1));
+        assert!(rel.retx_aliases.contains_key(&p1));
+
+        // Late ACK arriving for the original p1 must retire active siblings and seed srtt.
+        let (retx_after, newly) =
+            rel.on_ack_inner(7, (p1, &[]), t0 + Duration::from_millis(150), true);
+        assert!(retx_after.is_empty());
+        assert_eq!(newly, 1);
+        assert_eq!(rel.inflight_len(), 0);
+        assert!(rel.dup_group.is_empty());
+        assert!(rel.retx_aliases.is_empty());
+        assert_eq!(rel.srtt(), Some(Duration::from_millis(150)));
     }
 
     #[test]

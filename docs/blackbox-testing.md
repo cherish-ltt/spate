@@ -1,6 +1,6 @@
 # 黑盒测试报告（`spate-udp` v0.1.2026122109 基线 + 未发布 issue #14/#15 流控与资源上限）
 
-本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次新增 `tests/blackbox_flow_control_test.rs`（6 个流控/资源上限测试），扩展 `tests/blackbox_rtt_test.rs` 至 5 个测试（含 10–700ms 流控窗口更新），并同步更新 `tests/blackbox_brutal_test.rs` 接收窗口场景与 `EndpointStats` 公开接口覆盖。
+本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次新增 `tests/blackbox_flow_control_test.rs`（8 个流控/资源上限测试），扩展 `tests/blackbox_rtt_test.rs` 至 5 个测试（含 10–700ms 流控窗口更新），并同步更新 `tests/blackbox_brutal_test.rs` 接收窗口场景与 `EndpointStats` 公开接口覆盖。
 
 ## 1. 测试概况
 
@@ -12,8 +12,8 @@
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`EndpointStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **137/137 通过**（`1 ignored`）；新增黑盒 60/60 通过（含流控 6/6、带 RTT 5/5、双栈 14/14、暴力 6/6）；Issue #1/#2/#11 回归 11/11 通过；限时压测 1/1 通过（历史实测，0 错误） |
-| 覆盖率 | 行 **97.10%**（5181 行中未覆盖 150 行）、区域 97.14%、函数 95.66%（`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80` 通过） |
+| 结果 | 默认套件 **139/139 通过**（`1 ignored`）；新增黑盒 62/62 通过（含流控 8/8、带 RTT 5/5、双栈 14/14、暴力 6/6）；Issue #1/#2/#11 回归 11/11 通过；限时压测 1/1 通过（历史实测，0 错误） |
+| 覆盖率 | 行 **97.18%**（5180 行中未覆盖 146 行）、区域 97.19%、函数 95.89%（`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80` 通过） |
 
 ## 2. 新增测试文件与运行命令
 
@@ -24,7 +24,7 @@
 | [`tests/blackbox_functional_test.rs`](../tests/blackbox_functional_test.rs) | 10 | 是 | 正常功能与状态流程（含自定义 `max_inflight_bytes` 小/大窗口传输） |
 | [`tests/blackbox_boundary_test.rs`](../tests/blackbox_boundary_test.rs) | 11 | 是 | 边界、畸形输入、协议编解码、乱序缓冲 |
 | [`tests/blackbox_concurrency_test.rs`](../tests/blackbox_concurrency_test.rs) | 6 | 是 | 并发竞争、丢包、连接限额 |
-| [`tests/blackbox_flow_control_test.rs`](../tests/blackbox_flow_control_test.rs) | 6 | 是 | Issue #14/#15：服务端不读内存有界并恢复读取完整；丢弃流释放额度并对端停发；多流独立阻塞；连接级总窗口约束全部流；发送缓冲预算 128 KiB 阻塞与 ACK 释放；accept 队列满拒绝新连接并恢复 |
+| [`tests/blackbox_flow_control_test.rs`](../tests/blackbox_flow_control_test.rs) | 8 | 是 | Issue #14/#15：服务端不读内存有界并恢复读取完整；丢弃流释放额度并对端停发；多流独立阻塞；连接级总窗口约束全部流；发送缓冲预算 128 KiB 阻塞与 ACK 释放；默认每流发送预算 512 KiB 阻塞与 ACK 释放；默认每连接发送预算 1 MiB 约束多流；accept 队列满拒绝新连接并恢复 |
 | [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 5 | 是 | 10/50/100/200/270/300/400/500/540/600/700ms RTT 延迟代理下的 3×1KB 回显与 128 KiB 传输延迟/完整性/重传检查；PMTU 预热后合并不超 MTU；200ms RTT 尾部丢包 Tail Loss Probe 恢复；10–700ms RTT 下 256 KiB 流控窗口更新传输 |
 | [`tests/blackbox_dualstack_test.rs`](../tests/blackbox_dualstack_test.rs) | 14 | 是 | Issue #7：IPv4+IPv6 双栈同端口/通配/显式端口/反向入参、跨 socket 共享限额与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、非法监听地址与冲突回滚、IPv4-mapped 规范化与 `AddrNotAvailable`、跨族 ping-pong 迁移 ingress socket、同 CID 双 socket 及 16 原始 socket 并发只 accept 一次、并发 close/循环重绑/Drop 释放 |
 | [`tests/blackbox_brutal_test.rs`](../tests/blackbox_brutal_test.rs) | 6 | 是 | 近期可靠性暴力场景：PMTU 探测全丢回退与普通帧不超 chunk_size；`max_inflight_bytes=1/256`；`rto=250ms` 初始 PTO；100ms RTT 连续 3 轮 Tail Loss Probe；延迟 ACK 旧 PN 回收与 RTT 采样；接收窗口内乱序可重组、超窗丢弃不回 ACK、读后 `MaxStreamData` 更新并恢复 |
@@ -34,7 +34,7 @@
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：59 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 6 flow-control + 5 RTT + 14 dualstack + 6 brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 3 doctest = 137 通过
+# 默认套件：59 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 8 flow-control + 5 RTT + 14 dualstack + 6 brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 3 doctest = 139 通过
 cargo test --workspace --all-features
 
 # 新增黑盒测试
@@ -77,7 +77,7 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 业务流程 | 双向半关闭、服务端发起流、close 通知、idle_timeout、迁移 + 统计 | — | PASS |
 | 并发及稳定性 | 6/6（另有双栈并发与多源同 CID 竞争 14/14） | 长时间稳定性（>100s） | PASS |
 | 双栈监听与跨族路由 | 14/14 | 同族多监听地址（设计不支持） | PASS |
-| 流控与资源上限 | 6/6 | 真实慢消费者跨主机场景 | PASS |
+| 流控与资源上限 | 8/8 | 真实慢消费者跨主机场景 | PASS |
 | 近期可靠性暴力场景 | 6/6 | 真实公网路径丢包/乱序 | PASS |
 | 缺陷回归（已修复） | 11/11（Issue #1 6 + #2 4 + #11 1） | — | PASS |
 | 性能及限时压力 | 1/1（7 阶段，100.12s，历史实测） | 多连接、跨主机 | PASS |

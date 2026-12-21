@@ -206,7 +206,7 @@ impl Default for EndpointConfig {
             max_concurrent_streams: 1_024,
             max_stream_recv_bytes: 4 * 1024 * 1024,
             max_conn_recv_bytes: 16 * 1024 * 1024,
-            max_send_buffer_bytes: 4 * 1024 * 1024,
+            max_send_buffer_bytes: 1024 * 1024,
             max_accept_backlog: 1_024,
             idle_timeout: Some(Duration::from_secs(30)),
             log_migrations: true,
@@ -958,7 +958,7 @@ mod tests {
         assert_eq!(defaults.max_connections, 1_024);
         assert_eq!(defaults.max_stream_recv_bytes, 4 * 1024 * 1024);
         assert_eq!(defaults.max_conn_recv_bytes, 16 * 1024 * 1024);
-        assert_eq!(defaults.max_send_buffer_bytes, 4 * 1024 * 1024);
+        assert_eq!(defaults.max_send_buffer_bytes, 1024 * 1024);
         assert_eq!(defaults.max_accept_backlog, 1_024);
         let invalid_cases = [
             EndpointConfig { max_chunk_size: 0, ..EndpointConfig::default() },

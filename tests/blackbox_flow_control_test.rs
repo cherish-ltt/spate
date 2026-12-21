@@ -434,6 +434,133 @@ async fn flow_control_send_buffer_budget_blocks_and_releases_on_ack() {
 }
 
 #[tokio::test]
+async fn flow_control_default_send_budget_blocks_and_releases_on_ack() {
+    let raw = UdpSocket::bind("127.0.0.1:0").await.expect("raw bind");
+    let raw_addr = raw.local_addr().expect("raw addr");
+    let client =
+        Endpoint::bind_with_config("127.0.0.1:0", quiet_config()).await.expect("bind client");
+    let cid = 0xFC08_u64;
+    let payload = common::make_payload(0xFC08, 768 * 1024);
+    let expected = payload.clone();
+    let conn = client.connect(raw_addr, cid).await.expect("connect");
+    let obs = conn.clone();
+    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut write_task = tokio::spawn(async move {
+        stream.write_all(&payload).await?;
+        stream.finish().await?;
+        conn.flush().await
+    });
+
+    let mut buf = vec![0u8; 65536];
+    let mut received = vec![0u8; expected.len()];
+    let mut seen = vec![false; expected.len()];
+    let mut filled = 0usize;
+    let mut saw_fin = false;
+    let mut pending_pns = Vec::new();
+    let mut raw_pn = 1u64;
+    let mut client_addr = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while client_addr.is_none() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (n, src) = timeout(remaining, raw.recv_from(&mut buf))
+            .await
+            .expect("timed out waiting for client control frame")
+            .expect("raw recv");
+        let pkt = Packet::decode(&buf[..n]).expect("decode client packet");
+        if !pkt.frames.is_empty() {
+            client_addr = Some(src);
+            pending_pns.push(pkt.header.pn);
+            record_stream_frames(&pkt, &mut received, &mut seen, &mut filled, &mut saw_fin);
+        }
+    }
+    let client_addr = client_addr.unwrap();
+    for frame in [
+        Frame::MaxStreamData { stream_id: 1, max_offset: 1024 * 1024 },
+        Frame::MaxData { max_offset: 1024 * 1024 },
+    ] {
+        let pkt = Packet { header: PacketHeader { cid, pn: raw_pn }, frames: vec![frame] };
+        raw_pn += 1;
+        raw.send_to(&encode_packet(&pkt), client_addr).await.expect("send credit");
+    }
+
+    wait_until(
+        || obs.stats().send_buffered_bytes >= 512 * 1024,
+        "default stream send budget to fill",
+    )
+    .await;
+    assert_eq!(obs.stats().send_buffered_bytes, 512 * 1024);
+    assert!(!write_task.is_finished(), "write must block while stream send budget is exhausted");
+
+    loop {
+        tokio::select! {
+            recv = raw.recv_from(&mut buf) => {
+                let (n, src) = recv.expect("raw recv");
+                assert_eq!(src, client_addr);
+                let pkt = Packet::decode(&buf[..n]).expect("decode client packet");
+                pending_pns.push(pkt.header.pn);
+                record_stream_frames(&pkt, &mut received, &mut seen, &mut filled, &mut saw_fin);
+                if !pending_pns.is_empty() {
+                    let largest = *pending_pns.iter().max().expect("pending pn");
+                    let ack = Packet {
+                        header: PacketHeader { cid, pn: raw_pn },
+                        frames: vec![Frame::Ack {
+                            largest_acked: largest,
+                            acked_pns: std::mem::take(&mut pending_pns),
+                        }],
+                    };
+                    raw_pn += 1;
+                    raw.send_to(&encode_packet(&ack), client_addr).await.expect("send raw ack");
+                }
+            }
+            res = &mut write_task => {
+                res.expect("write task panicked").expect("write/flush");
+                break;
+            }
+        }
+    }
+    assert!(saw_fin, "client FIN was not received");
+    assert_eq!(filled, expected.len());
+    assert_eq!(received, expected);
+    assert_eq!(obs.stats().send_buffered_bytes, 0);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn flow_control_default_conn_budget_bounds_multiple_streams() {
+    let raw = UdpSocket::bind("127.0.0.1:0").await.expect("raw bind");
+    let raw_addr = raw.local_addr().expect("raw addr");
+    let client =
+        Endpoint::bind_with_config("127.0.0.1:0", quiet_config()).await.expect("bind client");
+    let conn = client.connect(raw_addr, 0xFC09).await.expect("connect");
+    let obs = conn.clone();
+    let payload = common::make_payload(0xFC09, 768 * 1024);
+    let mut tasks = Vec::new();
+    for stream_id in 1..=3u64 {
+        let mut stream = conn.open_stream(stream_id).await.expect("open stream");
+        let data = payload.clone();
+        tasks.push(tokio::spawn(async move {
+            let _ = stream.write_all(&data).await;
+        }));
+    }
+    wait_until(
+        || obs.stats().send_buffered_bytes >= 1024 * 1024,
+        "default connection send budget to fill",
+    )
+    .await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(obs.stats().send_buffered_bytes, 1024 * 1024);
+    for task in &tasks {
+        assert!(!task.is_finished(), "writes must block while connection send budget is exhausted");
+    }
+    for task in tasks {
+        task.abort();
+    }
+    client.close().await;
+}
+
+#[tokio::test]
 async fn flow_control_accept_backlog_limits_and_recovers() {
     let server_cfg = EndpointConfig { max_accept_backlog: 2, max_connections: 8, ..quiet_config() };
     let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg).await.expect("bind server");

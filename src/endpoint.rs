@@ -639,9 +639,7 @@ impl DemuxRouter {
                 let tx = tx.clone();
                 self.flush();
                 let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
-                let mut batch = Vec::with_capacity(DEMUX_PKT_BATCH_SIZE);
-                batch.push(entry);
-                self.pending = Some((cid, tx, batch));
+                self.pending = Some((cid, tx, vec![entry]));
                 return false;
             }
             self.routes.remove(&cid);

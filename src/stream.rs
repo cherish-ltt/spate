@@ -197,7 +197,7 @@ impl ByteBudget {
 ///
 /// The buffer stores transport byte ranges only; application message boundaries are not
 /// preserved and contiguous ranges may be yielded as separate chunks.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct StreamRecvBuffer {
     next_offset: u64,
     ooo_buffer: BTreeMap<u64, Bytes>,
@@ -206,22 +206,10 @@ pub struct StreamRecvBuffer {
     fin_offset: Option<u64>,
 }
 
-impl Default for StreamRecvBuffer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl StreamRecvBuffer {
     /// Creates an empty receive buffer starting at offset 0.
     pub fn new() -> Self {
-        Self {
-            next_offset: 0,
-            ooo_buffer: BTreeMap::new(),
-            ooo_bytes: 0,
-            ready: VecDeque::new(),
-            fin_offset: None,
-        }
+        Self::default()
     }
 
     pub fn ooo_bytes(&self) -> usize {
@@ -604,15 +592,10 @@ impl AsyncWrite for Stream {
                 StreamWriteCmd::Data { stream_id, data: slab.split().freeze() }
             });
             match res {
-                Poll::Ready(Ok(())) => {
+                Poll::Ready(res) => {
                     self.budget_acquired = false;
                     self.budgeted_len = 0;
-                    return Poll::Ready(Ok(chunk_len));
-                },
-                Poll::Ready(Err(err)) => {
-                    self.budget_acquired = false;
-                    self.budgeted_len = 0;
-                    return Poll::Ready(Err(err));
+                    return Poll::Ready(res.map(|()| chunk_len));
                 },
                 Poll::Pending => return Poll::Pending,
             }

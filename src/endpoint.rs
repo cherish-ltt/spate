@@ -39,42 +39,23 @@ pub trait IntoBindAddrs {
     fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>>;
 }
 
-impl IntoBindAddrs for SocketAddr {
-    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        Ok(vec![self])
-    }
+macro_rules! bind_addrs_via {
+    ($($ty:ty),+ => |$x:ident| $body:expr) => {
+        $(
+            impl IntoBindAddrs for $ty {
+                fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+                    let $x = self;
+                    $body
+                }
+            }
+        )+
+    };
 }
 
-impl IntoBindAddrs for SocketAddrV4 {
-    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        Ok(vec![SocketAddr::V4(self)])
-    }
-}
-
-impl IntoBindAddrs for SocketAddrV6 {
-    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        Ok(vec![SocketAddr::V6(self)])
-    }
-}
-
-impl IntoBindAddrs for (IpAddr, u16) {
-    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        Ok(vec![SocketAddr::new(self.0, self.1)])
-    }
-}
-
-impl IntoBindAddrs for (Ipv4Addr, u16) {
-    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        Ok(vec![SocketAddr::new(IpAddr::V4(self.0), self.1)])
-    }
-}
-
-impl IntoBindAddrs for (Ipv6Addr, u16) {
-    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        Ok(vec![SocketAddr::new(IpAddr::V6(self.0), self.1)])
-    }
-}
-
+bind_addrs_via!(SocketAddr => |a| Ok(vec![a]));
+bind_addrs_via!(SocketAddrV4, SocketAddrV6 => |a| Ok(vec![SocketAddr::from(a)]));
+bind_addrs_via!((IpAddr, u16) => |a| Ok(vec![SocketAddr::new(a.0, a.1)]));
+bind_addrs_via!((Ipv4Addr, u16), (Ipv6Addr, u16) => |a| Ok(vec![SocketAddr::new(a.0.into(), a.1)]));
 impl IntoBindAddrs for (&str, u16) {
     fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
         let ip = self.0.parse::<IpAddr>().map_err(|_| invalid_listen_addr(self.0))?;
@@ -87,11 +68,9 @@ impl IntoBindAddrs for (String, u16) {
         (self.0.as_str(), self.1).into_bind_addrs()
     }
 }
-
 impl IntoBindAddrs for &str {
     fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        let addr = self.parse::<SocketAddr>().map_err(|_| invalid_listen_addr(self))?;
-        Ok(vec![addr])
+        self.parse::<SocketAddr>().map(|addr| vec![addr]).map_err(|_| invalid_listen_addr(self))
     }
 }
 
@@ -121,13 +100,9 @@ impl<T: IntoBindAddrs + Clone> IntoBindAddrs for &[T] {
     }
 }
 
-impl<T: IntoBindAddrs, const N: usize> IntoBindAddrs for [T; N] {
+impl<T: IntoBindAddrs + Clone, const N: usize> IntoBindAddrs for [T; N] {
     fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        let mut addrs = Vec::new();
-        for item in self {
-            addrs.extend(item.into_bind_addrs()?);
-        }
-        Ok(addrs)
+        self.as_slice().into_bind_addrs()
     }
 }
 
@@ -504,69 +479,54 @@ fn bind_listen_sockets_with<F>(
 where
     F: FnMut(SocketAddr) -> io::Result<UdpSocket>,
 {
-    match (v4, v6) {
-        (None, None) => Err(invalid_input("at least one listen address is required")),
-        (Some(addr), None) => Ok(vec![(Arc::new(bind(addr)?), false)]),
-        (None, Some(addr)) => Ok(vec![(Arc::new(bind(addr)?), true)]),
-        (Some(v4_addr), Some(v6_addr)) => {
-            let v4_zero = v4_addr.port() == 0;
-            let v6_zero = v6_addr.port() == 0;
-            if v4_zero && v6_zero {
-                let mut last_err = None;
-                for _ in 0..DUAL_STACK_ZERO_PORT_ATTEMPTS {
-                    let s4 = bind(v4_addr)?;
-                    let port = s4.local_addr()?.port();
-                    let mut addr6 = v6_addr;
-                    addr6.set_port(port);
-                    match bind(addr6) {
-                        Ok(s6) => return Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)]),
-                        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-                            drop(s4);
-                            last_err = Some(e);
-                        },
-                        Err(e) => {
-                            drop(s4);
-                            return Err(e);
-                        },
-                    }
-                }
-                Err(last_err.expect("at least one bind attempt"))
-            } else if v4_zero {
-                let s6 = bind(v6_addr)?;
-                let port = s6.local_addr()?.port();
-                let mut addr4 = v4_addr;
-                addr4.set_port(port);
-                match bind(addr4) {
-                    Ok(s4) => Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)]),
-                    Err(e) => {
-                        drop(s6);
-                        Err(e)
-                    },
-                }
-            } else if v6_zero {
-                let s4 = bind(v4_addr)?;
-                let port = s4.local_addr()?.port();
-                let mut addr6 = v6_addr;
-                addr6.set_port(port);
-                match bind(addr6) {
-                    Ok(s6) => Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)]),
-                    Err(e) => {
-                        drop(s4);
-                        Err(e)
-                    },
-                }
-            } else {
-                let s4 = bind(v4_addr)?;
-                match bind(v6_addr) {
-                    Ok(s6) => Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)]),
-                    Err(e) => {
-                        drop(s4);
-                        Err(e)
-                    },
-                }
+    let (v4_addr, v6_addr) = match (v4, v6) {
+        (None, None) => return Err(invalid_input("at least one listen address is required")),
+        (Some(a), None) => return Ok(vec![(Arc::new(bind(a)?), false)]),
+        (None, Some(a)) => return Ok(vec![(Arc::new(bind(a)?), true)]),
+        (Some(a4), Some(a6)) => (a4, a6),
+    };
+    let (v4_zero, v6_zero) = (v4_addr.port() == 0, v6_addr.port() == 0);
+    if v4_zero && v6_zero {
+        let mut last_err = None;
+        for _ in 0..DUAL_STACK_ZERO_PORT_ATTEMPTS {
+            let s4 = bind(v4_addr)?;
+            let mut addr6 = v6_addr;
+            addr6.set_port(s4.local_addr()?.port());
+            match bind(addr6) {
+                Ok(s6) => return Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)]),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    drop(s4);
+                    last_err = Some(e);
+                },
+                Err(e) => {
+                    drop(s4);
+                    return Err(e);
+                },
             }
-        },
+        }
+        return Err(last_err.expect("at least one bind attempt"));
     }
+    let (s4, s6) = if v4_zero {
+        let s6 = bind(v6_addr)?;
+        let mut addr4 = v4_addr;
+        addr4.set_port(s6.local_addr()?.port());
+        (bind(addr4)?, s6)
+    } else if v6_zero {
+        let s4 = bind(v4_addr)?;
+        let mut addr6 = v6_addr;
+        addr6.set_port(s4.local_addr()?.port());
+        (s4, bind(addr6)?)
+    } else {
+        let s4 = bind(v4_addr)?;
+        match bind(v6_addr) {
+            Ok(s6) => (s4, s6),
+            Err(e) => {
+                drop(s4);
+                return Err(e);
+            },
+        }
+    };
+    Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)])
 }
 
 struct DemuxPacket {

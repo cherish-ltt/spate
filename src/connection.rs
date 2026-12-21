@@ -38,6 +38,12 @@ const PMTU_WARMUP_ACKS: u64 = 2;
 const PMTU_MAX_PROBE_ATTEMPTS: u8 = 8;
 const PMTU_PROBE_BACKOFF_MAX_SHIFT: u32 = 4;
 
+fn insert_sorted(values: &mut Vec<u64>, value: u64) {
+    if let Err(pos) = values.binary_search(&value) {
+        values.insert(pos, value);
+    }
+}
+
 fn broken_pipe(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, msg)
 }
@@ -120,9 +126,8 @@ impl PmtuState {
 pub struct ReliabilityState {
     next_pn: u64,
     pub inflight_packets: BTreeMap<u64, (Instant, Vec<Frame>)>,
-    pending_mask: u128,
-    received_mask: u128,
-    pending_overflow: BTreeSet<u64>,
+    pending_acks: Vec<u64>,
+    received_recent: Vec<u64>,
     largest_received_pn: u64,
     largest_acked_pn: u64,
     recovery_end_pn: u64,
@@ -180,10 +185,10 @@ impl ReliabilityState {
         self.inflight_packets.len() < self.cwnd
     }
     pub fn has_pending_acks(&self) -> bool {
-        self.pending_mask != 0 || !self.pending_overflow.is_empty()
+        !self.pending_acks.is_empty()
     }
     pub fn pending_ack_count(&self) -> usize {
-        self.pending_mask.count_ones() as usize + self.pending_overflow.len()
+        self.pending_acks.len()
     }
     pub fn srtt(&self) -> Option<Duration> {
         self.srtt
@@ -221,34 +226,12 @@ impl ReliabilityState {
     pub fn on_ack_eliciting_received(&mut self, pn: u64) -> bool {
         let ooo =
             if self.largest_received_pn == 0 { pn > 1 } else { pn != self.largest_received_pn + 1 };
-        if pn > self.largest_received_pn {
-            let shift = pn - self.largest_received_pn;
-            let mut spilled = if shift >= 128 {
-                self.pending_mask
-            } else {
-                self.pending_mask >> (128 - shift as u32)
-            };
-            let offset = 128u64.saturating_sub(shift);
-            while spilled != 0 {
-                if let Some(old) =
-                    self.largest_received_pn.checked_sub(offset + spilled.trailing_zeros() as u64)
-                {
-                    self.pending_overflow.insert(old);
-                }
-                spilled &= spilled - 1;
-            }
-            let adv = |m: u128| if shift >= 128 { 1 } else { (m << shift as u32) | 1 };
-            self.pending_mask = adv(self.pending_mask);
-            self.received_mask = adv(self.received_mask);
-            self.largest_received_pn = pn;
-        } else {
-            let diff = self.largest_received_pn - pn;
-            if diff < 128 {
-                self.pending_mask |= 1u128 << diff;
-                self.received_mask |= 1u128 << diff;
-            } else {
-                self.pending_overflow.insert(pn);
-            }
+        self.largest_received_pn = self.largest_received_pn.max(pn);
+        insert_sorted(&mut self.pending_acks, pn);
+        insert_sorted(&mut self.received_recent, pn);
+        let cutoff = self.largest_received_pn.saturating_sub(127);
+        while self.received_recent.first().is_some_and(|&old| old < cutoff) {
+            self.received_recent.remove(0);
         }
         ooo
     }
@@ -284,48 +267,44 @@ impl ReliabilityState {
         out: &mut Vec<u64>,
     ) -> Option<u64> {
         out.clear();
-        if !self.has_pending_acks() || max_pns == 0 {
+        if max_pns == 0 || self.pending_acks.is_empty() {
             return None;
         }
         let largest = self.largest_received_pn;
-        let drain = |mask: &mut u128, out: &mut Vec<u64>, limit: usize| {
-            let mut inc = 0u128;
-            while out.len() < limit && *mask != 0 {
-                let k = mask.trailing_zeros();
-                *mask &= *mask - 1;
-                inc |= 1u128 << k;
-                if let Some(pn) = largest.checked_sub(k as u64) {
+        for _ in 0..max_pns.min(self.pending_acks.len()) {
+            if let Some(pn) = self.pending_acks.pop() {
+                out.push(pn);
+            }
+        }
+        out.reverse();
+        if redundant && out.len() < max_pns.min(16) && self.pending_acks.is_empty() {
+            let limit = max_pns.min(16);
+            for &pn in self.received_recent.iter().rev() {
+                if out.len() >= limit {
+                    break;
+                }
+                if !out.contains(&pn) {
                     out.push(pn);
                 }
             }
-            inc
-        };
-        let included_mask = drain(&mut self.pending_mask, out, max_pns);
-        while out.len() < max_pns
-            && let Some(pn) = self.pending_overflow.pop_last()
-        {
-            out.push(pn);
-        }
-        out.reverse();
-        if redundant && out.len() < max_pns.min(16) && !self.has_pending_acks() {
-            let mut extra = self.received_mask & !included_mask;
-            drain(&mut extra, out, max_pns.min(16));
             out.sort_unstable();
         }
         Some(largest)
     }
 
-    /// Drains up to `max_pns` packet numbers into a [`Frame::Ack`], or returns `None` if empty.
-    pub fn take_ack_frame(&mut self, max_pns: usize) -> Option<Frame> {
+    fn take_ack_frame_inner(&mut self, max_pns: usize, redundant: bool) -> Option<Frame> {
         let mut acked_pns = Vec::new();
-        self.take_ack_pns(max_pns, false, &mut acked_pns)
+        self.take_ack_pns(max_pns, redundant, &mut acked_pns)
             .map(|largest_acked| Frame::Ack { largest_acked, acked_pns })
     }
 
+    /// Drains up to `max_pns` packet numbers into a [`Frame::Ack`], or returns `None` if empty.
+    pub fn take_ack_frame(&mut self, max_pns: usize) -> Option<Frame> {
+        self.take_ack_frame_inner(max_pns, false)
+    }
+
     pub(crate) fn take_ack_frame_with_redundancy(&mut self, max_pns: usize) -> Option<Frame> {
-        let mut acked_pns = Vec::new();
-        self.take_ack_pns(max_pns, true, &mut acked_pns)
-            .map(|largest_acked| Frame::Ack { largest_acked, acked_pns })
+        self.take_ack_frame_inner(max_pns, true)
     }
 
     /// Processes an incoming `Ack` frame, retires acknowledged packets, grows `cwnd`,
@@ -1004,6 +983,35 @@ pub(crate) fn spawn_connection(
     }
 }
 
+fn sync_activity_side(
+    active: &mut bool,
+    idle_at: &mut Option<Instant>,
+    now_active: bool,
+    now: Instant,
+) -> i8 {
+    if now_active {
+        *idle_at = None;
+        if !*active {
+            *active = true;
+            return 1;
+        }
+        0
+    } else if *active {
+        match *idle_at {
+            None => *idle_at = Some(now + BUDGET_IDLE_COALESCE),
+            Some(at) if now >= at => {
+                *idle_at = None;
+                *active = false;
+                return -1;
+            },
+            Some(_) => {},
+        }
+        0
+    } else {
+        0
+    }
+}
+
 struct ConnectionActor {
     cid: u64,
     socket: Arc<UdpSocket>,
@@ -1096,14 +1104,6 @@ impl ConnectionActor {
         }
     }
 
-    fn send_conn_limit_lower(&self) -> usize {
-        SEND_CONN_FLOOR.min(self.config.max_send_buffer_bytes).max(1)
-    }
-
-    fn recv_conn_limit_lower(&self) -> u64 {
-        RECV_CONN_FLOOR.min(self.config.max_conn_recv_bytes).max(1) as u64
-    }
-
     fn recv_stream_window(&self, active_streams: usize) -> u64 {
         let floor = (RECV_STREAM_FLOOR as u64).min(self.recv_conn_window.max(1));
         let share = self.recv_conn_window / (active_streams.max(1) as u64);
@@ -1185,6 +1185,12 @@ impl ConnectionActor {
                 return Some(Frame::MaxData { max_offset: limit });
             }
             return None;
+        }
+    }
+
+    async fn flush_control_if_needed(&mut self, now: Instant) {
+        if self.has_pending_control() {
+            self.flush_control_frames(now).await;
         }
     }
 
@@ -1369,24 +1375,29 @@ impl ConnectionActor {
         remaining
     }
 
+    fn unblock_stream(&mut self, stream_id: u64) {
+        let Some(state) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        state.peer_blocked = false;
+        self.blocked_send_streams.remove(&stream_id);
+        if !state.in_ready_queue && (!state.send_queue.is_empty() || state.fin_queued) {
+            state.in_ready_queue = true;
+            self.ready_send_streams.push_back(stream_id);
+        }
+    }
+
     fn handle_max_stream_data(&mut self, stream_id: u64, max_offset: u64) {
-        let increased = self
-            .streams
-            .get(&stream_id)
-            .is_some_and(|state| max_offset > state.peer_max_stream_data);
-        if !increased {
+        let Some(state) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        if max_offset <= state.peer_max_stream_data {
             return;
         }
-        if let Some(state) = self.streams.get_mut(&stream_id) {
-            state.peer_max_stream_data = max_offset;
-            if state.peer_blocked {
-                state.peer_blocked = false;
-                self.blocked_send_streams.remove(&stream_id);
-                if !state.in_ready_queue && (!state.send_queue.is_empty() || state.fin_queued) {
-                    state.in_ready_queue = true;
-                    self.ready_send_streams.push_back(stream_id);
-                }
-            }
+        state.peer_max_stream_data = max_offset;
+        let was_blocked = state.peer_blocked;
+        if was_blocked {
+            self.unblock_stream(stream_id);
         }
         self.reset_flow_probe();
     }
@@ -1396,22 +1407,20 @@ impl ConnectionActor {
             return;
         }
         self.peer_max_data = max_offset;
-        let blocked: Vec<u64> = self.blocked_send_streams.iter().copied().collect();
-        for stream_id in blocked {
-            let Some(state) = self.streams.get_mut(&stream_id) else {
+        let mut blocked = std::mem::take(&mut self.flow_scratch);
+        blocked.clear();
+        blocked.extend(self.blocked_send_streams.iter().copied());
+        for &stream_id in &blocked {
+            let Some(state) = self.streams.get(&stream_id) else {
                 self.blocked_send_streams.remove(&stream_id);
                 continue;
             };
-            let stream_avail = state.peer_max_stream_data.saturating_sub(state.send_offset);
-            if stream_avail > 0 {
-                state.peer_blocked = false;
-                self.blocked_send_streams.remove(&stream_id);
-                if !state.in_ready_queue && (!state.send_queue.is_empty() || state.fin_queued) {
-                    state.in_ready_queue = true;
-                    self.ready_send_streams.push_back(stream_id);
-                }
+            if state.peer_max_stream_data.saturating_sub(state.send_offset) > 0 {
+                self.unblock_stream(stream_id);
             }
         }
+        blocked.clear();
+        self.flow_scratch = blocked;
         self.reset_flow_probe();
     }
 
@@ -1426,7 +1435,6 @@ impl ConnectionActor {
         state.stopped_flag.store(true, Ordering::Release);
         state.send_queue.clear();
         state.queued_bytes = 0;
-        state.in_ready_queue = false;
         state.peer_blocked = false;
         state.fin_queued = false;
         state.fin_sent = true;
@@ -1452,13 +1460,15 @@ impl ConnectionActor {
             .min(FLOW_PROBE_MAX_BACKOFF)
     }
 
+    fn clear_flow_probe(&mut self) {
+        self.flow_probe_at = None;
+        self.flow_probe_backoff = Duration::ZERO;
+    }
+
     fn arm_flow_probe(&mut self, now: Instant) {
         if self.blocked_send_streams.is_empty() {
-            self.flow_probe_at = None;
-            self.flow_probe_backoff = Duration::ZERO;
-            return;
-        }
-        if self.flow_probe_at.is_none() {
+            self.clear_flow_probe();
+        } else if self.flow_probe_at.is_none() {
             let initial = self.flow_probe_interval();
             self.flow_probe_backoff = initial;
             self.flow_probe_at = Some(now + initial);
@@ -1467,8 +1477,7 @@ impl ConnectionActor {
 
     fn reset_flow_probe(&mut self) {
         if self.blocked_send_streams.is_empty() {
-            self.flow_probe_at = None;
-            self.flow_probe_backoff = Duration::ZERO;
+            self.clear_flow_probe();
         } else {
             let initial = self.flow_probe_interval();
             self.flow_probe_backoff = initial;
@@ -1478,15 +1487,13 @@ impl ConnectionActor {
 
     fn maybe_disarm_flow_probe(&mut self) {
         if self.blocked_send_streams.is_empty() {
-            self.flow_probe_at = None;
-            self.flow_probe_backoff = Duration::ZERO;
+            self.clear_flow_probe();
         }
     }
 
     async fn send_flow_probe(&mut self, now: Instant) {
         let Some(stream_id) = self.blocked_send_streams.iter().next().copied() else {
-            self.flow_probe_at = None;
-            self.flow_probe_backoff = Duration::ZERO;
+            self.clear_flow_probe();
             return;
         };
         let mut frames = self.reliability.frame_vec();
@@ -1538,9 +1545,7 @@ impl ConnectionActor {
             *ack_timer_armed = false;
         }
         eof_streams.into_iter().for_each(|sid| self.retire_if_done(sid));
-        if self.has_pending_control() {
-            self.flush_control_frames(now).await;
-        }
+        self.flush_control_if_needed(now).await;
         self.sync_flow_metrics();
         self.sync_reliability_metrics();
         self.maybe_notify_flush_waiters();
@@ -1578,6 +1583,24 @@ impl ConnectionActor {
         false
     }
 
+    fn drain_write_cmds(&mut self) {
+        while let Ok(write_cmd) = self.write_rx.try_recv() {
+            self.enqueue_write_cmd(write_cmd);
+        }
+    }
+
+    fn process_stream_signals(&mut self) -> bool {
+        let credits = self.credits_dirty.swap(false, Ordering::AcqRel);
+        if credits {
+            self.process_stream_credits();
+        }
+        let dropped = self.dropped_dirty.swap(false, Ordering::AcqRel);
+        if dropped {
+            self.process_dropped_streams();
+        }
+        credits || dropped
+    }
+
     async fn run(mut self) {
         let ack_delay = self.config.ack_delay;
         let ack_timer = time::sleep(ack_delay);
@@ -1594,21 +1617,9 @@ impl ConnectionActor {
                     return;
                 }
             }
-            while let Ok(write_cmd) = self.write_rx.try_recv() {
-                self.enqueue_write_cmd(write_cmd);
-            }
-            if self.credits_dirty.swap(false, Ordering::AcqRel) {
-                self.process_stream_credits();
-                if self.has_pending_control() {
-                    self.flush_control_frames(Instant::now()).await;
-                }
-                self.sync_flow_metrics();
-            }
-            if self.dropped_dirty.swap(false, Ordering::AcqRel) {
-                self.process_dropped_streams();
-                if self.has_pending_control() {
-                    self.flush_control_frames(Instant::now()).await;
-                }
+            self.drain_write_cmds();
+            if self.process_stream_signals() {
+                self.flush_control_if_needed(Instant::now()).await;
                 self.sync_flow_metrics();
             }
             if !self.ready_send_streams.is_empty() && self.can_send_more() {
@@ -1617,9 +1628,7 @@ impl ConnectionActor {
                 self.maybe_notify_flush_waiters();
             }
             self.maybe_sync_budget_activity();
-            if self.has_pending_control() {
-                self.flush_control_frames(Instant::now()).await;
-            }
+            self.flush_control_if_needed(Instant::now()).await;
             self.arm_flow_probe(Instant::now());
 
             ack_timer_armed &= self.reliability.has_pending_acks();
@@ -1645,7 +1654,8 @@ impl ConnectionActor {
                 .chain(tlp_deadline)
                 .chain(self.config.idle_timeout.map(|t| self.last_activity + t))
                 .chain(self.flow_probe_at)
-                .chain(self.budget_idle_deadline())
+                .chain(self.send_idle_at)
+                .chain(self.recv_idle_at)
                 .min();
             if let Some(d) = next_deadline
                 && armed_loss_deadline
@@ -1696,30 +1706,20 @@ impl ConnectionActor {
                 }
                 Some(write_cmd) = self.write_rx.recv() => {
                     self.enqueue_write_cmd(write_cmd);
-                    while let Ok(cmd) = self.write_rx.try_recv() {
-                        self.enqueue_write_cmd(cmd);
-                    }
+                    self.drain_write_cmds();
                 }
                 changed = budget_rx.changed() => {
                     if changed.is_ok() {
                         self.apply_budget_snapshot();
-                        if self.has_pending_control() {
-                            self.flush_control_frames(Instant::now()).await;
-                        }
+                        self.flush_control_if_needed(Instant::now()).await;
                     }
                 }
                 _ = &mut notified => {
-                    while let Ok(write_cmd) = self.write_rx.try_recv() {
-                        self.enqueue_write_cmd(write_cmd);
+                    self.drain_write_cmds();
+                    if self.process_stream_signals() {
+                        self.flush_control_if_needed(Instant::now()).await;
+                        self.sync_flow_metrics();
                     }
-                    self.process_stream_credits();
-                    if self.dropped_dirty.swap(false, Ordering::AcqRel) {
-                        self.process_dropped_streams();
-                    }
-                    if self.has_pending_control() {
-                        self.flush_control_frames(Instant::now()).await;
-                    }
-                    self.sync_flow_metrics();
                 }
                 _ = tokio::task::yield_now(), if !self.ready_send_streams.is_empty() && self.can_send_more() => {}
             }
@@ -1811,7 +1811,7 @@ impl ConnectionActor {
     fn apply_budget_snapshot(&mut self) {
         let snapshot = self.budget_pool.snapshot();
         let cap_send = self.config.max_send_buffer_bytes;
-        let send_lower = self.send_conn_limit_lower();
+        let send_lower = SEND_CONN_FLOOR.min(cap_send).max(1);
         let send_limit = if self.send_active {
             let share = snapshot.send_pool / snapshot.send_active_conns.max(1);
             share.clamp(send_lower, cap_send.max(send_lower))
@@ -1820,7 +1820,7 @@ impl ConnectionActor {
         };
         self.send_budget_conn.set_limit(send_limit);
         let cap_recv = self.config.max_conn_recv_bytes;
-        let recv_lower = self.recv_conn_limit_lower();
+        let recv_lower = RECV_CONN_FLOOR.min(cap_recv).max(1) as u64;
         let recv_window = if self.recv_active {
             let share = snapshot.recv_pool / snapshot.recv_active_conns.max(1);
             share.clamp(recv_lower as usize, cap_recv.max(recv_lower as usize)) as u64
@@ -1835,49 +1835,14 @@ impl ConnectionActor {
         }
     }
 
-    fn budget_idle_deadline(&self) -> Option<Instant> {
-        self.send_idle_at.into_iter().chain(self.recv_idle_at).min()
-    }
-
     fn maybe_sync_budget_activity(&mut self) {
         let now = Instant::now();
         let send_now = !self.send_budget_conn.is_closed() && self.send_budget_conn.used() > 0;
         let recv_now = self.conn_unread_bytes > 0;
-        let (mut send_delta, mut recv_delta) = (0i8, 0i8);
-        if send_now {
-            self.send_idle_at = None;
-            if !self.send_active {
-                self.send_active = true;
-                send_delta = 1;
-            }
-        } else if self.send_active {
-            match self.send_idle_at {
-                None => self.send_idle_at = Some(now + BUDGET_IDLE_COALESCE),
-                Some(at) if now >= at => {
-                    self.send_idle_at = None;
-                    self.send_active = false;
-                    send_delta = -1;
-                },
-                Some(_) => {},
-            }
-        }
-        if recv_now {
-            self.recv_idle_at = None;
-            if !self.recv_active {
-                self.recv_active = true;
-                recv_delta = 1;
-            }
-        } else if self.recv_active {
-            match self.recv_idle_at {
-                None => self.recv_idle_at = Some(now + BUDGET_IDLE_COALESCE),
-                Some(at) if now >= at => {
-                    self.recv_idle_at = None;
-                    self.recv_active = false;
-                    recv_delta = -1;
-                },
-                Some(_) => {},
-            }
-        }
+        let send_delta =
+            sync_activity_side(&mut self.send_active, &mut self.send_idle_at, send_now, now);
+        let recv_delta =
+            sync_activity_side(&mut self.recv_active, &mut self.recv_idle_at, recv_now, now);
         if send_delta != 0 || recv_delta != 0 {
             self.budget_pool.set_active(send_delta, recv_delta);
             self.apply_budget_snapshot();

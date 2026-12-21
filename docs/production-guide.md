@@ -7,12 +7,13 @@
 | 字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `max_chunk_size` | `1337` | 单帧最大流载荷字节数（默认对齐 1400B IPv4 MTU：`1337 + 35B(协议头) + 28B(IP/UDP) = 1400B`，作为公网安全起步与探测失败回退基准；上限受 `9216 - 35 = 9181` 约束；长流由 RFC 8899 DPLPMTUD 自动升至 `4096 → 8960`） |
-| `rto` | `300 ms` | RTO 上限；有 RTT 样本后实际使用自适应 RTO |
-| `ack_delay` | `5 ms` | 延迟 ACK 合并定时器 |
+| `rto` | `70 ms` | 初始 RTO 与自适应 RTO 上限；未测出 RTT 前按该值指数退避，测得 RTT 后使用计入 `ack_delay` 的自适应 PTO 并配合约 `2×RTT` 的 Tail Loss Probe |
+| `ack_delay` | `5 ms` | 延迟 ACK 合并定时器，同时计入已测 RTT 后的 PTO 基数 |
 | `ack_batch_threshold` | `8` | 累计待确认包数达到阈值后立即发送 ACK |
 | `initial_cwnd` | `64` | 初始拥塞窗口（包数） |
 | `min_cwnd` | `8` | 拥塞恢复下限窗口（包数） |
 | `max_cwnd` | `128` | 最大在途包窗口（按基础 `1337B` 计 `128 * 1337B ≈ 167 KiB`；开启 DPLPMTUD 后实际在途字节随探测载荷增大，在公网/容器/跨区网络下兼顾吞吐与排队可控） |
+| `max_inflight_bytes` | `2 MiB` | 单连接在途字节上限（必须大于 0）；高延迟大带宽链路可按“带宽 × RTT”调大，结合 `max_connections` 评估内存占用 |
 | `fast_loss_threshold` | `Some(3)` | 包序号跳跃快速重传阈值；设为 `None` 可关闭 |
 | `max_connections` | `10_000` | 单 `Endpoint` 允许的最大活跃连接数（防新 CID 洪泛耗尽内存） |
 | `max_concurrent_streams` | `1_024` | 单连接同时活跃的最大双向流数量 |
@@ -43,6 +44,8 @@
 - `cwnd`（当前拥塞窗口）
 
 同时可通过 `conn.is_closed()` 查询连接是否已关闭，通过 `endpoint.close().await` 优雅停止端点解复用循环。
+
+> **`Connection::flush()` 语义**：等待全部已入队流数据及 FIN 被对端 ACK（不是仅把数据写入本机 UDP 套接字）。连续发送多条消息时应先全部写入，再统一调用一次 `flush()`；逐条 `write + flush` 会退化为逐条等待 RTT。
 
 ## 4. 云服务器 MTU 与内核 UDP 调优建议
 

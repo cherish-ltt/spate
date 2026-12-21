@@ -450,3 +450,37 @@ async fn functional_transfer_with_custom_chunk_sizes_and_cwnd_limits() {
     .await
     .expect("custom chunk/cwnd test timed out");
 }
+
+#[tokio::test]
+async fn functional_transfer_respects_custom_max_inflight_bytes() {
+    timeout(Duration::from_secs(20), async {
+        for max_inflight_bytes in [1337usize, 4 * 1024 * 1024] {
+            let cfg = EndpointConfig {
+                max_inflight_bytes,
+                log_migrations: false,
+                ..EndpointConfig::default()
+            };
+            let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
+            let payload = common::make_payload(0xBEEF + max_inflight_bytes as u64, 8 * 1024);
+            let expected = payload.clone();
+            let server_task = tokio::spawn(async move {
+                let srv_conn = server.accept().await.expect("server accept");
+                let mut stream = srv_conn.accept_stream().await.expect("server accept stream");
+                let mut data = Vec::with_capacity(expected.len());
+                stream.read_to_end(&mut data).await.expect("server read");
+                (server, data)
+            });
+            let conn =
+                client.connect(addr, 0xF200 + max_inflight_bytes as u64).await.expect("connect");
+            let mut stream = conn.open_stream(1).await.expect("open stream");
+            stream.write_all(&payload).await.expect("write payload");
+            stream.finish().await.expect("finish");
+            conn.flush().await.expect("flush");
+            let (_server, data) = server_task.await.expect("server task");
+            assert_eq!(data, payload, "max_inflight_bytes={max_inflight_bytes}");
+            client.close().await;
+        }
+    })
+    .await
+    .expect("custom max_inflight_bytes test timed out");
+}

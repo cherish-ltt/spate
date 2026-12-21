@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -27,13 +27,94 @@ fn broken_pipe(msg: &'static str) -> io::Error {
 /// Shared flow-control handles between a [`Stream`] handle and its connection actor.
 #[derive(Clone)]
 pub(crate) struct StreamFlowControl {
-    pub(crate) stream_budget: Arc<Semaphore>,
+    pub(crate) stream_budget: Arc<StreamSendBudget>,
     pub(crate) conn_budget: Arc<Semaphore>,
     pub(crate) chunk_limit: usize,
     pub(crate) stopped: Arc<AtomicBool>,
     pub(crate) read_credits: Arc<AtomicU64>,
     pub(crate) handle_dropped: Arc<AtomicBool>,
     pub(crate) credit_notify: Arc<Notify>,
+}
+
+/// Per-stream send budget with a dynamically adjustable byte limit.
+///
+/// The connection actor updates the limit as active stream count changes (single stream uses
+/// the full connection budget; multiple streams are capped at the per-stream sub-budget).
+#[derive(Debug)]
+pub(crate) struct StreamSendBudget {
+    used: AtomicUsize,
+    limit: AtomicUsize,
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl StreamSendBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            limit: AtomicUsize::new(limit.max(1)),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn try_reserve(&self, bytes: usize) -> Result<(), BudgetError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(BudgetError::Closed);
+        }
+        loop {
+            let used = self.used.load(Ordering::Acquire);
+            let limit = self.limit.load(Ordering::Acquire);
+            if used.saturating_add(bytes) > limit {
+                return Err(BudgetError::Full);
+            }
+            if self
+                .used
+                .compare_exchange_weak(used, used + bytes, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if self.closed.load(Ordering::Acquire) {
+                    self.release(bytes);
+                    return Err(BudgetError::Closed);
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    pub(crate) fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = self.used.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            Some(used.saturating_sub(bytes))
+        });
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn set_limit(&self, limit: usize) {
+        self.limit.store(limit.max(1), Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> usize {
+        self.limit.load(Ordering::Acquire)
+    }
 }
 
 /// Per-stream reassembly buffer handling out-of-order and overlapping byte ranges.
@@ -144,41 +225,75 @@ type ReserveFut = Pin<
 
 type BudgetFut = Pin<Box<dyn Future<Output = Result<(), ()>> + Send>>;
 
-enum BudgetError {
+#[derive(Debug)]
+pub(crate) enum BudgetError {
     Full,
     Closed,
 }
 
 fn try_acquire_budgets(
-    stream_budget: &Semaphore,
+    stream_budget: &StreamSendBudget,
     conn_budget: &Semaphore,
     bytes: u32,
 ) -> Result<(), BudgetError> {
-    let sp = stream_budget.try_acquire_many(bytes).map_err(|e| match e {
-        TryAcquireError::NoPermits => BudgetError::Full,
-        TryAcquireError::Closed => BudgetError::Closed,
-    })?;
+    stream_budget.try_reserve(bytes as usize)?;
     match conn_budget.try_acquire_many(bytes) {
         Ok(cp) => {
-            sp.forget();
             cp.forget();
             Ok(())
         },
-        Err(TryAcquireError::NoPermits) => Err(BudgetError::Full),
-        Err(TryAcquireError::Closed) => Err(BudgetError::Closed),
+        Err(TryAcquireError::NoPermits) => {
+            stream_budget.release(bytes as usize);
+            Err(BudgetError::Full)
+        },
+        Err(TryAcquireError::Closed) => {
+            stream_budget.release(bytes as usize);
+            Err(BudgetError::Closed)
+        },
+    }
+}
+
+struct StreamReservation {
+    budget: Arc<StreamSendBudget>,
+    bytes: usize,
+}
+
+impl StreamReservation {
+    fn forget(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for StreamReservation {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
     }
 }
 
 async fn acquire_budgets(
-    stream_budget: Arc<Semaphore>,
+    stream_budget: Arc<StreamSendBudget>,
     conn_budget: Arc<Semaphore>,
     bytes: u32,
 ) -> Result<(), ()> {
-    let sp = stream_budget.acquire_many_owned(bytes).await.map_err(|_| ())?;
-    let cp = conn_budget.acquire_many_owned(bytes).await.map_err(|_| ())?;
-    sp.forget();
-    cp.forget();
-    Ok(())
+    loop {
+        let notified = stream_budget.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match stream_budget.try_reserve(bytes as usize) {
+            Ok(()) => break,
+            Err(BudgetError::Closed) => return Err(()),
+            Err(BudgetError::Full) => notified.await,
+        }
+    }
+    let reservation = StreamReservation { budget: stream_budget, bytes: bytes as usize };
+    match conn_budget.clone().acquire_many_owned(bytes).await {
+        Ok(permit) => {
+            permit.forget();
+            reservation.forget();
+            Ok(())
+        },
+        Err(_) => Err(()),
+    }
 }
 
 /// Bidirectional multiplexed QUIC-like stream implementing [`AsyncRead`] and [`AsyncWrite`].
@@ -422,7 +537,7 @@ mod tests {
 
     fn test_flow() -> StreamFlowControl {
         StreamFlowControl {
-            stream_budget: Arc::new(Semaphore::new(4 * 1024 * 1024)),
+            stream_budget: Arc::new(StreamSendBudget::new(4 * 1024 * 1024)),
             conn_budget: Arc::new(Semaphore::new(4 * 1024 * 1024)),
             chunk_limit: 4 * 1024 * 1024,
             stopped: Arc::new(AtomicBool::new(false)),
@@ -708,5 +823,30 @@ mod tests {
         assert!(handle_dropped.load(Ordering::Acquire));
         assert!(stream_budget.is_closed());
         drop(app_tx);
+    }
+
+    #[test]
+    fn stream_send_budget_dynamic_limit_and_release() {
+        let budget = StreamSendBudget::new(1024);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.limit(), 1024);
+        budget.try_reserve(1024).unwrap();
+        assert_eq!(budget.used(), 1024);
+        assert!(matches!(budget.try_reserve(1), Err(BudgetError::Full)));
+
+        budget.set_limit(512);
+        assert_eq!(budget.limit(), 512);
+        budget.release(512);
+        assert_eq!(budget.used(), 512);
+        assert!(matches!(budget.try_reserve(1), Err(BudgetError::Full)));
+
+        budget.set_limit(1024);
+        budget.try_reserve(512).unwrap();
+        assert_eq!(budget.used(), 1024);
+        budget.release(2048);
+        assert_eq!(budget.used(), 0);
+        budget.close();
+        assert!(budget.is_closed());
+        assert!(matches!(budget.try_reserve(1), Err(BudgetError::Closed)));
     }
 }

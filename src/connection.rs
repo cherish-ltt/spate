@@ -19,7 +19,9 @@ use crate::protocol::{
     FRAME_TYPE_STOP_SENDING, FRAME_TYPE_STREAM, FRAME_TYPE_WINDOW_PROBE, Frame,
     MAX_CLOSE_REASON_LEN, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet, PacketHeader,
 };
-use crate::stream::{Stream, StreamFlowControl, StreamRecvBuffer, StreamWriteCmd};
+use crate::stream::{
+    Stream, StreamFlowControl, StreamRecvBuffer, StreamSendBudget, StreamWriteCmd,
+};
 
 const MAX_ACK_PNS_PER_FRAME: usize = 128;
 const MAX_RETX_ALIASES: usize = 4096;
@@ -631,7 +633,7 @@ struct StreamState {
 }
 
 struct SendBudget {
-    stream_sem: Arc<Semaphore>,
+    stream_budget: Arc<StreamSendBudget>,
     acked_offset: u64,
     written_end: u64,
     acked_ranges: BTreeMap<u64, u64>,
@@ -1179,9 +1181,9 @@ impl ConnectionActor {
         let mut freed_total = 0usize;
         for (stream_id, delta) in releases {
             if let Some(budget) = self.send_budgets.get(&stream_id)
-                && !budget.stream_sem.is_closed()
+                && !budget.stream_budget.is_closed()
             {
-                budget.stream_sem.add_permits(delta);
+                budget.stream_budget.release(delta);
             }
             if !self.send_budget_conn.is_closed() {
                 self.send_budget_conn.add_permits(delta);
@@ -1201,8 +1203,8 @@ impl ConnectionActor {
         let Some(budget) = self.send_budgets.remove(&stream_id) else {
             return 0;
         };
-        if !budget.stream_sem.is_closed() {
-            budget.stream_sem.close();
+        if !budget.stream_budget.is_closed() {
+            budget.stream_budget.close();
         }
         if budget.closed {
             return 0;
@@ -1606,9 +1608,25 @@ impl ConnectionActor {
         false
     }
 
+    fn stream_send_limit(&self, stream_count: usize) -> usize {
+        if stream_count <= 1 {
+            self.config.max_send_buffer_bytes.max(1)
+        } else {
+            STREAM_SEND_BUFFER_BYTES.min(self.config.max_send_buffer_bytes).max(1)
+        }
+    }
+
+    fn update_stream_limits(&mut self) {
+        let limit = self.stream_send_limit(self.streams.len());
+        for budget in self.send_budgets.values() {
+            budget.stream_budget.set_limit(limit);
+        }
+    }
+
     fn add_stream(&mut self, stream_id: u64) -> Stream {
         let (app_tx, app_rx) = mpsc::unbounded_channel();
-        let stream_budget = Arc::new(Semaphore::new(STREAM_SEND_BUFFER_BYTES));
+        let stream_limit = self.stream_send_limit(self.streams.len() + 1);
+        let stream_budget = Arc::new(StreamSendBudget::new(stream_limit));
         let read_credits = Arc::new(AtomicU64::new(0));
         let handle_dropped = Arc::new(AtomicBool::new(false));
         let stopped_flag = Arc::new(AtomicBool::new(false));
@@ -1639,7 +1657,7 @@ impl ConnectionActor {
         self.send_budgets.insert(
             stream_id,
             SendBudget {
-                stream_sem: stream_budget.clone(),
+                stream_budget: stream_budget.clone(),
                 acked_offset: 0,
                 written_end: 0,
                 acked_ranges: BTreeMap::new(),
@@ -1647,6 +1665,7 @@ impl ConnectionActor {
             },
         );
         self.pending_max_stream_data.insert(stream_id);
+        self.update_stream_limits();
         let flow = StreamFlowControl {
             stream_budget,
             conn_budget: self.send_budget_conn.clone(),
@@ -1852,6 +1871,7 @@ impl ConnectionActor {
         let Some(state) = self.streams.remove(&stream_id) else {
             return;
         };
+        self.update_stream_limits();
         self.closed_streams.insert(stream_id);
         self.ready_send_streams.retain(|&id| id != stream_id);
         self.blocked_send_streams.remove(&stream_id);
@@ -1868,9 +1888,9 @@ impl ConnectionActor {
             );
         }
         if let Some(budget) = self.send_budgets.get_mut(&stream_id)
-            && !budget.stream_sem.is_closed()
+            && !budget.stream_budget.is_closed()
         {
-            budget.stream_sem.close();
+            budget.stream_budget.close();
         }
         self.send_budgets
             .retain(|sid, budget| *sid != stream_id || budget.acked_offset < budget.written_end);
@@ -2240,8 +2260,8 @@ impl ConnectionActor {
         }
         self.send_budget_conn.close();
         for budget in self.send_budgets.values() {
-            if !budget.stream_sem.is_closed() {
-                budget.stream_sem.close();
+            if !budget.stream_budget.is_closed() {
+                budget.stream_budget.close();
             }
         }
         for state in self.streams.values_mut() {
@@ -3804,10 +3824,9 @@ mod tests {
         feed_datagram(&mut h.actor, peer_addr, encode_pkt(&incoming), &mut eofs, t0).await;
 
         let conn_budget = h.actor.send_budget_conn.clone();
-        let stream_budget = h.actor.send_budgets[&1].stream_sem.clone();
+        let stream_budget = h.actor.send_budgets[&1].stream_budget.clone();
         let base_conn = conn_budget.available_permits();
-        let sp = stream_budget.try_acquire_many(100).unwrap();
-        sp.forget();
+        stream_budget.try_reserve(100).unwrap();
         let cp = conn_budget.try_acquire_many(100).unwrap();
         cp.forget();
         h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
@@ -3839,9 +3858,9 @@ mod tests {
 
     #[test]
     fn send_budget_merges_contiguous_acks_and_caps_at_written_end() {
-        let sem = Arc::new(Semaphore::new(1000));
+        let stream_budget = Arc::new(StreamSendBudget::new(1000));
         let mut budget = SendBudget {
-            stream_sem: sem,
+            stream_budget,
             acked_offset: 0,
             written_end: 1000,
             acked_ranges: BTreeMap::new(),
@@ -3864,11 +3883,9 @@ mod tests {
         let mut h = make_actor(EndpointConfig::default()).await;
         let _s = h.actor.add_stream(1);
         let conn_budget = h.actor.send_budget_conn.clone();
-        let stream_budget = h.actor.send_budgets[&1].stream_sem.clone();
+        let stream_budget = h.actor.send_budgets[&1].stream_budget.clone();
         let base_conn = conn_budget.available_permits();
-        let base_stream = stream_budget.available_permits();
-        let sp = stream_budget.try_acquire_many(200).unwrap();
-        sp.forget();
+        stream_budget.try_reserve(200).unwrap();
         let cp = conn_budget.try_acquire_many(200).unwrap();
         cp.forget();
         h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
@@ -3889,15 +3906,46 @@ mod tests {
         let _ = h.actor.reliability.on_ack_received(7, 2, &[2], t0);
         h.actor.release_acked_send_budget();
         assert_eq!(conn_budget.available_permits(), base_conn - 200);
+        assert_eq!(stream_budget.used(), 200);
         let _ = h.actor.reliability.on_ack_received(7, 1, &[1], t0);
         h.actor.release_acked_send_budget();
         assert_eq!(conn_budget.available_permits(), base_conn);
-        assert_eq!(stream_budget.available_permits(), base_stream);
+        assert_eq!(stream_budget.used(), 0);
         assert_eq!(h.actor.send_buffered_bytes, 0);
         let _ = h.actor.reliability.on_ack_received(7, 2, &[1, 2], t0);
         h.actor.release_acked_send_budget();
         assert_eq!(conn_budget.available_permits(), base_conn);
-        assert_eq!(stream_budget.available_permits(), base_stream);
+        assert_eq!(stream_budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn actor_stream_budget_dynamically_scales_with_stream_count() {
+        let mut h = make_actor(EndpointConfig::default()).await;
+        let _s1 = h.actor.add_stream(1);
+        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 1024 * 1024);
+
+        let _s2 = h.actor.add_stream(2);
+        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 512 * 1024);
+        assert_eq!(h.actor.send_budgets[&2].stream_budget.limit(), 512 * 1024);
+
+        let state = h.actor.streams.get_mut(&2).unwrap();
+        state.recv_stopped = true;
+        state.fin_sent = true;
+        h.actor.retire_if_done(2);
+        assert!(!h.actor.streams.contains_key(&2));
+        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn actor_stream_budget_respects_small_connection_budget() {
+        let config =
+            EndpointConfig { max_send_buffer_bytes: 128 * 1024, ..EndpointConfig::default() };
+        let mut h = make_actor(config).await;
+        let _s1 = h.actor.add_stream(1);
+        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 128 * 1024);
+        let _s2 = h.actor.add_stream(2);
+        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 128 * 1024);
+        assert_eq!(h.actor.send_budgets[&2].stream_budget.limit(), 128 * 1024);
     }
 
     #[test]

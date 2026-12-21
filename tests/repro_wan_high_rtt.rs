@@ -90,7 +90,7 @@ async fn high_rtt_150ms_handshake_flush_and_64k_echo_without_pto_storm() {
         stats.packets_sent, stats.packets_received, stats.packets_retransmitted
     );
     assert!(
-        stats.packets_retransmitted <= 2,
+        stats.packets_retransmitted <= 6,
         "expected no PTO storm over 150ms RTT, got {} retransmits",
         stats.packets_retransmitted
     );

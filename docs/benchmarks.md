@@ -12,14 +12,17 @@ cargo llvm-cov --fail-under-lines 80
 # 运行 Criterion 吞吐基准测试（0%、0.1%、1%、5%、10%、30%、50%、70% 丢包 + 10–700ms RTT 延迟/吞吐组）
 cargo bench --bench spate_bench
 
-# 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发 / 带 RTT / 双栈 / 暴力）
-cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test --test blackbox_rtt_test --test blackbox_dualstack_test --test blackbox_brutal_test
+# 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发 / 流控 / 带 RTT / 双栈 / 暴力）
+cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test --test blackbox_flow_control_test --test blackbox_rtt_test --test blackbox_dualstack_test --test blackbox_brutal_test
 
 # 单独运行带 RTT 黑盒测试（10ms–700ms，含 270ms/540ms，查看实测耗时）
 cargo test --test blackbox_rtt_test -- --nocapture
 
-# 单独运行暴力黑盒测试（PMTU 黑洞回退 / 极小在途上限 / RTO / 连续 TLP / 延迟 ACK / 乱序配额）
+# 单独运行暴力黑盒测试（PMTU 黑洞回退 / 极小在途上限 / RTO / 连续 TLP / 延迟 ACK / 接收窗口丢弃与恢复）
 cargo test --test blackbox_brutal_test -- --nocapture --test-threads=1
+
+# 单独运行流控黑盒测试（不读内存有界 / 丢弃流 / 多流独立阻塞 / 连接总窗口 / 发送预算 / accept 队列）
+cargo test --test blackbox_flow_control_test -- --nocapture
 
 # Issue #1 并发流配额回归测试（已默认启用，6 个测试）
 cargo test --test repro_stream_quota_leak
@@ -72,17 +75,17 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 ## 4. 质量与覆盖率
 
 - 单元测试：48/48 通过
-- 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（含 OOO 配额溢出不截断回归测试 `e2e_ooo_quota_overflow_retransmits_instead_of_truncating`、30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
-- 新增黑盒测试：`tests/smoke_test.rs` 2/2、`tests/blackbox_functional_test.rs` 10/10、`tests/blackbox_boundary_test.rs` 11/11、`tests/blackbox_concurrency_test.rs` 6/6、`tests/blackbox_rtt_test.rs` 4/4、`tests/blackbox_dualstack_test.rs` 14/14、`tests/blackbox_brutal_test.rs` 6/6，共 **53/53 通过**
+- 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（含接收窗口溢出重传恢复回归测试 `e2e_recv_window_overflow_retransmits_instead_of_truncating`、30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
+- 新增黑盒测试：`tests/smoke_test.rs` 2/2、`tests/blackbox_functional_test.rs` 10/10、`tests/blackbox_boundary_test.rs` 11/11、`tests/blackbox_concurrency_test.rs` 6/6、`tests/blackbox_flow_control_test.rs` 6/6、`tests/blackbox_rtt_test.rs` 5/5、`tests/blackbox_dualstack_test.rs` 14/14、`tests/blackbox_brutal_test.rs` 6/6，共 **60/60 通过**
 - 既有高 RTT 回归测试：`tests/repro_wan_high_rtt.rs` **1/1 通过**（150ms RTT）
 - Issue #1 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_stream_quota_leak.rs` **6/6 通过**
 - Issue #2 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_close_reason.rs` **4/4 通过**
 - Issue #11 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_ingress_socket_hijack.rs` **1/1 通过**
 - 限时阶梯压力测试（`#[ignore]`）：`tests/performance_stress_test.rs` 1/1 通过（100.12s，0 错误，历史实测；本次仅修改 ingress socket 校验顺序，未重跑）
 - 文档测试 (`doctest`)：3/3 通过
-- 代码行覆盖率：实测 **97.71%**（`3878/3969` 行，区域覆盖率 `97.50%`，函数覆盖率 `95.19%`，`cargo llvm-cov --fail-under-lines 80` 通过）
+- 代码行覆盖率：实测 **97.10%**（`5181` 行中未覆盖 `150` 行，区域覆盖率 `97.14%`，函数覆盖率 `95.66%`，`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80` 通过）
 
-默认 `cargo test --workspace --all-features`：**119 passed, 1 ignored**（48 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 4 RTT + 14 dualstack + 6 brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 3 doctest；仅 `performance_stress_test` 1 个 `#[ignore]`）。
+默认 `cargo test --workspace --all-features`：**137 passed, 1 ignored**（59 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 6 flow-control + 5 RTT + 14 dualstack + 6 brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 3 doctest；仅 `performance_stress_test` 1 个 `#[ignore]`）。
 
 ## 5. 黑盒测试与限时阶梯压测（`v0.1.2026122109`，基线 commit `24865e5`）
 
@@ -94,11 +97,12 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 | :--- | ---: | :--- | :--- |
 | `tests/smoke_test.rs` | 2 | 是 | 基础流往返 + 优雅关闭；非法配置 + 畸形 UDP 后连接仍可用 |
 | `tests/blackbox_functional_test.rs` | 10 | 是 | 双向半关闭、服务端发起流、无 HOL 阻塞、stats + migrate、close 通知并阻断后续操作、idle_timeout 开启/关闭、Connection clone 共享状态、chunk_size 1/64/1337/9181 + cwnd=1、自定义 `max_inflight_bytes` 小/大窗口传输 |
-| `tests/blackbox_boundary_test.rs` | 11 | 是 | 配置校验矩阵 + AddrInUse、协议极端字段往返、截断/超长帧拒绝、2000 + 500 次确定性 fuzz、非法 UDP 不扰动活连接、stream_id 0/u64::MAX/重复 id、读写 EOF 边界、1 MiB 大包、Endpoint close 幂等、StreamRecvBuffer 重叠插入模型 fuzz（2000 轮）+ quota/EOF 边界 |
+| `tests/blackbox_boundary_test.rs` | 11 | 是 | 配置校验矩阵（含 `max_stream_recv_bytes`/`max_conn_recv_bytes`/`max_send_buffer_bytes`/`max_accept_backlog` 零值）+ AddrInUse、协议极端字段往返、截断/超长帧拒绝、2000 + 500 次确定性 fuzz、非法 UDP 不扰动活连接、stream_id 0/u64::MAX/重复 id、读写 EOF 边界、1 MiB 大包、Endpoint close 幂等、StreamRecvBuffer 重叠插入模型 fuzz（2000 轮）+ EOF 边界 |
 | `tests/blackbox_concurrency_test.rs` | 6 | 是 | 4 客户端 × 4 流 × 16 KiB 完整性、同 stream id 8 任务竞争仅 1 成功、4 个并发 flush、8 轮 connect/close、5% 丢包 3 流完整性、max_connections=1 拒绝新 CID 及关闭后路由回收 |
-| `tests/blackbox_rtt_test.rs` | 4 | 是 | 10/50/100/200/270/300/400/500/540/600/700ms RTT 延迟代理下的 3×1KB 回显与 128 KiB 单向传输延迟/完整性/重传检查；PMTU 预热后合并发送不超 `chunk_size + 35` 且探测仍可升级；200ms RTT 尾部丢包 Tail Loss Probe 早于完整 PTO 恢复 |
+| `tests/blackbox_flow_control_test.rs` | 6 | 是 | 服务端不读时接收内存有界且恢复读取完整；丢弃流释放额度并对端停发；多流额度独立阻塞与恢复；连接级总窗口约束全部流并恢复；发送缓冲预算 128 KiB 阻塞与 ACK 释放；accept 队列满拒绝新连接并恢复 |
+| `tests/blackbox_rtt_test.rs` | 5 | 是 | 10/50/100/200/270/300/400/500/540/600/700ms RTT 延迟代理下的 3×1KB 回显与 128 KiB 单向传输延迟/完整性/重传检查；PMTU 预热后合并发送不超 `chunk_size + 35` 且探测仍可升级；200ms RTT 尾部丢包 Tail Loss Probe 早于完整 PTO 恢复；10–700ms RTT 下 256 KiB 流控窗口更新传输完整性与延迟上限检查 |
 | `tests/blackbox_dualstack_test.rs` | 14 | 是 | IPv4+IPv6 双栈同端口/通配/显式端口/反向入参绑定与 `local_addrs` 顺序；跨 socket 共享 `max_connections` 及关闭后跨族释放槽位；仅 IPv6 监听拒收 IPv4 且释放 IPv4 端口；非法监听地址 `InvalidInput` 与显式端口冲突回滚；IPv4-mapped `connect` 规范化与缺失地址族 `AddrNotAvailable`；跨地址族来回 ping-pong 迁移更新 `peer_addr` 与 ingress socket；同 CID 双 socket 并发及 16 个原始 UDP socket 并发首包只建一个连接只 accept 一次；8 任务并发 `close` 幂等、循环重绑与 `Drop` 释放监听 socket |
-| `tests/blackbox_brutal_test.rs` | 6 | 是 | PMTU 探测包全丢时回退到基础分片并保持普通帧不超过 `chunk_size`；`max_inflight_bytes=1/256` 极小窗口完整传输；`rto=250ms` 下初始 PTO 不被提前触发；100ms RTT 连续 3 轮尾包丢失 Tail Loss Probe 恢复；延迟 ACK 针对已被淘汰的原始 PN 仍能回收重传组并采样 RTT；`max_stream_ooo_bytes=16` 时超配额乱序帧不被 ACK 且补齐缺口后恢复 |
+| `tests/blackbox_brutal_test.rs` | 6 | 是 | PMTU 探测包全丢时回退到基础分片并保持普通帧不超过 `chunk_size`；`max_inflight_bytes=1/256` 极小窗口完整传输；`rto=250ms` 下初始 PTO 不被提前触发；100ms RTT 连续 3 轮尾包丢失 Tail Loss Probe 恢复；延迟 ACK 针对已被淘汰的原始 PN 仍能回收重传组并采样 RTT；接收窗口内乱序可重组、超窗帧丢弃不回 ACK、读后发送 `MaxStreamData` 更新并恢复尾部/FIN |
 | `tests/repro_stream_quota_leak.rs` | 6 | 是 | Issue #1 回归：双向完成释放配额（双侧 FIN 顺序）、活跃流共存及超限不静默 ACK 重传恢复 |
 | `tests/repro_close_reason.rs` | 4 | 是 | Issue #2 回归：reason 边界 0 / 9195（送达）与 9196 / 65535 / 65536 / 70000（返回 `InvalidInput` 且保持连接可用） |
 | `tests/repro_ingress_socket_hijack.rs` | 1 | 是 | Issue #11 回归：双栈连接收到另一地址族监听 socket 的非法报文后，不切换 `peer_addr`/ingress socket，后续合法回包正常送达 |
@@ -134,11 +138,12 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 
 - 延迟注入：`tests/common/rtt_proxy.rs` 在本地回环上启动 UDP 延迟代理，按 `RTT / 2` 双向延迟转发报文；测试覆盖 `10ms`、`50ms`、`100ms`、`200ms`、`270ms`、`300ms`、`400ms`、`500ms`、`540ms`、`600ms`、`700ms` RTT 共 11 档（`270ms`/`540ms` 对应 issue #8 现场场景）。
   - 分段依据：10ms 代表同可用区/低延迟内网；50ms、100ms 代表同城或跨可用区；200ms、270ms、300ms 代表跨地域/高延迟云；400–700ms（含 540ms）代表跨洋或极端高延迟链路。150ms 由既有 `tests/repro_wan_high_rtt.rs` 单独覆盖。
-- 黑盒测试：`tests/blackbox_rtt_test.rs`（4 个默认测试），使用默认 `EndpointConfig`（仅关闭 `log_migrations`，默认 `rto = 70ms`、`max_inflight_bytes = 2 MiB`）：
-  - `rtt_small_message_echo_meets_latency_bounds`：连续发送 3 条 1KB 消息并回显，校验数据一致性与回显耗时上限 `RTT + 150ms`；10ms 档要求 0 重传，其余档校验重传数上限（`<= 15`）。
+- 黑盒测试：`tests/blackbox_rtt_test.rs`（5 个默认测试），使用默认 `EndpointConfig`（仅关闭 `log_migrations`，默认 `rto = 70ms`、`max_inflight_bytes = 2 MiB`）：
+  - `rtt_small_message_echo_meets_latency_bounds`：连续发送 3 条 1KB 消息并回显，校验数据一致性与回显耗时上限 `RTT + 150ms`；10ms 档要求 0 重传，其余档校验重传数上限（`<= 40`，因新增初始 `MaxData`/`MaxStreamData` 可靠控制帧的 PTO 重传，实测峰值 30）。
   - `rtt_bulk_transfer_completes_within_bounds`：单向传输 128 KiB 并 `finish` + `flush`，校验数据完整性、耗时上限 `2 × RTT + 300ms`；10ms 档要求 0 重传，其余档校验重传数上限（`<= 256`）。
   - `rtt_pmtu_warmup_merge_never_exceeds_chunk_size`：2 次 ACK 预热后连续写 3×1KB 单次 flush，断言非探测 UDP 数据报不超过 `chunk_size + 35 = 1372B`、流帧载荷不超过 `1337B`；随后队列凑满 `4096B` 时触发探测包并升级分片。
-  - `rtt_tail_loss_probe_recovers_before_full_pto`：200ms RTT 下先建立 RTT 样本，再丢弃 512B 尾包首次发送，验证 Tail Loss Probe 触发且恢复耗时 `< 3 × RTT + 150ms`（实测约 637ms，完整 PTO 路径约 825ms）。
+  - `rtt_tail_loss_probe_recovers_before_full_pto`：200ms RTT 下先建立 RTT 样本，再丢弃 512B 尾包首次发送，验证 Tail Loss Probe 触发且恢复耗时 `< 3 × RTT + 150ms`（实测约 634ms，完整 PTO 路径约 825ms）。
+  - `rtt_flow_control_window_updates_complete_within_bounds`：服务端窗口配置 `max_stream_recv_bytes = 96 KiB`、`max_conn_recv_bytes = 128 KiB`，单向传输 256 KiB 并 `finish` + `flush`，校验数据完整性、多次 `MaxStreamData`/`MaxData` 窗口更新可完成传输且耗时上限 `4 × RTT + 300ms`（10/50/100/200/300/400/500/600/700ms 共 9 档）。
 - 基准测试：`benches/spate_bench.rs` 的 `spate_rtt_latency`（3×1KB 回显）与 `spate_rtt_throughput`（128 KiB 单向传输，吞吐按字节计）两组保持 10–700ms 共 9 档 RTT，每档 10 个样本、目标测量时间 1s。
 
 ### 6.2 黑盒测试实测（dev profile，`cargo test --test blackbox_rtt_test -- --nocapture --test-threads=1`）
@@ -157,7 +162,23 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 | 600ms | 605.35 ms | 15 | 1216.51 ms | 192 |
 | 700ms | 705.33 ms | 15 | 1415.01 ms | 192 |
 
-> 注：默认 `rto = 70ms` 采用性能优先取向，RTT 超过初始 70ms 等待时间后会主动重传以换取更快恢复，因此高 RTT 档存在初始重传属于预期行为（重传数随调度与分片合并略有波动）；测试保留 10ms 档 0 重传断言，其余档校验延迟上限、完整性与重传上限。Tail Loss Probe 实测：`200ms` RTT 下丢弃尾包后 `637.23ms` 完成恢复（断言上限 `750ms`）。
+> 注：默认 `rto = 70ms` 采用性能优先取向，RTT 超过初始 70ms 等待时间后会主动重传以换取更快恢复，因此高 RTT 档存在初始重传属于预期行为（重传数随调度与分片合并略有波动）；测试保留 10ms 档 0 重传断言，其余档校验延迟上限、完整性与重传上限。Tail Loss Probe 实测：`200ms` RTT 下丢弃尾包后约 `634ms` 完成恢复（断言上限 `750ms`）。
+
+流控 RTT 实测（`rtt_flow_control_window_updates_complete_within_bounds`，dev profile，`--nocapture --test-threads=1`）：
+
+| RTT | 256 KiB 流控传输耗时 | 上限 (`4 × RTT + 300ms`) |
+| ---: | ---: | ---: |
+| 10ms | 51.57 ms | 340 ms |
+| 50ms | 171.36 ms | 500 ms |
+| 100ms | 319.84 ms | 700 ms |
+| 200ms | 623.26 ms | 1.10 s |
+| 300ms | 925.77 ms | 1.50 s |
+| 400ms | 1.222 s | 1.90 s |
+| 500ms | 1.529 s | 2.30 s |
+| 600ms | 1.822 s | 2.70 s |
+| 700ms | 2.122 s | 3.10 s |
+
+> 阈值调整实测依据：新增可靠控制帧后，回显测试重传数由峰值 15 升至实测 30（0/5/15/30），阈值由 `<= 15` 调至 `<= 40`；`tests/repro_wan_high_rtt.rs` 在 150ms RTT 下实测重传数为 3，阈值由 `<= 2` 调至 `<= 6`；流控 RTT 测试采用 `4 × RTT + 300ms` 上限，实测最大耗时 `2.122s`（700ms 档）仍留有约 1s 余量，覆盖多轮窗口更新往返延迟且不掩盖退化。
 
 ### 6.3 RTT 基准实测（Criterion，release bench profile，10 samples）
 
@@ -181,4 +202,4 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 2. **激进默认 RTO 与 Tail Loss Probe 生效**：默认 `rto = 70ms` 下 10/50ms 档保持 0 重传，100ms+ 档按预期产生初始重传以换取更快恢复；PTO 计算已计入 `ack_delay`，约 `2×RTT` 触发的 Tail Loss Probe 使尾部丢包恢复明显早于完整 PTO 路径。
 3. **中等负载耗时符合窗口模型**：128 KiB 单向传输在 10–700ms RTT 下耗时约 29–1415ms，高 RTT 档约为 2 个 RTT，符合 `initial_cwnd = 64`、`max_cwnd = 128` 与 `max_chunk_size = 1337` 的窗口增长模型。
 4. **在途上限已可配置**：`max_inflight_bytes` 默认由 `512 KiB` 提升至 `2 MiB` 并开放配置与合法性校验；128 KiB 基准吞吐仍随 RTT 近似按 `1 / RTT` 下降，高延迟大带宽场景可按 BDP 调大该上限并评估 `max_connections` 内存占用。
-5. **回归防护已建立**：黑盒测试与基准覆盖 10–700ms 共 11 档 RTT，并新增 PMTU 合并、Tail Loss Probe 与 `max_inflight_bytes` 回归用例；默认 `cargo test` 已包含带 RTT 黑盒测试，后续改动需按 `AGENTS.md` 11.7/11.8 执行。
+5. **回归防护已建立**：黑盒测试与基准覆盖 10–700ms 共 11 档 RTT，并新增 PMTU 合并、Tail Loss Probe、`max_inflight_bytes` 与流控窗口更新 RTT 回归用例；默认 `cargo test` 已包含带 RTT 黑盒测试，后续改动需按 `AGENTS.md` 11.7/11.8 执行。

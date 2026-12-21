@@ -14,6 +14,18 @@ pub const FRAME_TYPE_ACK: u8 = 0x02;
 /// Frame type identifier for [`Frame::ConnectionClose`].
 pub const FRAME_TYPE_CONNECTION_CLOSE: u8 = 0x03;
 
+/// Frame type identifier for [`Frame::MaxStreamData`].
+pub const FRAME_TYPE_MAX_STREAM_DATA: u8 = 0x04;
+
+/// Frame type identifier for [`Frame::MaxData`].
+pub const FRAME_TYPE_MAX_DATA: u8 = 0x05;
+
+/// Frame type identifier for [`Frame::StopSending`].
+pub const FRAME_TYPE_STOP_SENDING: u8 = 0x06;
+
+/// Frame type identifier for [`Frame::WindowProbe`].
+pub const FRAME_TYPE_WINDOW_PROBE: u8 = 0x07;
+
 /// Maximum UDP datagram payload size safe for macOS loopback (`net.inet.udp.maxdgram = 9216`).
 pub const MAX_DATAGRAM_SIZE: usize = 9216;
 
@@ -72,6 +84,14 @@ pub enum Frame {
     Ack { largest_acked: u64, acked_pns: Vec<u64> },
     /// Graceful connection termination frame (`0x03`).
     ConnectionClose { error_code: u16, reason: Bytes },
+    /// Per-stream absolute receive limit advertised by the receiver (`0x04`).
+    MaxStreamData { stream_id: u64, max_offset: u64 },
+    /// Connection-wide absolute receive limit advertised by the receiver (`0x05`).
+    MaxData { max_offset: u64 },
+    /// Receiver request to stop sending on a stream (`0x06`).
+    StopSending { stream_id: u64 },
+    /// Sender query for the peer's current receive limits (`0x07`).
+    WindowProbe { stream_id: u64 },
 }
 
 /// A complete spate UDP packet.
@@ -88,7 +108,24 @@ impl Frame {
             Frame::Stream { data, .. } => 19 + data.len(),
             Frame::Ack { acked_pns, .. } => 11 + acked_pns.len() * 8,
             Frame::ConnectionClose { reason, .. } => 5 + reason.len(),
+            Frame::MaxStreamData { .. } => 17,
+            Frame::MaxData { .. } => 9,
+            Frame::StopSending { .. } => 9,
+            Frame::WindowProbe { .. } => 9,
         }
+    }
+
+    /// Returns `true` for reliable control frames that require acknowledgment.
+    pub fn is_reliable_control(&self) -> bool {
+        matches!(
+            self,
+            Frame::MaxStreamData { .. } | Frame::MaxData { .. } | Frame::StopSending { .. }
+        )
+    }
+
+    /// Returns `true` if this frame is ack-eliciting (`Stream` or reliable control frame).
+    pub fn is_ack_eliciting(&self) -> bool {
+        matches!(self, Frame::Stream { .. }) || self.is_reliable_control()
     }
 }
 
@@ -98,9 +135,9 @@ impl Packet {
         PACKET_HEADER_LEN + self.frames.iter().map(Frame::encoded_len).sum::<usize>()
     }
 
-    /// Returns `true` if this packet contains at least one ack-eliciting frame (`Frame::Stream`).
+    /// Returns `true` if this packet contains at least one ack-eliciting frame.
     pub fn is_ack_eliciting(&self) -> bool {
-        self.frames.iter().any(|f| matches!(f, Frame::Stream { .. }))
+        self.frames.iter().any(Frame::is_ack_eliciting)
     }
 
     /// Encodes the packet in big-endian TLV format into `buf`.
@@ -142,6 +179,23 @@ impl Packet {
                     buf.put_u16(len);
                     buf.put_slice(reason);
                 },
+                Frame::MaxStreamData { stream_id, max_offset } => {
+                    buf.put_u8(FRAME_TYPE_MAX_STREAM_DATA);
+                    buf.put_u64(*stream_id);
+                    buf.put_u64(*max_offset);
+                },
+                Frame::MaxData { max_offset } => {
+                    buf.put_u8(FRAME_TYPE_MAX_DATA);
+                    buf.put_u64(*max_offset);
+                },
+                Frame::StopSending { stream_id } => {
+                    buf.put_u8(FRAME_TYPE_STOP_SENDING);
+                    buf.put_u64(*stream_id);
+                },
+                Frame::WindowProbe { stream_id } => {
+                    buf.put_u8(FRAME_TYPE_WINDOW_PROBE);
+                    buf.put_u64(*stream_id);
+                },
             }
         }
         Ok(())
@@ -170,6 +224,12 @@ impl Packet {
                     let (error_code, len) = (buf.get_u16(), buf.get_u16() as usize);
                     Frame::ConnectionClose { error_code, reason: buf.split_to(len) }
                 },
+                FRAME_TYPE_MAX_STREAM_DATA => {
+                    Frame::MaxStreamData { stream_id: buf.get_u64(), max_offset: buf.get_u64() }
+                },
+                FRAME_TYPE_MAX_DATA => Frame::MaxData { max_offset: buf.get_u64() },
+                FRAME_TYPE_STOP_SENDING => Frame::StopSending { stream_id: buf.get_u64() },
+                FRAME_TYPE_WINDOW_PROBE => Frame::WindowProbe { stream_id: buf.get_u64() },
                 other => return Err(ProtocolError::UnknownFrameType(other)),
             });
         }
@@ -192,6 +252,10 @@ impl Packet {
                 FRAME_TYPE_STREAM => 18 + u16_at(rest, 16)?,
                 FRAME_TYPE_ACK => 10 + u16_at(rest, 8)? * 8,
                 FRAME_TYPE_CONNECTION_CLOSE => 4 + u16_at(rest, 2)?,
+                FRAME_TYPE_MAX_STREAM_DATA => 16,
+                FRAME_TYPE_MAX_DATA => 8,
+                FRAME_TYPE_STOP_SENDING => 8,
+                FRAME_TYPE_WINDOW_PROBE => 8,
                 other => return Err(ProtocolError::UnknownFrameType(other)),
             };
             buf = rest.get(skip..).ok_or(ProtocolError::TruncatedFrame)?;
@@ -440,5 +504,58 @@ mod tests {
 
         let err: &dyn std::error::Error = &ProtocolError::TruncatedHeader;
         assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn flow_control_control_frames_roundtrip_and_ack_semantics() {
+        let frames = vec![
+            Frame::MaxStreamData { stream_id: 9, max_offset: 4 * 1024 * 1024 },
+            Frame::MaxData { max_offset: 16 * 1024 * 1024 },
+            Frame::StopSending { stream_id: 3 },
+            Frame::WindowProbe { stream_id: 5 },
+        ];
+        assert_eq!(frames[0].encoded_len(), 17);
+        assert_eq!(frames[1].encoded_len(), 9);
+        assert_eq!(frames[2].encoded_len(), 9);
+        assert_eq!(frames[3].encoded_len(), 9);
+        assert!(frames[0].is_reliable_control());
+        assert!(frames[1].is_reliable_control());
+        assert!(frames[2].is_reliable_control());
+        assert!(!frames[3].is_reliable_control());
+        assert!(frames[0].is_ack_eliciting());
+        assert!(frames[1].is_ack_eliciting());
+        assert!(frames[2].is_ack_eliciting());
+        assert!(!frames[3].is_ack_eliciting());
+
+        let pkt = Packet { header: PacketHeader { cid: 11, pn: 22 }, frames: frames.clone() };
+        let mut buf = BytesMut::new();
+        pkt.encode(&mut buf).unwrap();
+        assert_eq!(buf.len(), pkt.encoded_len());
+        assert!(pkt.is_ack_eliciting());
+        assert_eq!(Packet::decode(&buf).unwrap(), pkt);
+        assert_eq!(Packet::decode_bytes(buf.freeze()).unwrap(), pkt);
+
+        let probe_only = Packet {
+            header: PacketHeader { cid: 11, pn: 23 },
+            frames: vec![Frame::WindowProbe { stream_id: 5 }],
+        };
+        assert!(!probe_only.is_ack_eliciting());
+        let mut probe_buf = BytesMut::new();
+        probe_only.encode(&mut probe_buf).unwrap();
+        assert_eq!(Packet::decode(&probe_buf).unwrap(), probe_only);
+
+        for frame in &frames {
+            let single =
+                Packet { header: PacketHeader { cid: 1, pn: 1 }, frames: vec![frame.clone()] };
+            let mut encoded = BytesMut::new();
+            single.encode(&mut encoded).unwrap();
+            for cut in PACKET_HEADER_LEN + 1..encoded.len() {
+                assert_eq!(
+                    Packet::decode(&encoded[..cut]),
+                    Err(ProtocolError::TruncatedFrame),
+                    "frame {frame:?} cut={cut}"
+                );
+            }
+        }
     }
 }

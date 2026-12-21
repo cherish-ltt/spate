@@ -42,7 +42,10 @@ async fn boundary_config_validation_matrix_and_bind_errors() {
         EndpointConfig { ack_batch_threshold: 0, ..EndpointConfig::default() },
         EndpointConfig { max_connections: 0, ..EndpointConfig::default() },
         EndpointConfig { max_concurrent_streams: 0, ..EndpointConfig::default() },
-        EndpointConfig { max_stream_ooo_bytes: 0, ..EndpointConfig::default() },
+        EndpointConfig { max_stream_recv_bytes: 0, ..EndpointConfig::default() },
+        EndpointConfig { max_conn_recv_bytes: 0, ..EndpointConfig::default() },
+        EndpointConfig { max_send_buffer_bytes: 0, ..EndpointConfig::default() },
+        EndpointConfig { max_accept_backlog: 0, ..EndpointConfig::default() },
         EndpointConfig { idle_timeout: Some(Duration::ZERO), ..EndpointConfig::default() },
     ];
     for cfg in invalid {
@@ -456,7 +459,7 @@ async fn boundary_endpoint_close_is_idempotent_and_blocks_new_work() {
 fn boundary_stream_recv_buffer_overlapping_inserts_match_model() {
     const TOTAL: usize = 512;
     let expected: Vec<u8> = (0..TOTAL).map(|i| (i * 37 + 11) as u8).collect();
-    let mut buf = StreamRecvBuffer::with_max_ooo_bytes(1_000_000);
+    let mut buf = StreamRecvBuffer::new();
     let mut delivered = Vec::new();
     let mut rng = StdRng::seed_from_u64(0xBEEF_CAFE);
 
@@ -486,17 +489,17 @@ fn boundary_stream_recv_buffer_overlapping_inserts_match_model() {
 }
 
 #[test]
-fn boundary_stream_recv_buffer_quota_and_eof_edges() {
-    let mut zero_quota = StreamRecvBuffer::with_max_ooo_bytes(0);
-    assert_eq!(zero_quota.insert(1, Bytes::from_static(b"x")), 0);
-    assert_eq!(zero_quota.ooo_bytes(), 0);
-    assert_eq!(zero_quota.next_offset(), 0);
-    assert_eq!(zero_quota.insert(0, Bytes::from_static(b"ab")), 2);
-    assert_eq!(zero_quota.next_offset(), 2);
-    assert_eq!(zero_quota.pop_ready().expect("in-order chunk").as_ref(), b"ab");
-    assert!(zero_quota.pop_ready().is_none());
+fn boundary_stream_recv_buffer_clear_and_eof_edges() {
+    let mut cleared = StreamRecvBuffer::new();
+    assert_eq!(cleared.insert(1, Bytes::from_static(b"x")), 0);
+    assert_eq!(cleared.ooo_bytes(), 1);
+    assert_eq!(cleared.insert(0, Bytes::from_static(b"ab")), 2);
+    assert_eq!(cleared.next_offset(), 2);
+    assert_eq!(cleared.ooo_bytes(), 0);
+    assert_eq!(cleared.pop_ready().expect("in-order chunk").as_ref(), b"ab");
+    assert!(cleared.pop_ready().is_none());
 
-    let mut fin_first = StreamRecvBuffer::with_max_ooo_bytes(4);
+    let mut fin_first = StreamRecvBuffer::new();
     assert_eq!(fin_first.insert(3, Bytes::new()), 0);
     assert!(!fin_first.is_eof());
     assert_eq!(fin_first.insert(0, Bytes::from_static(b"abc")), 3);
@@ -508,14 +511,15 @@ fn boundary_stream_recv_buffer_quota_and_eof_edges() {
     assert_eq!(fin_first.insert(0, Bytes::from_static(b"old")), 0);
     assert_eq!(fin_first.next_offset(), 3);
 
-    let mut exact = StreamRecvBuffer::with_max_ooo_bytes(4);
+    let mut exact = StreamRecvBuffer::new();
     assert_eq!(exact.insert(4, Bytes::from_static(b"tail")), 0);
     assert_eq!(exact.ooo_bytes(), 4);
     assert_eq!(exact.insert(8, Bytes::from_static(b"x")), 0);
-    assert_eq!(exact.ooo_bytes(), 4);
-    assert_eq!(exact.insert(0, Bytes::from_static(b"head")), 8);
-    assert_eq!(exact.next_offset(), 8);
+    assert_eq!(exact.ooo_bytes(), 5);
+    assert_eq!(exact.insert(0, Bytes::from_static(b"head")), 9);
+    assert_eq!(exact.next_offset(), 9);
     assert_eq!(exact.ooo_bytes(), 0);
     assert_eq!(exact.pop_ready().expect("head chunk").as_ref(), b"head");
     assert_eq!(exact.pop_ready().expect("tail chunk").as_ref(), b"tail");
+    assert_eq!(exact.pop_ready().expect("tail extra").as_ref(), b"x");
 }

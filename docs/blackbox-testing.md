@@ -1,6 +1,6 @@
-# 黑盒测试报告（`spate-udp` v0.1.2026122109，含 issue #7 双栈、issue #8 修复、issue #11 修复与新增暴力测试）
+# 黑盒测试报告（`spate-udp` v0.1.2026122109 基线 + 未发布 issue #14/#15 流控与资源上限）
 
-本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次补充 `tests/blackbox_brutal_test.rs`（6 个暴力黑盒测试）、扩展 `tests/blackbox_dualstack_test.rs` 至 14 个测试，并新增 `tests/repro_ingress_socket_hijack.rs` 复现 issue #11（已修复，默认回归测试）。
+本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次新增 `tests/blackbox_flow_control_test.rs`（6 个流控/资源上限测试），扩展 `tests/blackbox_rtt_test.rs` 至 5 个测试（含 10–700ms 流控窗口更新），并同步更新 `tests/blackbox_brutal_test.rs` 接收窗口场景与 `EndpointStats` 公开接口覆盖。
 
 ## 1. 测试概况
 
@@ -11,9 +11,9 @@
 | 测试环境 | Apple M1 Pro（8 逻辑核，16 GiB），macOS 27.2.1（26B131，arm64） |
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |
-| 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **119/119 通过**（`1 ignored`）；新增黑盒 53/53 通过（含带 RTT 4/4、双栈 14/14、暴力 6/6）；Issue #1/#2/#11 回归 11/11 通过；限时压测 1/1 通过（历史实测，0 错误） |
-| 覆盖率 | 行 **97.71%**（3878/3969）、区域 97.50%、函数 95.19%（`cargo llvm-cov --fail-under-lines 80` 通过） |
+| 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`EndpointStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
+| 结果 | 默认套件 **137/137 通过**（`1 ignored`）；新增黑盒 60/60 通过（含流控 6/6、带 RTT 5/5、双栈 14/14、暴力 6/6）；Issue #1/#2/#11 回归 11/11 通过；限时压测 1/1 通过（历史实测，0 错误） |
+| 覆盖率 | 行 **97.10%**（5181 行中未覆盖 150 行）、区域 97.14%、函数 95.66%（`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80` 通过） |
 
 ## 2. 新增测试文件与运行命令
 
@@ -24,16 +24,17 @@
 | [`tests/blackbox_functional_test.rs`](../tests/blackbox_functional_test.rs) | 10 | 是 | 正常功能与状态流程（含自定义 `max_inflight_bytes` 小/大窗口传输） |
 | [`tests/blackbox_boundary_test.rs`](../tests/blackbox_boundary_test.rs) | 11 | 是 | 边界、畸形输入、协议编解码、乱序缓冲 |
 | [`tests/blackbox_concurrency_test.rs`](../tests/blackbox_concurrency_test.rs) | 6 | 是 | 并发竞争、丢包、连接限额 |
-| [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 4 | 是 | 10/50/100/200/270/300/400/500/540/600/700ms RTT 延迟代理下的 3×1KB 回显与 128 KiB 传输延迟/完整性/重传检查；PMTU 预热后合并不超 MTU；200ms RTT 尾部丢包 Tail Loss Probe 恢复 |
+| [`tests/blackbox_flow_control_test.rs`](../tests/blackbox_flow_control_test.rs) | 6 | 是 | Issue #14/#15：服务端不读内存有界并恢复读取完整；丢弃流释放额度并对端停发；多流独立阻塞；连接级总窗口约束全部流；发送缓冲预算 128 KiB 阻塞与 ACK 释放；accept 队列满拒绝新连接并恢复 |
+| [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 5 | 是 | 10/50/100/200/270/300/400/500/540/600/700ms RTT 延迟代理下的 3×1KB 回显与 128 KiB 传输延迟/完整性/重传检查；PMTU 预热后合并不超 MTU；200ms RTT 尾部丢包 Tail Loss Probe 恢复；10–700ms RTT 下 256 KiB 流控窗口更新传输 |
 | [`tests/blackbox_dualstack_test.rs`](../tests/blackbox_dualstack_test.rs) | 14 | 是 | Issue #7：IPv4+IPv6 双栈同端口/通配/显式端口/反向入参、跨 socket 共享限额与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、非法监听地址与冲突回滚、IPv4-mapped 规范化与 `AddrNotAvailable`、跨族 ping-pong 迁移 ingress socket、同 CID 双 socket 及 16 原始 socket 并发只 accept 一次、并发 close/循环重绑/Drop 释放 |
-| [`tests/blackbox_brutal_test.rs`](../tests/blackbox_brutal_test.rs) | 6 | 是 | 近期可靠性暴力场景：PMTU 探测全丢回退与普通帧不超 chunk_size；`max_inflight_bytes=1/256`；`rto=250ms` 初始 PTO；100ms RTT 连续 3 轮 Tail Loss Probe；延迟 ACK 旧 PN 回收与 RTT 采样；`max_stream_ooo_bytes=16` 超配额不 ACK 与补齐恢复 |
+| [`tests/blackbox_brutal_test.rs`](../tests/blackbox_brutal_test.rs) | 6 | 是 | 近期可靠性暴力场景：PMTU 探测全丢回退与普通帧不超 chunk_size；`max_inflight_bytes=1/256`；`rto=250ms` 初始 PTO；100ms RTT 连续 3 轮 Tail Loss Probe；延迟 ACK 旧 PN 回收与 RTT 采样；接收窗口内乱序可重组、超窗丢弃不回 ACK、读后 `MaxStreamData` 更新并恢复 |
 | [`tests/repro_stream_quota_leak.rs`](../tests/repro_stream_quota_leak.rs) | 6 | 是 | 缺陷 #1 回归测试（双向 FIN 释放配额、双顺序与超限抑制静默 ACK） |
 | [`tests/repro_close_reason.rs`](../tests/repro_close_reason.rs) | 4 | 是 | 缺陷 #2 回归测试（0/9195 送达；9196/65535/65536/70000 返回 `InvalidInput`） |
 | [`tests/repro_ingress_socket_hijack.rs`](../tests/repro_ingress_socket_hijack.rs) | 1 | 是 | 缺陷 #11 回归：跨地址族非法报文不得劫持 ingress socket，后续合法回包正常送达 |
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：48 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 4 RTT + 14 dualstack + 6 brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 3 doctest = 119 通过
+# 默认套件：59 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 6 flow-control + 5 RTT + 14 dualstack + 6 brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 3 doctest = 137 通过
 cargo test --workspace --all-features
 
 # 新增黑盒测试
@@ -41,6 +42,7 @@ cargo test --test smoke_test
 cargo test --test blackbox_functional_test
 cargo test --test blackbox_boundary_test
 cargo test --test blackbox_concurrency_test
+cargo test --test blackbox_flow_control_test -- --nocapture
 cargo test --test blackbox_rtt_test -- --nocapture
 cargo test --test blackbox_dualstack_test
 cargo test --test blackbox_brutal_test -- --nocapture --test-threads=1
@@ -75,6 +77,7 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 业务流程 | 双向半关闭、服务端发起流、close 通知、idle_timeout、迁移 + 统计 | — | PASS |
 | 并发及稳定性 | 6/6（另有双栈并发与多源同 CID 竞争 14/14） | 长时间稳定性（>100s） | PASS |
 | 双栈监听与跨族路由 | 14/14 | 同族多监听地址（设计不支持） | PASS |
+| 流控与资源上限 | 6/6 | 真实慢消费者跨主机场景 | PASS |
 | 近期可靠性暴力场景 | 6/6 | 真实公网路径丢包/乱序 | PASS |
 | 缺陷回归（已修复） | 11/11（Issue #1 6 + #2 4 + #11 1） | — | PASS |
 | 性能及限时压力 | 1/1（7 阶段，100.12s，历史实测） | 多连接、跨主机 | PASS |
@@ -88,15 +91,15 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 连接建立与状态 | `connect`/`accept`、`Connection::clone` 共享状态、`is_closed`、close 通知并阻断后续操作、重复 connect/close 循环、`max_connections` 上限与关闭后回收 | — | PASS |
 | 空闲超时 | `idle_timeout` 超时关闭、`idle_timeout: None` 保持连接可用 | 超时与迁移组合 | PASS |
 | 流生命周期 | `open_stream`/`accept_stream`、服务端发起流、双向半关闭、极端/重复 `stream_id`、同 id 竞争仅 1 成功、完成后配额回收与超限抑制 ACK（#1 已修复） | — | PASS |
-| 流数据传输 | `max_chunk_size` 1/64/1337/9181 + `initial_cwnd=1`、1 MiB 大包、读写 EOF 边界、backpressure | — | PASS |
+| 流数据传输与流控 | `max_chunk_size` 1/64/1337/9181 + `initial_cwnd=1`、1 MiB 大包、读写 EOF 边界、backpressure；服务端不读时内存有界、丢弃流释放额度、多流独立阻塞、连接级总窗口、发送缓冲预算、accept 队列上限（#14/#15） | 真实跨主机慢消费者 | PASS |
 | 多路复用 | 4 客户端 × 4 流 × 16 KiB 完整性、无队头阻塞、5% 丢包 3 流完整性 | — | PASS |
-| 丢包与可靠性 | 5% 丢包完整性；30%/50%/70% 丢包与 OOO 配额溢出（既有 e2e）；PMTU 探测包全丢回退、`max_inflight_bytes=1/256`、`rto=250ms` 初始 PTO、连续 3 轮 TLP、延迟 ACK 旧 PN 回收、OOO 配额丢弃与恢复 | 真实跨网络丢包/乱序 | PASS |
+| 丢包与可靠性 | 5% 丢包完整性；30%/50%/70% 丢包与接收窗口溢出重传（既有 e2e）；PMTU 探测包全丢回退、`max_inflight_bytes=1/256`、`rto=250ms` 初始 PTO、连续 3 轮 TLP、延迟 ACK 旧 PN 回收、超窗丢弃不回 ACK 与读后窗口更新恢复 | 真实跨网络丢包/乱序 | PASS |
 | 连接迁移与统计 | `stats()`、`migrate()` 后数据连续、`peer_addr`/`migrations` 更新；e2e 迁移（既有）；跨族 v4↔v6 多次迁移与回包源地址验证；非法跨族报文不改变 `peer_addr`/ingress（#11 已修复） | `migrate_socket` 直接调用 | PASS |
 | 协议编解码 | `Frame`/`Packet` 极端字段 roundtrip、截断/超长帧拒绝、2000 + 500 次确定性 fuzz | 覆盖率引导 fuzz | PASS |
-| 乱序重组 | `StreamRecvBuffer` 重叠插入模型 fuzz（2000 轮）、quota/EOF 边界；真实 UDP 乱序超配额不 ACK 与补齐恢复 | — | PASS |
+| 乱序重组 | `StreamRecvBuffer` 重叠插入模型 fuzz（2000 轮）、EOF 边界；真实 UDP 窗口内乱序重组、超窗丢弃不 ACK、读后窗口更新与恢复 | — | PASS |
 | 并发竞争 | 同 stream id 竞争、并发 flush、connect/close 循环、多客户端多流、双栈 8 任务并发 close | 超大规模并发 | PASS |
 | 限时压力 | 7 阶段 64B 回显阶梯压测（并发 1 → 4 → 16 → 64 → 128 → 1，历史实测） | 多连接、跨主机、长时间稳定 | PASS |
-| 高 RTT 延迟与吞吐 | 10/50/100/200/270/300/400/500/540/600/700ms RTT（单向延迟 RTT/2）下的 3×1KB 回显与 128 KiB 单向传输延迟上限、完整性、重传检查；PMTU 合并回归、Tail Loss Probe 回归、连续 TLP 与配置 RTO 验证 | 真实公网路径与真实网络丢包/乱序（默认 `rto = 70ms` 下高 RTT 初始重传为预期取舍，见 issue #8） | PASS |
+| 高 RTT 延迟与吞吐 | 10/50/100/200/270/300/400/500/540/600/700ms RTT（单向延迟 RTT/2）下的 3×1KB 回显与 128 KiB 单向传输延迟上限、完整性、重传检查；PMTU 合并回归、Tail Loss Probe 回归、连续 TLP 与配置 RTO 验证；10–700ms 下 256 KiB 流控窗口更新传输延迟上限与完整性 | 真实公网路径与真实网络丢包/乱序（默认 `rto = 70ms` 下高 RTT 初始重传为预期取舍，见 issue #8） | PASS |
 
 ### 3.3 尚未覆盖的场景
 

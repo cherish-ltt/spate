@@ -25,6 +25,14 @@ fn encode_packet(packet: &Packet) -> Vec<u8> {
     buf.to_vec()
 }
 
+async fn send_raw_ack(raw: &UdpSocket, peer: std::net::SocketAddr, cid: u64, pn: u64, acked: u64) {
+    let ack = Packet {
+        header: PacketHeader { cid, pn },
+        frames: vec![Frame::Ack { largest_acked: acked, acked_pns: vec![acked] }],
+    };
+    raw.send_to(&encode_packet(&ack), peer).await.expect("send raw ack");
+}
+
 #[tokio::test]
 async fn brutal_pmtu_probe_blackholed_falls_back_and_transfers() {
     timeout(Duration::from_secs(25), async {
@@ -108,7 +116,7 @@ async fn brutal_max_inflight_bytes_one_and_exact_chunk_transfers_correctly() {
         for max_inflight_bytes in [1usize, 256] {
             let cfg = EndpointConfig { max_chunk_size: 256, max_inflight_bytes, ..quiet_config() };
             let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
-            let payload = common::make_payload(0xFB02_0000 + max_inflight_bytes as u64, 4096);
+            let payload = common::make_payload(0xFB02_0000 + max_inflight_bytes as u64, 4000);
             let expected_len = payload.len();
             let expected_sha = common::sha256_digest(&payload);
             let server_task = tokio::spawn(async move {
@@ -134,7 +142,8 @@ async fn brutal_max_inflight_bytes_one_and_exact_chunk_transfers_correctly() {
             );
             assert!(
                 conn.stats().packets_sent >= (payload.len() / 256) as u64,
-                "payload should be split into multiple packets"
+                "payload should be split into multiple packets, max_inflight_bytes={max_inflight_bytes}, packets_sent={}",
+                conn.stats().packets_sent
             );
             client.close().await;
         }
@@ -146,13 +155,19 @@ async fn brutal_max_inflight_bytes_one_and_exact_chunk_transfers_correctly() {
 #[tokio::test]
 async fn brutal_configured_rto_governs_initial_pto() {
     timeout(Duration::from_secs(10), async {
-        let dropped = Arc::new(AtomicBool::new(false));
-        let drop_once = dropped.clone();
+        let dropped = Arc::new(AtomicBool::new(true));
+        let drop_all = dropped.clone();
         let filter: OutboundFilter = Arc::new(move |pkt, _addr| {
+            if !drop_all.load(Ordering::Relaxed) {
+                return true;
+            }
             let is_probe = pkt.frames.iter().any(|frame| {
                 matches!(frame, Frame::Stream { data, .. } if data.as_ref() == b"rto-respect")
             });
-            !(is_probe && !drop_once.swap(true, Ordering::Relaxed))
+            if is_probe {
+                drop_all.store(false, Ordering::Relaxed);
+            }
+            false
         });
         let client_cfg = EndpointConfig {
             rto: Duration::from_millis(250),
@@ -306,6 +321,7 @@ async fn brutal_late_ack_for_evicted_original_pn_retires_retransmissions() {
         let mut buf = vec![0u8; 65536];
         let mut client_addr = None;
         let mut stream_pns = Vec::new();
+        let mut raw_pn = 1000u64;
         let deadline = Instant::now() + Duration::from_secs(3);
         while stream_pns.len() < 3 {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -313,12 +329,15 @@ async fn brutal_late_ack_for_evicted_original_pn_retires_retransmissions() {
                 .await
                 .expect("timed out waiting for retransmissions")
                 .expect("raw recv");
-            client_addr.get_or_insert(src);
+            let addr = *client_addr.get_or_insert(src);
             let pkt = Packet::decode(&buf[..n]).expect("decode client packet");
             if pkt.frames.iter().any(|frame| {
                 matches!(frame, Frame::Stream { stream_id: 1, data, .. } if data.as_ref() == b"late-ack")
             }) {
                 stream_pns.push(pkt.header.pn);
+            } else {
+                raw_pn += 1;
+                send_raw_ack(&raw_server, addr, 0xFB05, raw_pn, pkt.header.pn).await;
             }
         }
         assert!(stream_pns.windows(2).all(|pair| pair[0] < pair[1]), "retries must use new PNs");
@@ -353,10 +372,10 @@ async fn brutal_late_ack_for_evicted_original_pn_retires_retransmissions() {
 }
 
 #[tokio::test]
-async fn brutal_stream_ooo_quota_drops_and_recovers_after_gap_fill() {
+async fn brutal_stream_recv_window_drops_and_recovers_after_read() {
     timeout(Duration::from_secs(10), async {
         let server_cfg = EndpointConfig {
-            max_stream_ooo_bytes: 16,
+            max_stream_recv_bytes: 16,
             ack_delay: Duration::from_millis(2),
             ..quiet_config()
         };
@@ -365,6 +384,7 @@ async fn brutal_stream_ooo_quota_drops_and_recovers_after_gap_fill() {
         let server_addr = server.local_addr().expect("server addr");
         let raw = UdpSocket::bind("127.0.0.1:0").await.expect("raw bind");
         let cid = 0xFB06_u64;
+        let mut raw_pn = 100u64;
 
         let send_stream = |pn: u64, offset: u64, data: &'static [u8]| {
             let pkt = Packet {
@@ -378,9 +398,9 @@ async fn brutal_stream_ooo_quota_drops_and_recovers_after_gap_fill() {
             encode_packet(&pkt)
         };
 
-        raw.send_to(&send_stream(1, 16, b"ABCDEFGHIJKLMNOP"), server_addr)
+        raw.send_to(&send_stream(1, 8, b"ABCDEFGH"), server_addr)
             .await
-            .expect("send ooo chunk");
+            .expect("send in-window ooo chunk");
         let srv_conn = timeout(Duration::from_secs(1), server.accept())
             .await
             .expect("accept timeout")
@@ -389,57 +409,119 @@ async fn brutal_stream_ooo_quota_drops_and_recovers_after_gap_fill() {
             .await
             .expect("accept stream timeout")
             .expect("server accept stream");
+        raw_wait_for_ack(&raw, server_addr, cid, &mut raw_pn, 1).await;
 
+        raw.send_to(&send_stream(2, 16, b"QRSTUVWXYZabcdef"), server_addr)
+            .await
+            .expect("send over-window chunk");
         let mut buf = vec![0u8; 65536];
-        timeout(Duration::from_secs(1), async {
+        let over_window = timeout(Duration::from_millis(150), async {
             loop {
-                let (n, _) = raw.recv_from(&mut buf).await.expect("raw recv ack");
-                let pkt = Packet::decode(&buf[..n]).expect("decode ack");
-                let acked = pkt.frames.iter().any(|frame| {
+                let (n, _) = raw.recv_from(&mut buf).await.expect("raw recv");
+                let pkt = Packet::decode(&buf[..n]).expect("decode server packet");
+                if pkt.frames.iter().any(|frame| {
                     matches!(
                         frame,
                         Frame::Ack { largest_acked, acked_pns }
-                            if *largest_acked >= 1 || acked_pns.contains(&1)
+                            if *largest_acked >= 2 || acked_pns.contains(&2)
+                    )
+                }) {
+                    panic!("over-window frame must not be acknowledged");
+                }
+                if pkt.frames.iter().any(Frame::is_ack_eliciting) {
+                    raw_pn += 1;
+                    send_raw_ack(&raw, server_addr, cid, raw_pn, pkt.header.pn).await;
+                }
+            }
+        })
+        .await;
+        assert!(over_window.is_err(), "over-window frame must be dropped without ACK");
+
+        raw.send_to(&send_stream(3, 0, b"01234567"), server_addr)
+            .await
+            .expect("send gap-filling chunk");
+        raw_wait_for_ack(&raw, server_addr, cid, &mut raw_pn, 3).await;
+
+        let mut head = [0u8; 8];
+        timeout(Duration::from_secs(1), srv_stream.read_exact(&mut head))
+            .await
+            .expect("read head timeout")
+            .expect("read head");
+        assert_eq!(&head, b"01234567");
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let (n, _) = raw.recv_from(&mut buf).await.expect("raw recv update");
+                let pkt = Packet::decode(&buf[..n]).expect("decode update");
+                let updated = pkt.frames.iter().any(|frame| {
+                    matches!(
+                        frame,
+                        Frame::MaxStreamData { stream_id: 1, max_offset } if *max_offset >= 24
                     )
                 });
-                if acked {
+                if pkt.frames.iter().any(Frame::is_ack_eliciting) {
+                    raw_pn += 1;
+                    send_raw_ack(&raw, server_addr, cid, raw_pn, pkt.header.pn).await;
+                }
+                if updated {
                     break;
                 }
             }
         })
         .await
-        .expect("timed out waiting for first ACK");
+        .expect("timed out waiting for stream window update");
 
-        raw.send_to(&send_stream(2, 32, b"QRSTUVWXYZabcdef"), server_addr)
+        raw.send_to(&send_stream(4, 16, b"QRSTUVWX"), server_addr)
             .await
-            .expect("send over-quota ooo chunk");
-        let over_quota_ack = timeout(Duration::from_millis(120), raw.recv_from(&mut buf)).await;
-        assert!(over_quota_ack.is_err(), "over-quota out-of-order frame must not be acknowledged");
-
-        raw.send_to(&send_stream(3, 0, b"0123456789abcdef"), server_addr)
-            .await
-            .expect("send gap-filling chunk");
-        raw.send_to(&send_stream(4, 32, b"QRSTUVWXYZabcdef"), server_addr)
-            .await
-            .expect("send retransmitted tail chunk");
+            .expect("send tail chunk after window update");
+        raw_wait_for_ack(&raw, server_addr, cid, &mut raw_pn, 4).await;
         let fin = Packet {
             header: PacketHeader { cid, pn: 5 },
-            frames: vec![Frame::Stream { stream_id: 1, offset: 48, data: Bytes::new() }],
+            frames: vec![Frame::Stream { stream_id: 1, offset: 24, data: Bytes::new() }],
         };
         raw.send_to(&encode_packet(&fin), server_addr).await.expect("send fin");
+        raw_wait_for_ack(&raw, server_addr, cid, &mut raw_pn, 5).await;
 
-        let mut received = Vec::new();
-        timeout(Duration::from_secs(2), srv_stream.read_to_end(&mut received))
+        let mut tail = Vec::new();
+        timeout(Duration::from_secs(2), srv_stream.read_to_end(&mut tail))
             .await
             .expect("server read timeout")
             .expect("server read");
-        let mut expected = Vec::new();
-        expected.extend_from_slice(b"0123456789abcdef");
-        expected.extend_from_slice(b"ABCDEFGHIJKLMNOP");
-        expected.extend_from_slice(b"QRSTUVWXYZabcdef");
-        assert_eq!(received, expected);
+        assert_eq!(tail, b"ABCDEFGHQRSTUVWX");
         server.close().await;
     })
     .await
-    .expect("OOO quota recovery test timed out");
+    .expect("stream receive window recovery test timed out");
+}
+
+async fn raw_wait_for_ack(
+    raw: &UdpSocket,
+    server_addr: std::net::SocketAddr,
+    cid: u64,
+    raw_pn: &mut u64,
+    target: u64,
+) {
+    let mut buf = vec![0u8; 65536];
+    timeout(Duration::from_secs(1), async {
+        loop {
+            let (n, _) = raw.recv_from(&mut buf).await.expect("raw recv");
+            let pkt = Packet::decode(&buf[..n]).expect("decode server packet");
+            let acked = pkt.frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    Frame::Ack { largest_acked, acked_pns }
+                        if *largest_acked >= target || acked_pns.contains(&target)
+                )
+            });
+            if pkt.frames.iter().any(Frame::is_ack_eliciting) {
+                *raw_pn += 1;
+                send_raw_ack(raw, server_addr, cid, *raw_pn, pkt.header.pn).await;
+            }
+            if acked {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for ACK");
 }

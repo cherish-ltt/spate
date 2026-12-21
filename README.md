@@ -32,7 +32,8 @@
 - **RFC 8899 DPLPMTUD**：基于标准 `Stream` 帧探测路径 MTU，默认 `1337B` 安全起步，路径支持时自动升至 `4096 / 9181B`；普通数据帧严格不超过当前安全分片，探测失败按已确认包数指数退避并拆片回退，连接迁移时重置。
 - **高丢包快恢复**：动态惰性 PTO 定时器、约 `2×RTT` 的 Tail Loss Probe、冗余 ACK 历史、非拥塞随机丢包下保持 `cwnd` 与尾部冗余；单连接在途字节上限 `max_inflight_bytes` 默认 `2 MiB` 且可配置。
 - **CID 无状态连接迁移**：基于 64 位 Connection ID（`CID`）路由，客户端切换端口或网络后服务端自动更新对端地址与 ingress socket，传输无缝继续。
-- **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、乱序缓冲区内存配额、空闲超时、`ConnectionClose` 优雅关闭与无锁原子指标 `ConnectionStats`；乱序配额满载时拒绝对丢弃分片回传 ACK，避免永久缺口截断。
+- **流控与内存有界**：每流 `max_stream_recv_bytes`（默认 `4 MiB`）+ 每连接 `max_conn_recv_bytes`（默认 `16 MiB`）双层接收窗口，配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测；每连接发送缓冲预算 `max_send_buffer_bytes`（默认 `4 MiB`，每流子预算 `2 MiB`）、`max_accept_backlog`（默认 `1024`）与默认 `max_connections = 1024`，避免慢消费者或无人 `accept` 时内存无界增长。线协议扩展不兼容旧版对端。
+- **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、每流/连接接收窗口、发送缓冲预算、空闲超时、`ConnectionClose` 优雅关闭与无锁原子指标 `ConnectionStats` / `EndpointStats`；超窗帧丢弃且不回 ACK，由发送端可靠重传恢复。
 
 ## 构建与运行
 

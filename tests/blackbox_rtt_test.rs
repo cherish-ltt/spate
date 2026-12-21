@@ -117,8 +117,9 @@ async fn rtt_small_message_echo_meets_latency_bounds() {
         if ms == 10 {
             assert_eq!(retransmitted, 0, "RTT {ms}ms echo retransmitted {retransmitted} packets");
         } else {
-            // 默认 rto = 70ms 下，高 RTT 初始阶段会激进重传以换取更快恢复。
-            assert!(retransmitted <= 15, "RTT {ms}ms echo retransmitted {retransmitted} packets");
+            // 默认 rto = 70ms 下，高 RTT 初始阶段会激进重传以换取更快恢复；
+            // 含初始 MAX_DATA/MAX_STREAM_DATA 可靠控制帧的 PTO 重传，实测峰值 30。
+            assert!(retransmitted <= 40, "RTT {ms}ms echo retransmitted {retransmitted} packets");
         }
     }
 }
@@ -305,4 +306,57 @@ async fn rtt_tail_loss_probe_recovers_before_full_pto() {
     server.close().await;
     client.close().await;
     drop((srv_conn, stream, proxy));
+}
+
+const FLOW_RTT_CASES_MS: [u64; 9] = [10, 50, 100, 200, 300, 400, 500, 600, 700];
+const FLOW_BULK_BYTES: usize = 256 * 1024;
+
+#[tokio::test]
+async fn rtt_flow_control_window_updates_complete_within_bounds() {
+    for ms in FLOW_RTT_CASES_MS {
+        let rtt = Duration::from_millis(ms);
+        let cfg = EndpointConfig {
+            max_stream_recv_bytes: 96 * 1024,
+            max_conn_recv_bytes: 128 * 1024,
+            ..test_config()
+        };
+        let server =
+            Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.expect("bind server");
+        let server_addr = server.local_addr().expect("server local addr");
+        let proxy = spawn_rtt_proxy(server_addr, rtt).await;
+        let payload = common::make_payload(0x5254_5503, FLOW_BULK_BYTES);
+        let expected = payload.clone();
+
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.expect("server accept");
+            let mut stream = conn.accept_stream().await.expect("server accept stream");
+            let mut received = Vec::with_capacity(FLOW_BULK_BYTES);
+            stream.read_to_end(&mut received).await.expect("server read bulk");
+            (server, conn, received)
+        });
+
+        let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
+        let conn = client.connect(proxy.addr, 0x5254_5503).await.expect("client connect");
+        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let start = Instant::now();
+        stream.write_all(&payload).await.expect("client write bulk");
+        stream.finish().await.expect("client finish bulk");
+        conn.flush().await.expect("client flush bulk");
+        let elapsed = start.elapsed();
+
+        let (server, srv_conn, received) = timeout(common::IO_TIMEOUT, server_task)
+            .await
+            .expect("server task timed out")
+            .expect("server task panicked");
+        assert_eq!(received, expected, "RTT {ms}ms flow-control payload mismatch");
+        let bound = rtt * 4 + Duration::from_millis(300);
+        println!("RTT {ms}ms flow-control bulk: elapsed={elapsed:?}");
+        assert!(
+            elapsed <= bound,
+            "RTT {ms}ms flow-control transfer took {elapsed:?}, expected <= {bound:?}"
+        );
+        server.close().await;
+        client.close().await;
+        drop((srv_conn, stream, proxy));
+    }
 }

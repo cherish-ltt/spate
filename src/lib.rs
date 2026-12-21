@@ -27,7 +27,9 @@
 //! # Quick Start
 //!
 //! Bind a server and client [`Endpoint`], establish a [`Connection`] over loopback UDP, stream
-//! data on stream `1`, and flush before closing:
+//! data on stream `1`, and flush before closing. Keep the server endpoint and connection alive
+//! until the client's `flush()` completes; dropping them aborts the connection actor and can drop
+//! delayed acknowledgements before the client observes them:
 //!
 //! ```rust
 //! use spate_udp::Endpoint;
@@ -43,8 +45,7 @@
 //!         let mut stream = conn.accept_stream().await.expect("accept stream");
 //!         let mut buf = Vec::new();
 //!         stream.read_to_end(&mut buf).await.unwrap();
-//!         server.close().await;
-//!         buf
+//!         (server, conn, stream, buf)
 //!     });
 //!
 //!     let client = Endpoint::bind("127.0.0.1:0").await?;
@@ -56,8 +57,9 @@
 //!     conn.close(0, b"done".as_slice()).await?;
 //!     client.close().await;
 //!
-//!     let received = server_task.await.unwrap();
+//!     let (server, _srv_conn, _srv_stream, received) = server_task.await.unwrap();
 //!     assert_eq!(received, b"hello spate");
+//!     server.close().await;
 //!     Ok(())
 //! }
 //! ```
@@ -94,15 +96,16 @@
 //!     let server_task = tokio::spawn(async move {
 //!         let srv_conn = server.accept().await.expect("accept connection");
 //!         let mut out = Vec::new();
+//!         let mut streams = Vec::new();
 //!         for _ in 0..2 {
 //!             let mut stream = srv_conn.accept_stream().await.expect("accept stream");
 //!             let mut data = Vec::new();
 //!             stream.read_to_end(&mut data).await.unwrap();
 //!             out.push((stream.stream_id(), data));
+//!             streams.push(stream);
 //!         }
 //!         out.sort_by_key(|(id, _)| *id);
-//!         server.close().await;
-//!         out
+//!         (server, srv_conn, streams, out)
 //!     });
 //!
 //!     let conn = client.connect(server_addr, 2002).await?;
@@ -123,11 +126,12 @@
 //!     conn.close(0, b"ok".as_slice()).await?;
 //!     client.close().await;
 //!
-//!     let results = server_task.await.unwrap();
+//!     let (server, _srv_conn, _srv_streams, results) = server_task.await.unwrap();
 //!     assert_eq!(
 //!         results,
 //!         vec![(1, b"stream-one".to_vec()), (2, b"stream-two".to_vec())]
 //!     );
+//!     server.close().await;
 //!     Ok(())
 //! }
 //! ```
@@ -155,8 +159,7 @@
 //!         stream.read_to_end(&mut data).await.unwrap();
 //!         let peer = srv_conn.peer_addr();
 //!         let migrations = srv_conn.stats().migrations;
-//!         server.close().await;
-//!         (data, peer, migrations)
+//!         (server, srv_conn, stream, data, peer, migrations)
 //!     });
 //!
 //!     let conn = client.connect(server_addr, 3003).await?;
@@ -171,10 +174,12 @@
 //!     conn.close(0, b"migrated".as_slice()).await?;
 //!     client.close().await;
 //!
-//!     let (received, observed_peer, migrations) = server_task.await.unwrap();
+//!     let (server, _srv_conn, _srv_stream, received, observed_peer, migrations) =
+//!         server_task.await.unwrap();
 //!     assert_eq!(received, b"before-after-migration");
 //!     assert_eq!(observed_peer, new_addr);
 //!     assert!(migrations >= 1);
+//!     server.close().await;
 //!     Ok(())
 //! }
 //! ```

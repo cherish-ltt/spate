@@ -8,20 +8,22 @@ Spate 采用 **多 Socket 独立接收 + 中央无锁解复用器 + Per-Connecti
   - `Endpoint` 最多持有 1 个 IPv4 与 1 个 IPv6 `UdpSocket`（总数至少 1 个）。IPv6 socket 在 `bind` 前通过 `socket2` 显式设置 `IPV6_V6ONLY=1`；双栈端口 `0` 自动协调为同一端口，第二族 `AddrInUse` 时最多重试 5 次（含首次），其他错误直接整体回滚并保留原始 `io::ErrorKind`。
   - 每个监听 socket 由独立接收任务持续读取，使用 `1 MiB` `BytesMut` Slab 接收数据报，每次唤醒通过 `drain_slab_burst` 批量排空最多 64 个就绪报文，再携带来源 socket 索引转发给中央 `DemuxRouter`；两族接收互不饿死。
   - 客户端单对端首个 `connect()` 自动关联目标地址族对应的监听 socket 的 `UdpSocket::connect()`，收发走 `try_send` / `recv_buf` 快路径；`connected_peer` 与“是否已有入站”状态按监听 socket 独立维护，服务端保持无连接 `recv_buf_from` / `try_send_to` 以支持多客户端及连接迁移。`connect` 目标为 IPv4-mapped IPv6 地址时自动规范化为 IPv4；无匹配地址族监听返回 `AddrNotAvailable`。
-  - `DemuxRouter` 独占连接表、`accept` 队列与配置，在 `dispatch` 内仅读取包头 8 字节 `CID` 与做无堆分配的 `Packet::validate_bytes` 边界检查；路由键仅为 `CID`，与本地监听地址/地址族无关，因此同一 CID 跨 socket 并发首次到达也只创建一个连接、只投递一次 `accept`。同批数据报聚合为 `PktBatch = Vec<InboundDatagram>`（含 `src_addr`、ingress `socket`、`connected` 标志与 `datagram`）投递；未知 `CID` 通过 `open_route` 在未超出全局 `max_connections` 时创建服务端 `ConnectionActor` 并推入 `accept()` 队列。
+  - `DemuxRouter` 独占连接表、`accept` 队列与配置，在 `dispatch` 内仅读取包头 8 字节 `CID` 与做无堆分配的 `Packet::validate_bytes` 边界检查；路由键仅为 `CID`，与本地监听地址/地址族无关，因此同一 CID 跨 socket 并发首次到达也只创建一个连接、只投递一次 `accept`。同批数据报聚合为 `PktBatch = Vec<InboundDatagram>`（含 `src_addr`、ingress `socket`、`connected` 标志与 `datagram`）投递；未知 `CID` 通过 `open_route` 在未超出全局 `max_connections` 时创建服务端 `ConnectionActor` 并推入 `accept()` 队列。`accept` 队列为有界通道，容量 `max_accept_backlog`（默认 `1024`）；队列满或 `accept` 端已关闭时直接丢弃新连接首包且不创建路由/Actor。`Endpoint::stats()` 返回 `EndpointStats { active_connections, accept_backlog }`。
 - **Connection Actor (`src/connection.rs`)**：
   - 独享 `ReliabilityState`、`PmtuState`、`HashMap<u64, StreamState>`、统一 `send_buf` 编码缓冲区、可复用 `ack_scratch` 及最近活跃时间戳 `last_activity`。
   - 连接记录最近一次收到报文的 ingress socket 与对应 `connected` 状态，回包始终通过该 socket 发出以保证源地址与协议族正确；跨监听地址（含 IPv4/IPv6 之间）迁移时同步更新 `peer_addr` 与 ingress socket。`Connection::migrate` / `migrate_socket` 继续使用连接自有 socket（`own_socket`），不受 Endpoint 监听集合限制。
   - 通过 `tokio::select!` 统一驱动批量收包（单轮最多 128 包 + 循环前 `pkt_rx` pre-drain）、迁移套接字直收（`own_socket` 直接在 Actor 内读取新 `UdpSocket`，无需额外转发任务）、`max_inflight_bytes`（默认 `2 MiB`，可配置）字节感知在途上限约束下的 32 包突发流发射（`drain_ready_streams`）、控制命令、流写入、延迟 ACK 定时器与惰性动态最早过期 `loss_timer`。
-  - 接收路径对单帧 `Frame::Stream` 走单遍校验直通快路径并零拷贝切片（保留 OOO 配额超限拒发 ACK 背压）；`handle_ack_bytes` 独立为子 `async fn` 将 `[0u64; 128]`（1 KiB）栈数组与主流收包 Future 状态机隔离；纯 ACK 发包在无 `outbound_filter` 时复用 `ack_scratch` 零堆分配直写 `send_buf`，收发指标按批累加提交 `ConnectionMetrics`。
+  - 接收路径对单帧 `Frame::Stream` 走单遍校验直通快路径并零拷贝切片，与乱序路径统一执行单流/连接接收窗口校验（超窗丢弃且不回 ACK）；`handle_ack_bytes` 独立为子 `async fn` 将 `[0u64; 128]`（1 KiB）栈数组与主流收包 Future 状态机隔离；纯 ACK 发包在无 `outbound_filter` 时复用 `ack_scratch` 零堆分配直写 `send_buf`，收发指标按批累加提交 `ConnectionMetrics`。
+  - 流控状态：每流维护 `recv_end`、`bytes_read`、`sent_max_stream_data`，每连接维护 `conn_bytes_recvd`、`conn_bytes_read`、`sent_max_data`；窗口上限为 `bytes_read + max_stream_recv_bytes` / `conn_bytes_read + max_conn_recv_bytes`。`poll_read` 归还读取额度，达到窗口 `1/8` 阈值或窗口曾被用满后读走任意字节时立即更新窗口；控制帧合并到单包发送。发送侧维护 `peer_max_stream_data`、`peer_max_data`、按流独立的阻塞集合与零窗口探测定时器（自适应 PTO 起步、指数退避上限 `5s`），收到额度更新后恢复就绪。
 - **Stream Multiplexer (`src/stream.rs`)**：
-  - 对上层暴露实现 `AsyncRead` / `AsyncWrite` 的 `Stream` 句柄，支持单次 `poll_read` 多分片合并读出。
-  - 发送侧使用 `256 KiB` 写分块（按 `2x` slab 容量预分配，配合 `WRITE_CHANNEL_CAPACITY = 8` 保持 `2 MiB` 写入配额并减少 4 倍通道投递），通过 `write_tx.try_reserve()` 走无 `Arc` 克隆快路径，在发送时按当前 `PmtuState` 实际切片并由 `ConnectionActor` 按流队列动态合并或拆片。
-  - 接收侧 `StreamRecvBuffer` 使用 `BTreeMap<u64, Bytes>` 零拷贝存储乱序分片（按 `pop_first` 连续弹出），通过 `insert_tracked` 在 OOO 配额超限时拒绝对丢弃包回传 ACK。
+  - 对上层暴露实现 `AsyncRead` / `AsyncWrite` 的 `Stream` 句柄，支持单次 `poll_read` 多分片合并读出；读取后通过 `read_credits` 原子累计归还接收窗口。
+  - 发送侧使用 `256 KiB` 写分块（按实际写入大小按需分配写 slab，不再为活跃写流固定预分配至少 512 KiB），通过 `write_tx.try_reserve()` 走无 `Arc` 克隆快路径，在发送时按当前 `PmtuState` 实际切片并由 `ConnectionActor` 按流队列动态合并或拆片。每连接发送缓冲预算 `max_send_buffer_bytes`（默认 `4 MiB`）覆盖写入通道排队、各流待发队列与未确认在途数据，每流子预算 `2 MiB`；按“已接受但尚未被连续确认的应用字节”计账，ACK 按流偏移合并推进连续确认位置后归还，重传与副本不重复扣减/归还。写块长度受 `min(write_block_size, max_send_buffer_bytes)` 限制，避免小预算下永久阻塞。
+  - 丢弃 `Stream` 句柄时通过原子标记通知 Actor：归还未读接收额度、清空接收缓存、发送可靠 `StopSending` 并标记停止接收；后续该流帧仅 ACK 丢弃。发送侧收到 `StopSending` 时丢弃待发队列、释放剩余预算、设置停止标志，后续写入/刷新/结束返回 `BrokenPipe`，已接收数据仍可读完。
+  - 接收侧 `StreamRecvBuffer` 使用 `BTreeMap<u64, Bytes>` 零拷贝存储乱序分片（按 `pop_first` 连续弹出），不再设置独立乱序配额，由单流/连接接收窗口统一约束。
 
 ## 2. 可靠性与恢复机制 (`ReliabilityState` 与 `PmtuState`)
 
-1. **在途跟踪与组联动确认**：`inflight_packets: BTreeMap<u64, (Instant, Vec<Frame>)>` 仅记录包含 `Frame::Stream` 的包；冗余发射的尾包与副本通过单映射 `dup_group: HashMap<u64, u64>` 关联同一组 ID，任意副本获确认即联动退役整组，避免虚假重传与流量放大。
+1. **在途跟踪与组联动确认**：`inflight_packets: BTreeMap<u64, (Instant, Vec<Frame>)>` 记录包含 ack-eliciting 帧（`Stream` 与可靠控制帧 `MaxStreamData`/`MaxData`/`StopSending`）的包；`WindowProbe`、`Ack`、`ConnectionClose` 不纳入。冗余发射的尾包与副本通过单映射 `dup_group: HashMap<u64, u64>` 关联同一组 ID，任意副本获确认即联动退役整组，避免虚假重传与流量放大。可靠控制帧随包一起由 PTO/RTO 重发；流数据 ACK 按流偏移合并推进连续确认位置，用于归还发送缓冲预算。
 2. **`u128` 滑动窗口 ACK 与高丢包恢复**：
    - 使用 `pending_mask` / `received_mask`（`u128` 位图 + `pending_overflow` 溢出兜底）O(1) 记录收包与补齐历史 ACK；
    - 结合 `loss_ewma` 损耗跟踪、时间阈值（最低 `250 us`）及包序差快速重传，采用紧凑型 `pto_timeout`（已测 RTT 下限 `300 us` / 未测 RTT 时尊重配置 `rto`（默认 `70 ms`）并按指数退避 / PTO 基数计入 `ack_delay` / 非拥塞 `loss_ewma > 400` 时保持 `shift = 0` 不倍增）与分级冗余发送（快重传 `1–2` 份、PTO 冗余上限放宽至 `16` 个过期包、尾包判定放宽至 `inflight_len <= 12` 最多 3 份副本），在非拥塞随机丢包下温和收敛 `cwnd`（保持 ≥ `3/4 max_cwnd`）。

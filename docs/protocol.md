@@ -30,8 +30,23 @@ Spate 采用大端序定长包头 + TLV（Type-Length-Value）帧结构，完全
 | `0x01` | `Stream` | `stream_id(u64)` + `offset(u64)` + `length(u16)` + `data([u8; length])` | 承载流数据；`length == 0` 表示对应 `offset` 的 `FIN` 结束标记 |
 | `0x02` | `Ack` | `largest_acked(u64)` + `count(u16)` + `acked_pns([u64; count])` | 向对端通告已成功接收的包序号集合 |
 | `0x03` | `ConnectionClose` | `error_code(u16)` + `reason_len(u16)` + `reason([u8; reason_len])` | 优雅终止连接并附带错误码与诊断原因；为保证单 UDP 数据报送达，`Connection::close` 限制 `reason.len() <= MAX_CLOSE_REASON_LEN`（`9195` 字节 = `9216 - 16 - 5`），超限返回 `InvalidInput` |
+| `0x04` | `MaxStreamData` | `stream_id(u64)` + `max_offset(u64)` | 可靠控制帧：通告单流接收窗口上限（绝对字节偏移），仅接受单调增大值；需 ACK 并由 PTO/RTO 重发 |
+| `0x05` | `MaxData` | `max_offset(u64)` | 可靠控制帧：通告连接级接收窗口上限（绝对字节偏移），仅接受单调增大值；需 ACK 并由 PTO/RTO 重发 |
+| `0x06` | `StopSending` | `stream_id(u64)` | 可靠控制帧：通知对端停止向该流发送数据；需 ACK 并由 PTO/RTO 重发 |
+| `0x07` | `WindowProbe` | `stream_id(u64)` | 不可靠探测帧：请求对端回复当前流/连接接收窗口上限（以可靠控制帧回复）；不触发 ACK，不纳入重传 |
 
 解码器 `Packet::decode_bytes` 对截断包头、未知帧类型、载荷长度越界与 `count * 8` 整数溢出均进行显式边界检查，安全返回 `Err(ProtocolError)`，绝不 panic。
+
+### 2.1 ACK 触发与可靠控制帧语义
+
+- 触发 ACK 的帧（ack-eliciting）：`Stream` 以及可靠控制帧 `MaxStreamData`、`MaxData`、`StopSending`；可靠控制帧与 `Stream` 数据一样纳入在途跟踪，丢包后由 PTO/RTO 重发，并在 ACK 到达后退役。
+- 不触发 ACK 的帧：`Ack`、`WindowProbe`、`ConnectionClose`；仅含这些帧的数据报不会触发 ACK 回包，也不进入重传跟踪。
+- 接收窗口与流控（兼容性：**线协议扩展，不兼容旧版对端**）：
+  - 每流与每连接分别维护绝对字节上限 `max_offset = bytes_read + 接收窗口`，初始额度为 `max_stream_recv_bytes` / `max_conn_recv_bytes`（默认 `4 MiB` / `16 MiB`），流/连接首次建立时立即通告；应用读取归还额度，累计达到窗口 `1/8` 或窗口曾被用满后读走任意字节时立即发送更新帧。
+  - 接收端对 `Stream` 帧统一执行窗口校验（快速路径与乱序路径一致）：`end = offset + len`，`new_bytes = end.saturating_sub(recv_end)`；超出单流或连接窗口时丢弃该帧且不回 ACK，由发送端重传恢复。
+  - 丢弃 `Stream` 句柄时立即释放未读额度、清空接收缓存、发送 `StopSending` 并标记停止接收；此后该流的 `Stream` 帧仅 ACK 丢弃，等待对端 FIN 或直接退役（本端已停止接收时发送 FIN 后即可退役）。
+  - 发送端以保守初始额度 `64 KiB`（每流与每连接）起步，收到 `MaxStreamData`/`MaxData` 后单调扩展；额度为 0 时按流独立阻塞，并通过不可靠 `WindowProbe`（初始间隔为自适应 PTO，指数退避上限 `5s`，收到额度更新后清零）探测零窗口，避免死锁。
+  - 收到 `StopSending` 后丢弃待发队列、释放发送缓冲预算并标记发送侧停止；后续 `write`/`flush`/`finish` 返回 `BrokenPipe`，`poll_read` 仍可读完已接收数据；对端发送侧停止不要求再发送 FIN。
 
 ## 3. 与 QUIC（RFC 9000 / RFC 9002）的对照取舍
 

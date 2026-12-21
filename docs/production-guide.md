@@ -15,9 +15,12 @@
 | `max_cwnd` | `128` | 最大在途包窗口（按基础 `1337B` 计 `128 * 1337B ≈ 167 KiB`；开启 DPLPMTUD 后实际在途字节随探测载荷增大，在公网/容器/跨区网络下兼顾吞吐与排队可控） |
 | `max_inflight_bytes` | `2 MiB` | 单连接在途字节上限（必须大于 0）；高延迟大带宽链路可按“带宽 × RTT”调大，结合 `max_connections` 评估内存占用 |
 | `fast_loss_threshold` | `Some(3)` | 包序号跳跃快速重传阈值；设为 `None` 可关闭 |
-| `max_connections` | `10_000` | 单 `Endpoint` 允许的最大活跃连接数（防新 CID 洪泛耗尽内存） |
+| `max_connections` | `1_024` | 单 `Endpoint` 允许的最大活跃连接数（防新 CID 洪泛耗尽内存） |
 | `max_concurrent_streams` | `1_024` | 单连接同时活跃的最大双向流数量 |
-| `max_stream_ooo_bytes` | `4 MiB` | 单流乱序缓冲 `StreamRecvBuffer` 最大内存配额 |
+| `max_stream_recv_bytes` | `4 MiB` | 单流接收窗口上限（`bytes_read + 该值`），超窗帧丢弃且不回 ACK |
+| `max_conn_recv_bytes` | `16 MiB` | 连接级总接收窗口上限（所有流共享，`conn_bytes_read + 该值`） |
+| `max_send_buffer_bytes` | `4 MiB` | 单连接发送缓冲预算（写入通道排队 + 各流待发队列 + 未确认在途数据），每流子预算 `2 MiB` |
+| `max_accept_backlog` | `1_024` | `accept()` 等待队列容量；队列满时丢弃新连接首包且不创建路由/Actor |
 | `idle_timeout` | `Some(30s)` | 连接空闲超时自动回收；`None` 表示关闭 |
 | `log_migrations` | `true` | 服务端检测到客户端地址迁移时是否在标准输出打印日志 |
 | `outbound_filter` | `None` | 发包前拦截钩子，可用于故障/丢包注入测试 |
@@ -45,8 +48,9 @@
 
 ## 2. 安全防护与资源回收
 
-- **连接数限额**：`run_demux` 在创建新连接前先清理已关闭通道的失效路由；若仍达到 `max_connections`，直接丢弃新连接首包。
-- **并发流与乱序内存防护**：双向 `finish()` 均已完成的流会立即释放 `max_concurrent_streams` 配额（本地 `open_stream` 超限返回错误；对端超出 `max_concurrent_streams` 的新建流帧会被丢弃且不回传 ACK，避免静默确认并允许空位释放后由重传恢复）；单流乱序缓冲达到 `max_stream_ooo_bytes` 时丢弃超限乱序分片且不再回传 ACK，形成真实接收窗口背压，缺口补齐后由发送端可靠重传恢复，确保大流量高丢包不截断。
+- **连接数与 accept 队列限额**：`run_demux` 在创建新连接前先清理已关闭通道的失效路由；若仍达到 `max_connections`，直接丢弃新连接首包。`accept()` 队列为有界通道（容量 `max_accept_backlog`），队列满或 `accept` 端关闭时丢弃新连接首包且不创建路由/Actor，避免无人消费 `accept` 时连接对象无限堆积。
+- **并发流与接收窗口内存防护**：双向 `finish()` 均已完成的流会立即释放 `max_concurrent_streams` 配额（本地 `open_stream` 超限返回错误；对端超出 `max_concurrent_streams` 的新建流帧会被丢弃且不回传 ACK，避免静默确认并允许空位释放后由重传恢复）。接收侧采用每流 `max_stream_recv_bytes` + 每连接 `max_conn_recv_bytes` 双层窗口：超窗 `Stream` 帧（含乱序）直接丢弃且不回 ACK，由发送端可靠重传恢复；应用 `poll_read` 归还额度，达到窗口 `1/8` 或窗口曾被用满后读走任意字节时立即发送 `MaxStreamData`/`MaxData` 更新。丢弃 `Stream` 句柄时立即释放未读额度、清空缓存并发送可靠 `StopSending`，对端停止该流发送并释放发送预算。发送端以保守初始额度 `64 KiB`（每流与每连接）起步，零额度流独立阻塞并通过不可靠 `WindowProbe`（自适应 PTO 起步、指数退避上限 `5s`）探测恢复。
+- **发送缓冲预算**：每连接 `max_send_buffer_bytes`（默认 `4 MiB`）约束写入通道排队、各流待发队列与未确认在途数据，每流子预算 `2 MiB`；ACK 按流偏移合并推进连续确认位置后归还预算，重传/副本不重复计账。写入在预算不足时异步等待，收到 `StopSending` 或连接终止时释放剩余预算并让后续写入返回 `BrokenPipe`。
 - **优雅关闭与空闲回收**：调用 `conn.close(error_code, reason)` 会发送 `ConnectionClose`（`0x03`）帧通知对端立即退出；`reason` 上限为 `MAX_CLOSE_REASON_LEN`（`9195` 字节），超限时返回 `InvalidInput` 且保持原连接打开以便重试，底层发送失败时如实返回 `io::Error`，对已关闭连接重复调用则幂等返回 `Ok(())`；超过 `idle_timeout` 无任何收发活动的连接会由惰性动态 `loss_timer` 自动回收，释放任务与通道资源。
 
 ## 3. 实时遥测 (`ConnectionStats`)
@@ -59,8 +63,10 @@
 - `migrations`
 - `srtt_us`（平滑 RTT，微秒）
 - `cwnd`（当前拥塞窗口）
+- `send_buffered_bytes`（当前占用发送缓冲预算的字节数：已接受但尚未连续确认）
+- `recv_buffered_bytes`（当前已接收但应用尚未读取的字节数）
 
-同时可通过 `conn.is_closed()` 查询连接是否已关闭，通过 `endpoint.close().await` 优雅停止端点解复用循环。
+同时可通过 `conn.is_closed()` 查询连接是否已关闭；调用 `endpoint.stats()` 获取 `EndpointStats { active_connections, accept_backlog }` 端点级快照；通过 `endpoint.close().await` 优雅停止端点解复用循环。
 
 > **`Connection::flush()` 语义**：等待全部已入队流数据及 FIN 被对端 ACK（不是仅把数据写入本机 UDP 套接字）。连续发送多条消息时应先全部写入，再统一调用一次 `flush()`；逐条 `write + flush` 会退化为逐条等待 RTT。
 

@@ -12,7 +12,7 @@
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **83/83 通过**（`1 ignored`）；新增黑盒 28/28 通过；Issue #1/#2 回归 10/10 通过；限时压测 1/1 通过（0 错误） |
+| 结果 | 默认套件 **87/87 通过**（`1 ignored`）；新增黑盒 30/30 通过（含带 RTT 黑盒 2/2）；Issue #1/#2 回归 10/10 通过；限时压测 1/1 通过（0 错误） |
 | 覆盖率 | 行 **98.72%**（3092/3132）、区域 98.64%、函数 98.62%（`cargo llvm-cov --fail-under-lines 80` 通过） |
 
 ## 2. 新增测试文件与运行命令
@@ -24,12 +24,13 @@
 | [`tests/blackbox_functional_test.rs`](../tests/blackbox_functional_test.rs) | 9 | 是 | 正常功能与状态流程 |
 | [`tests/blackbox_boundary_test.rs`](../tests/blackbox_boundary_test.rs) | 11 | 是 | 边界、畸形输入、协议编解码、乱序缓冲 |
 | [`tests/blackbox_concurrency_test.rs`](../tests/blackbox_concurrency_test.rs) | 6 | 是 | 并发竞争、丢包、连接限额 |
+| [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 2 | 是 | 10/50/100/200/300/400/500/600/700ms RTT 延迟代理下的 3×1KB 回显延迟与 128 KiB 传输完整性/耗时上限（含重传检查） |
 | [`tests/repro_stream_quota_leak.rs`](../tests/repro_stream_quota_leak.rs) | 6 | 是 | 缺陷 #1 回归测试（双向 FIN 释放配额、双顺序与超限抑制静默 ACK） |
 | [`tests/repro_close_reason.rs`](../tests/repro_close_reason.rs) | 4 | 是 | 缺陷 #2 回归测试（0/9195 送达；9196/65535/65536/70000 返回 `InvalidInput`） |
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：39 单元 + 2 smoke + 9 functional + 11 boundary + 6 concurrency + 3 e2e + 6 #1 回归 + 4 #2 回归 + 3 doctest = 83 通过
+# 默认套件：40 单元 + 2 smoke + 9 functional + 11 boundary + 6 concurrency + 2 RTT + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 3 doctest = 87 通过
 cargo test --workspace --all-features
 
 # 新增黑盒测试
@@ -37,6 +38,7 @@ cargo test --test smoke_test
 cargo test --test blackbox_functional_test
 cargo test --test blackbox_boundary_test
 cargo test --test blackbox_concurrency_test
+cargo test --test blackbox_rtt_test -- --nocapture
 
 # Issue #1 并发流配额回归测试（已默认启用）
 cargo test --test repro_stream_quota_leak
@@ -82,10 +84,11 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 乱序重组 | `StreamRecvBuffer` 重叠插入模型 fuzz（2000 轮）、quota/EOF 边界 | — | PASS |
 | 并发竞争 | 同 stream id 竞争、并发 flush、connect/close 循环、多客户端多流 | 超大规模并发 | PASS |
 | 限时压力 | 7 阶段 64B 回显阶梯压测（并发 1 → 4 → 16 → 64 → 128 → 1） | 多连接、跨主机、长时间稳定 | PASS |
+| 高 RTT 延迟与吞吐 | 10/50/100/200/300/400/500/600/700ms RTT（单向延迟 RTT/2）下的 3×1KB 回显与 128 KiB 单向传输延迟上限、完整性、重传检查 | 真实公网路径与真实网络丢包/乱序（RTT ≥ 300ms 下默认 RTO 误重传见 issue #8） | PASS |
 
 ### 3.3 尚未覆盖的场景
 
-- 跨主机/公网路径、真实网络 RTT/丢包/乱序、路径 MTU 变化与 DPLPMTUD 真实探测。
+- 跨主机/公网路径、真实网络丢包/乱序、路径 MTU 变化与 DPLPMTUD 真实探测（已通过本地延迟代理覆盖 10–300ms RTT，但不等同于真实公网）。
 - IPv6 地址族、非 macOS 平台（Linux/Windows）。
 - 超过 100s 的长时间稳定性、超过 128 并发流/单连接的规模压力。
 - `Connection::migrate_socket` 直接调用（`migrate()` 与既有 e2e 迁移已覆盖）。
@@ -159,4 +162,5 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - 所有测试只在 macOS 27.2.1（arm64）本地回环执行，未在 Linux/Windows 或真实网络验证。
 - 压测为 dev profile（opt-level 1）单轮观测，不能代表 release 构建或生产网络性能。
 - 未覆盖长时间稳定性（>100s）、大规模连接/流、IPv6、真实 MTU 探测路径。
+- 带 RTT 黑盒测试通过本地 UDP 延迟代理注入 10–700ms RTT（单向延迟 `RTT / 2`），不等同于真实公网链路；RTT ≥ 300ms 时默认 `rto = 300ms` 会触发首包 PTO 误重传（见 [issue #8](https://github.com/cherish-ltt/spate/issues/8)）。
 - 已报告的缺陷 #1 与 #2 均已修复，对应回归测试已移除 `#[ignore]` 并纳入默认测试套件。

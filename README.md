@@ -38,6 +38,7 @@
 ```bash
 cargo build
 cargo test
+cargo test --test blackbox_rtt_test -- --nocapture
 cargo bench --bench spate_bench
 ```
 

@@ -42,8 +42,8 @@ Spate 采用大端序定长包头 + TLV（Type-Length-Value）帧结构，完全
 - 触发 ACK 的帧（ack-eliciting）：`Stream` 以及可靠控制帧 `MaxStreamData`、`MaxData`、`StopSending`；可靠控制帧与 `Stream` 数据一样纳入在途跟踪，丢包后由 PTO/RTO 重发，并在 ACK 到达后退役。
 - 不触发 ACK 的帧：`Ack`、`WindowProbe`、`ConnectionClose`；仅含这些帧的数据报不会触发 ACK 回包，也不进入重传跟踪。
 - 接收窗口与流控（兼容性：**线协议扩展，不兼容旧版对端**）：
-  - 每流与每连接分别维护绝对字节上限 `max_offset = bytes_read + 接收窗口`，初始额度为 `max_stream_recv_bytes` / `max_conn_recv_bytes`（默认 `4 MiB` / `16 MiB`），流/连接首次建立时立即通告；应用读取归还额度，累计达到窗口 `1/8` 或窗口曾被用满后读走任意字节时立即发送更新帧。
-  - 接收端对 `Stream` 帧统一执行窗口校验（快速路径与乱序路径一致）：`end = offset + len`，`new_bytes = end.saturating_sub(recv_end)`；超出单流或连接窗口时丢弃该帧且不回 ACK，由发送端重传恢复。
+  - 每流与每连接分别维护绝对字节上限 `max_offset = bytes_read + 当前接收窗口`；连接窗口按 `global_buffer_bytes` 拆分出的接收池在活跃接收连接间均分并 clamp 到 `[64 KiB, max_conn_recv_bytes]`，每流窗口再按连接窗口在活跃接收流间均分（保底 `64 KiB`）。接收端初始通告与对端初始发送信用一致为 `64 KiB`（每流与每连接），保证初始信用内数据不会被动态窗口拒绝；流/连接首次建立时立即通告当前窗口（`64 KiB` 保底）；后续仅在对端填满当前通告窗口或应用已读字节累计达到当前窗口 `1/8` 时发送更新帧，动态窗口增长本身不立即重发可靠控制帧。对端发送端仍以 `64 KiB` 初始信用起步，收到 `MaxStreamData`/`MaxData` 后单调扩展。
+  - 接收端对 `Stream` 帧统一执行窗口校验（快速路径与乱序路径一致）：`end = offset + len`，`new_bytes = end.saturating_sub(recv_end)`；超出当前单流或连接窗口时丢弃该帧且不回 ACK，由发送端重传恢复。动态份额下调时已缓冲未读数据保留，后续超窗帧丢弃等待重传。
   - 丢弃 `Stream` 句柄时立即释放未读额度、清空接收缓存、发送 `StopSending` 并标记停止接收；此后该流的 `Stream` 帧仅 ACK 丢弃，等待对端 FIN 或直接退役（本端已停止接收时发送 FIN 后即可退役）。
   - 发送端以保守初始额度 `64 KiB`（每流与每连接）起步，收到 `MaxStreamData`/`MaxData` 后单调扩展；额度为 0 时按流独立阻塞，并通过不可靠 `WindowProbe`（初始间隔为自适应 PTO，指数退避上限 `5s`，收到额度更新后清零）探测零窗口，避免死锁。
   - 收到 `StopSending` 后丢弃待发队列、释放发送缓冲预算并标记发送侧停止；后续 `write`/`flush`/`finish` 返回 `BrokenPipe`，`poll_read` 仍可读完已接收数据；对端发送侧停止不要求再发送 FIN。

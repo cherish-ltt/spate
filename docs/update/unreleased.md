@@ -6,3 +6,4 @@
 
 - **文档**：`README.md` 中的版本更新日志链接改为 `<details>` 折叠展示（commit `a960e04`）。
 - **规范**：`AGENTS.md` 更新 README 与版本更新记录规范，未发布改动统一记录到 `docs/update/unreleased.md`，发版时统一消费（commit `a960e04`）。
+- **规范**：`docs/update/unreleased.md` 改动条目必须附带对应 commit hash，写入 `AGENTS.md` 11.4（commit `7e19e96`）。

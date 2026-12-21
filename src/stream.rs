@@ -35,6 +35,7 @@ pub(crate) struct StreamFlowControl {
     pub(crate) stopped: Arc<AtomicBool>,
     pub(crate) read_credits: Arc<AtomicU64>,
     pub(crate) credits_dirty: Arc<AtomicBool>,
+    pub(crate) dropped_dirty: Arc<AtomicBool>,
     pub(crate) handle_dropped: Arc<AtomicBool>,
     pub(crate) credit_notify: Arc<Notify>,
 }
@@ -413,6 +414,7 @@ pub struct Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.flow.handle_dropped.store(true, Ordering::Release);
+        self.flow.dropped_dirty.store(true, Ordering::Release);
         self.flow.credit_notify.notify_one();
         self.flow.stream_budget.close();
     }
@@ -656,6 +658,7 @@ mod tests {
             stopped: Arc::new(AtomicBool::new(false)),
             read_credits: Arc::new(AtomicU64::new(0)),
             credits_dirty: Arc::new(AtomicBool::new(false)),
+            dropped_dirty: Arc::new(AtomicBool::new(false)),
             handle_dropped: Arc::new(AtomicBool::new(false)),
             credit_notify: Arc::new(Notify::new()),
         }

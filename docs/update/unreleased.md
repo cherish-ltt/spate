@@ -4,6 +4,9 @@
 
 ## 变更记录
 
+- **性能（Issue #13）**：默认发送缓冲预算由每连接 `4 MiB` / 每流 `2 MiB` 调整为每连接 `1 MiB` / 每流 `512 KiB`（每流实际取 `min(512 KiB, max_send_buffer_bytes)`）；修正后探针实测默认配置满载每连接内存由约 `3.01 MiB` 降至 `1.16 MiB`（`-61%`），RTT 基准 10–700ms 全档波动 ≤5%，`blackbox_rtt_test` 5/5 阈值不变；新增默认每流/每连接发送预算黑盒测试（`blackbox_flow_control_test.rs` 6→8），同步更新 `README.md`、`docs/architecture.md`、`docs/production-guide.md`、`docs/benchmarks.md`（含内存基准与 RTT 对比）与 `docs/blackbox-testing.md`（commit `4469750`）。
+- **工具**：修正 `examples/inflight_mem_probe.rs` 在空闲/非写入场景也每连接分配 `256 KiB` `flood_buf` 的探针自身内存偏差，并新增默认配置满载场景（`default config live`）；修正后空闲连接实测约 `0.04–0.05 MiB/连接`（commit `b1e61e6`）。
+- **规范**：新增 `AGENTS.md` 11.9「RTT 优先的性能验收与内存取舍原则」，明确性能验收以 10–700ms RTT 场景为主、0 RTT 本地回环吞吐仅作记录，并要求 `README.md` 性能概览以 RTT 实测为主表；`README.md` 性能概览改为 10–700ms RTT 基准主表，原 0 RTT 本地回环吞吐表折叠保留；`docs/benchmarks.md` 补充验收口径说明（commit `a5ce537`）。
 - **文档**：修正 `src/lib.rs` 三个 doctest 示例中服务端在客户端 `flush()` 完成前关闭 Endpoint/释放 Connection 的生命周期竞态，避免延迟 ACK 丢失导致 `ConnectionRefused`（commit `bd23376`）。
 - **测试**：修复发送预算黑盒测试原始 UDP 对端丢弃首包及提前停止 ACK 导致的 CI 超时竞态，改为完整记录首包、对重传数据去重并持续 ACK 直至写任务完成（commit `d5f8cde`）。
 - **文档**：为 `Stream`、`StreamRecvBuffer`、`EndpointConfig` 流控字段、`Connection::open_stream`/`accept_stream` 与 `ConnectionStats` 增加 rustdoc 注释，明确字节流无业务帧边界、读取即归还窗口、下游队列丢弃不可恢复及有界队列/批量帧/消息额度建议（commit `ae45918`）。

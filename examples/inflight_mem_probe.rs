@@ -20,16 +20,20 @@ fn rss_bytes(pid: u32) -> u64 {
 
 async fn run_server(inflight: usize, max_cwnd: usize, chunk: usize, mode: &str) {
     let flood = mode != "idle";
-    let config = EndpointConfig {
-        max_chunk_size: chunk,
-        max_cwnd,
-        initial_cwnd: max_cwnd,
-        max_inflight_bytes: inflight,
-        idle_timeout: None,
-        log_migrations: false,
-        rto: Duration::from_millis(1000),
-        outbound_filter: (mode == "blackhole").then(drop_large_stream_frames),
-        ..EndpointConfig::default()
+    let config = if mode == "default_live" {
+        EndpointConfig { log_migrations: false, ..EndpointConfig::default() }
+    } else {
+        EndpointConfig {
+            max_chunk_size: chunk,
+            max_cwnd,
+            initial_cwnd: max_cwnd,
+            max_inflight_bytes: inflight,
+            idle_timeout: None,
+            log_migrations: false,
+            rto: Duration::from_millis(1000),
+            outbound_filter: (mode == "blackhole").then(drop_large_stream_frames),
+            ..EndpointConfig::default()
+        }
     };
     let server = Endpoint::bind_with_config("127.0.0.1:0", config).await.unwrap();
     let addr = server.local_addr().unwrap();
@@ -39,10 +43,10 @@ async fn run_server(inflight: usize, max_cwnd: usize, chunk: usize, mode: &str) 
     let mut kept = Vec::new();
     loop {
         let Some(conn) = server.accept().await else { break };
-        let flood_buf = vec![0xABu8; 256 * 1024];
         kept.push(tokio::spawn(async move {
             let Some(mut stream) = conn.accept_stream().await else { return };
             if flood {
+                let flood_buf = vec![0xABu8; 256 * 1024];
                 loop {
                     if stream.write_all(&flood_buf).await.is_err() {
                         break;
@@ -99,7 +103,7 @@ async fn measure(scenario: &Scenario, conns: usize) -> (u64, u64) {
         ..EndpointConfig::default()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.unwrap();
-    let live = scenario.mode == "live";
+    let live = matches!(scenario.mode, "live" | "default_live");
     let mut handles = Vec::new();
     for i in 0..conns {
         let conn = client.connect(addr, 0xA000 + i as u64).await.unwrap();
@@ -202,6 +206,13 @@ async fn main() {
             max_cwnd: 128,
             chunk: 1337,
             mode: "live",
+        },
+        Scenario {
+            name: "default config live",
+            inflight: 2 << 20,
+            max_cwnd: 128,
+            chunk: 1337,
+            mode: "default_live",
         },
     ];
     println!("conns={conns}");

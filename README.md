@@ -32,7 +32,7 @@
 - **RFC 8899 DPLPMTUD**：基于标准 `Stream` 帧探测路径 MTU，默认 `1337B` 安全起步，路径支持时自动升至 `4096 / 9181B`；普通数据帧严格不超过当前安全分片，探测失败按已确认包数指数退避并拆片回退，连接迁移时重置。
 - **高丢包快恢复**：动态惰性 PTO 定时器、约 `2×RTT` 的 Tail Loss Probe、冗余 ACK 历史、非拥塞随机丢包下保持 `cwnd` 与尾部冗余；单连接在途字节上限 `max_inflight_bytes` 默认 `2 MiB` 且可配置。
 - **CID 无状态连接迁移**：基于 64 位 Connection ID（`CID`）路由，客户端切换端口或网络后服务端自动更新对端地址与 ingress socket，传输无缝继续。
-- **流控与内存有界**：每流 `max_stream_recv_bytes`（默认 `4 MiB`）+ 每连接 `max_conn_recv_bytes`（默认 `16 MiB`）双层接收窗口，配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测；每连接发送缓冲预算 `max_send_buffer_bytes`（默认 `4 MiB`，每流子预算 `2 MiB`）、`max_accept_backlog`（默认 `1024`）与默认 `max_connections = 1024`，避免慢消费者或无人 `accept` 时内存无界增长。线协议扩展不兼容旧版对端。
+- **流控与内存有界**：每流 `max_stream_recv_bytes`（默认 `4 MiB`）+ 每连接 `max_conn_recv_bytes`（默认 `16 MiB`）双层接收窗口，配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测；每连接发送缓冲预算 `max_send_buffer_bytes`（默认 `1 MiB`，每流子预算 `512 KiB`）、`max_accept_backlog`（默认 `1024`）与默认 `max_connections = 1024`，避免慢消费者或无人 `accept` 时内存无界增长。线协议扩展不兼容旧版对端。
 - **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、每流/连接接收窗口、发送缓冲预算、空闲超时、`ConnectionClose` 优雅关闭与无锁原子指标 `ConnectionStats` / `EndpointStats`；超窗帧丢弃且不回 ACK，由发送端可靠重传恢复。
 
 ## 构建与运行
@@ -86,7 +86,28 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-## 性能概览（默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD，`64/128` 窗口，Apple M1 Pro macOS 本地回环）
+## 性能概览（10–700ms RTT 延迟代理实测，Apple M1 Pro macOS）
+
+性能验收与后续更新以带 RTT 的实测结果为主。以下为 `docs/benchmarks.md` 第 6.3.1 节的 release 基准实测（默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD、`64/128` 窗口、默认发送缓冲预算每连接 `1 MiB` / 每流 `512 KiB`；每档 10 samples，本地 UDP 延迟代理按 `RTT / 2` 双向注入）：
+
+| RTT | `spate_rtt_latency` 中位耗时（3×1KB 回显） | `spate_rtt_throughput` 中位耗时（128 KiB 单向） | `spate_rtt_throughput` 吞吐 |
+| ---: | ---: | ---: | ---: |
+| 10ms | 17.40 ms | 40.40 ms | 3.09 MiB/s |
+| 50ms | 58.15 ms | 130.96 ms | 977.4 KiB/s |
+| 100ms | 105.83 ms | 277.77 ms | 460.8 KiB/s |
+| 200ms | 206.90 ms | 428.61 ms | 298.6 KiB/s |
+| 300ms | 306.99 ms | 643.59 ms | 198.9 KiB/s |
+| 400ms | 412.26 ms | 826.22 ms | 154.9 KiB/s |
+| 500ms | 507.95 ms | 1.0350 s | 123.7 KiB/s |
+| 600ms | 606.96 ms | 1.2265 s | 104.4 KiB/s |
+| 700ms | 709.93 ms | 1.4258 s | 89.8 KiB/s |
+
+> 注：RTT 基准每次迭代包含本地端点创建/关闭与 PMTU 状态推进，不等同于真实公网表现；完整方法、10–700ms 黑盒测试延迟与重传数据见 [docs/benchmarks.md](docs/benchmarks.md)。
+
+<details>
+<summary>0 RTT 本地回环吞吐（参考，非主要验收）</summary>
+
+默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD，`64/128` 窗口，Apple M1 Pro macOS 本地回环：
 
 | 场景 | 传输量 | 平均耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -98,6 +119,8 @@ async fn main() -> std::io::Result<()> {
 | `30%` 丢包 | 10 MiB | 10.33 ms | **968.40 MiB/s** | ~8,124 Mbps |
 | `50%` 丢包 | 5 MiB | 6.54 ms | **765.01 MiB/s** | ~6,417 Mbps |
 | `70%` 丢包 | 1 MiB | 3.88 ms | **257.46 MiB/s** | ~2,160 Mbps |
+
+</details>
 
 ## 补充文档
 

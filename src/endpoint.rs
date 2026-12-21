@@ -33,6 +33,7 @@ pub struct EndpointConfig {
     pub initial_cwnd: usize,
     pub min_cwnd: usize,
     pub max_cwnd: usize,
+    pub max_inflight_bytes: usize,
     pub fast_loss_threshold: Option<u64>,
     pub max_connections: usize,
     pub max_concurrent_streams: usize,
@@ -55,12 +56,13 @@ impl Default for EndpointConfig {
     fn default() -> Self {
         Self {
             max_chunk_size: 1337,
-            rto: Duration::from_millis(300),
+            rto: Duration::from_millis(70),
             ack_delay: Duration::from_millis(5),
             ack_batch_threshold: 8,
             initial_cwnd: 64,
             min_cwnd: 8,
             max_cwnd: 128,
+            max_inflight_bytes: 2 * 1024 * 1024,
             fast_loss_threshold: Some(3),
             max_connections: 10_000,
             max_concurrent_streams: 1_024,
@@ -86,6 +88,7 @@ impl EndpointConfig {
         if self.min_cwnd == 0
             || self.max_cwnd < self.min_cwnd
             || self.rto.is_zero()
+            || self.max_inflight_bytes == 0
             || self.ack_batch_threshold == 0
             || self.max_connections == 0
             || self.max_concurrent_streams == 0
@@ -443,10 +446,14 @@ mod tests {
 
     #[tokio::test]
     async fn config_validation_and_max_connections_limit() {
+        let defaults = EndpointConfig::default();
+        assert_eq!(defaults.rto, Duration::from_millis(70));
+        assert_eq!(defaults.max_inflight_bytes, 2 * 1024 * 1024);
         let invalid_cases = [
             EndpointConfig { max_chunk_size: 0, ..EndpointConfig::default() },
             EndpointConfig { min_cwnd: 0, ..EndpointConfig::default() },
             EndpointConfig { rto: Duration::ZERO, ..EndpointConfig::default() },
+            EndpointConfig { max_inflight_bytes: 0, ..EndpointConfig::default() },
             EndpointConfig { ack_batch_threshold: 0, ..EndpointConfig::default() },
             EndpointConfig { max_connections: 0, ..EndpointConfig::default() },
             EndpointConfig { idle_timeout: Some(Duration::ZERO), ..EndpointConfig::default() },

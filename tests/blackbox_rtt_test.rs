@@ -1,14 +1,16 @@
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use spate_udp::{Endpoint, EndpointConfig};
+use spate_udp::{Endpoint, EndpointConfig, Frame, OutboundFilter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
 use common::rtt_proxy::spawn_rtt_proxy;
 
-const RTT_CASES_MS: [u64; 9] = [10, 50, 100, 200, 300, 400, 500, 600, 700];
+const RTT_CASES_MS: [u64; 11] = [10, 50, 100, 200, 270, 300, 400, 500, 540, 600, 700];
 const MESSAGE_COUNT: usize = 3;
 const MESSAGE_LEN: usize = 1024;
 const BULK_BYTES: usize = 128 * 1024;
@@ -109,14 +111,14 @@ async fn rtt_small_message_echo_meets_latency_bounds() {
     for ms in RTT_CASES_MS {
         let rtt = Duration::from_millis(ms);
         let (elapsed, retransmitted) = echo_once(rtt).await;
-        let bound = rtt + Duration::from_millis(400);
+        let bound = rtt + Duration::from_millis(150);
         println!("RTT {ms}ms echo: elapsed={elapsed:?}, retransmitted={retransmitted}");
         assert!(elapsed <= bound, "RTT {ms}ms echo took {elapsed:?}, expected <= {bound:?}");
-        if ms < 300 {
+        if ms == 10 {
             assert_eq!(retransmitted, 0, "RTT {ms}ms echo retransmitted {retransmitted} packets");
         } else {
-            // 默认 rto = 300ms 在 RTT >= 300ms 下会触发首包 PTO 误重传，见 issue #8。
-            assert!(retransmitted <= 8, "RTT {ms}ms echo retransmitted {retransmitted} packets");
+            // 默认 rto = 70ms 下，高 RTT 初始阶段会激进重传以换取更快恢复。
+            assert!(retransmitted <= 15, "RTT {ms}ms echo retransmitted {retransmitted} packets");
         }
     }
 }
@@ -126,22 +128,181 @@ async fn rtt_bulk_transfer_completes_within_bounds() {
     for ms in RTT_CASES_MS {
         let rtt = Duration::from_millis(ms);
         let (elapsed, retransmitted) = bulk_once(rtt).await;
-        let bound = rtt * 4 + Duration::from_millis(500);
+        let bound = rtt * 2 + Duration::from_millis(300);
         println!("RTT {ms}ms bulk: elapsed={elapsed:?}, retransmitted={retransmitted}");
         assert!(
             elapsed <= bound,
             "RTT {ms}ms bulk transfer took {elapsed:?}, expected <= {bound:?}"
         );
-        if ms < 300 {
+        if ms == 10 {
             assert_eq!(
                 retransmitted, 0,
                 "RTT {ms}ms bulk transfer retransmitted {retransmitted} packets"
             );
         } else {
-            // 默认 rto = 300ms 在 RTT >= 300ms 下会触发首包 PTO 误重传，见 issue #8。
-            println!(
-                "RTT {ms}ms bulk transfer retransmitted={retransmitted} (default RTO, issue #8)"
+            assert!(
+                retransmitted <= 256,
+                "RTT {ms}ms bulk transfer retransmitted {retransmitted} packets"
             );
         }
     }
+}
+
+struct PacketCapture {
+    max_packet: AtomicUsize,
+    max_stream_data: AtomicUsize,
+}
+
+impl PacketCapture {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { max_packet: AtomicUsize::new(0), max_stream_data: AtomicUsize::new(0) })
+    }
+
+    fn reset(&self) {
+        self.max_packet.store(0, Ordering::Relaxed);
+        self.max_stream_data.store(0, Ordering::Relaxed);
+    }
+
+    fn filter(self: &Arc<Self>) -> OutboundFilter {
+        let capture = self.clone();
+        Arc::new(move |pkt, _| {
+            capture.max_packet.fetch_max(pkt.encoded_len(), Ordering::Relaxed);
+            for frame in &pkt.frames {
+                if let Frame::Stream { data, .. } = frame {
+                    capture.max_stream_data.fetch_max(data.len(), Ordering::Relaxed);
+                }
+            }
+            true
+        })
+    }
+}
+
+#[tokio::test]
+async fn rtt_pmtu_warmup_merge_never_exceeds_chunk_size() {
+    let rtt = Duration::from_millis(10);
+    let capture = PacketCapture::new();
+    let cfg = EndpointConfig {
+        log_migrations: false,
+        outbound_filter: Some(capture.filter()),
+        ..EndpointConfig::default()
+    };
+    let server =
+        Endpoint::bind_with_config("127.0.0.1:0", test_config()).await.expect("bind server");
+    let server_addr = server.local_addr().expect("server local addr");
+    let proxy = spawn_rtt_proxy(server_addr, rtt).await;
+    let merged = common::make_payload(0x5254_5404, MESSAGE_COUNT * MESSAGE_LEN);
+    let probe_payload = common::make_payload(0x5254_5405, 4096);
+    let expected_merged = merged.clone();
+    let expected_probe = probe_payload.clone();
+
+    let server_task = tokio::spawn(async move {
+        let conn = server.accept().await.expect("server accept");
+        let mut stream = conn.accept_stream().await.expect("server accept stream");
+        let mut warm = [0u8; 8];
+        stream.read_exact(&mut warm).await.expect("server read warmup 1");
+        assert_eq!(&warm, b"warmup-1");
+        stream.read_exact(&mut warm).await.expect("server read warmup 2");
+        assert_eq!(&warm, b"warmup-2");
+        let mut merged_buf = vec![0u8; expected_merged.len()];
+        stream.read_exact(&mut merged_buf).await.expect("server read merged");
+        assert_eq!(merged_buf, expected_merged);
+        let mut probe_buf = vec![0u8; expected_probe.len()];
+        stream.read_exact(&mut probe_buf).await.expect("server read probe");
+        assert_eq!(probe_buf, expected_probe);
+        (server, conn)
+    });
+
+    let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
+    let conn = client.connect(proxy.addr, 0x5254_5403).await.expect("client connect");
+    let mut stream = conn.open_stream(1).await.expect("open stream");
+    stream.write_all(b"warmup-1").await.expect("client write warmup 1");
+    conn.flush().await.expect("client flush warmup 1");
+    stream.write_all(b"warmup-2").await.expect("client write warmup 2");
+    conn.flush().await.expect("client flush warmup 2");
+
+    capture.reset();
+    for i in 0..MESSAGE_COUNT {
+        let offset = i * MESSAGE_LEN;
+        stream.write_all(&merged[offset..offset + MESSAGE_LEN]).await.expect("client write merged");
+    }
+    conn.flush().await.expect("client flush merged");
+    let max_packet = capture.max_packet.load(Ordering::Relaxed);
+    let max_stream = capture.max_stream_data.load(Ordering::Relaxed);
+    assert!(max_packet <= 1337 + 35, "max UDP datagram {max_packet} exceeded chunk_size + 35");
+    assert!(max_stream <= 1337, "max stream frame {max_stream} exceeded chunk_size");
+
+    capture.reset();
+    stream.write_all(&probe_payload).await.expect("client write probe");
+    conn.flush().await.expect("client flush probe");
+    assert_eq!(capture.max_stream_data.load(Ordering::Relaxed), 4096);
+
+    let (server, srv_conn) = timeout(common::IO_TIMEOUT, server_task)
+        .await
+        .expect("server task timed out")
+        .expect("server task panicked");
+    server.close().await;
+    client.close().await;
+    drop((srv_conn, stream, proxy));
+}
+
+#[tokio::test]
+async fn rtt_tail_loss_probe_recovers_before_full_pto() {
+    let rtt = Duration::from_millis(200);
+    let drop_armed = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let armed = drop_armed.clone();
+    let once = dropped.clone();
+    let filter: OutboundFilter = Arc::new(move |pkt, _| {
+        let is_lost_frame =
+            pkt.frames.iter().any(|f| matches!(f, Frame::Stream { data, .. } if data.len() == 512));
+        !(is_lost_frame && armed.load(Ordering::Relaxed) && !once.swap(true, Ordering::Relaxed))
+    });
+    let cfg = EndpointConfig {
+        log_migrations: false,
+        outbound_filter: Some(filter),
+        ..EndpointConfig::default()
+    };
+    let server =
+        Endpoint::bind_with_config("127.0.0.1:0", test_config()).await.expect("bind server");
+    let server_addr = server.local_addr().expect("server local addr");
+    let proxy = spawn_rtt_proxy(server_addr, rtt).await;
+    let payload = common::make_payload(0x5254_5407, 512);
+    let expected = payload.clone();
+
+    let server_task = tokio::spawn(async move {
+        let conn = server.accept().await.expect("server accept");
+        let mut stream = conn.accept_stream().await.expect("server accept stream");
+        let mut warm = [0u8; 4];
+        stream.read_exact(&mut warm).await.expect("server read warmup");
+        let mut lost = vec![0u8; expected.len()];
+        stream.read_exact(&mut lost).await.expect("server read tail");
+        (server, conn, warm, lost)
+    });
+
+    let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
+    let conn = client.connect(proxy.addr, 0x5254_5406).await.expect("client connect");
+    let mut stream = conn.open_stream(1).await.expect("open stream");
+    stream.write_all(b"warm").await.expect("client write warmup");
+    conn.flush().await.expect("client flush warmup");
+
+    drop_armed.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    stream.write_all(&payload).await.expect("client write tail");
+    conn.flush().await.expect("client flush tail");
+    let elapsed = start.elapsed();
+    assert!(dropped.load(Ordering::Relaxed), "tail packet was not dropped");
+    assert!(conn.stats().packets_retransmitted >= 1, "tail probe was not sent");
+    let bound = rtt * 3 + Duration::from_millis(150);
+    println!("tail loss probe elapsed={elapsed:?}, bound={bound:?}");
+    assert!(elapsed < bound, "tail loss recovery took {elapsed:?}, expected < {bound:?}");
+
+    let (server, srv_conn, warm, lost) = timeout(common::IO_TIMEOUT, server_task)
+        .await
+        .expect("server task timed out")
+        .expect("server task panicked");
+    assert_eq!(&warm, b"warm");
+    assert_eq!(lost, payload);
+    server.close().await;
+    client.close().await;
+    drop((srv_conn, stream, proxy));
 }

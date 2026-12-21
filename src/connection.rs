@@ -21,11 +21,11 @@ use crate::stream::{Stream, StreamRecvBuffer, StreamWriteCmd};
 const MAX_ACK_PNS_PER_FRAME: usize = 128;
 const MAX_RETX_ALIASES: usize = 4096;
 const WRITE_CHANNEL_CAPACITY: usize = 8;
-const MAX_INFLIGHT_BYTES: usize = 512 * 1024;
 const PMTU_MAX_CANDIDATE: usize = MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19;
 const PMTU_PROBE_CANDIDATES: [usize; 2] = [4096, PMTU_MAX_CANDIDATE];
 const PMTU_WARMUP_ACKS: u64 = 2;
 const PMTU_MAX_PROBE_ATTEMPTS: u8 = 8;
+const PMTU_PROBE_BACKOFF_MAX_SHIFT: u32 = 4;
 
 fn broken_pipe(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, msg)
@@ -45,6 +45,7 @@ fn validate_close_reason(reason: &[u8]) -> io::Result<()> {
 struct PmtuState {
     chunk_size: usize,
     acked_packets: u64,
+    next_probe_at: u64,
     probe: Option<(u64, usize)>,
     attempts: u8,
     done: bool,
@@ -55,6 +56,7 @@ impl PmtuState {
         Self {
             chunk_size: base.max(1),
             acked_packets: 0,
+            next_probe_at: 0,
             probe: None,
             attempts: 0,
             done: base >= PMTU_MAX_CANDIDATE,
@@ -67,7 +69,10 @@ impl PmtuState {
 
     #[inline]
     fn next_target(&self) -> Option<usize> {
-        (!self.done && self.probe.is_none() && self.acked_packets >= PMTU_WARMUP_ACKS)
+        (!self.done
+            && self.probe.is_none()
+            && self.acked_packets >= PMTU_WARMUP_ACKS
+            && self.acked_packets >= self.next_probe_at)
             .then(|| PMTU_PROBE_CANDIDATES.into_iter().find(|&c| c > self.chunk_size))
             .flatten()
     }
@@ -81,14 +86,21 @@ impl PmtuState {
             self.probe = None;
             self.chunk_size = target;
             self.attempts = 0;
+            self.next_probe_at = 0;
             self.done |= target >= PMTU_MAX_CANDIDATE;
         }
     }
 
     fn on_probe_loss(&mut self, loss_ewma: u32, congested: bool) {
         self.probe = None;
-        self.done |= self.attempts
-            >= if loss_ewma >= 180 && !congested { 32 } else { PMTU_MAX_PROBE_ATTEMPTS };
+        if self.attempts
+            >= if loss_ewma >= 180 && !congested { 32 } else { PMTU_MAX_PROBE_ATTEMPTS }
+        {
+            self.done = true;
+            return;
+        }
+        let shift = self.attempts.min(PMTU_PROBE_BACKOFF_MAX_SHIFT as u8) as u32;
+        self.next_probe_at = self.acked_packets.saturating_add(PMTU_WARMUP_ACKS << shift);
     }
 }
 
@@ -112,6 +124,7 @@ pub struct ReliabilityState {
     min_rtt: Option<Duration>,
     rttvar: Duration,
     pto_backoff: u32,
+    tlp_probe_done: bool,
     loss_ewma: u32,
     dup_group: HashMap<u64, u64>,
     retx_aliases: HashMap<u64, (u64, Instant)>,
@@ -355,6 +368,7 @@ impl ReliabilityState {
         if newly_acked > 0 {
             (0..newly_acked.min(16)).for_each(|_| self.loss_ewma = (self.loss_ewma * 31) >> 5);
             self.pto_backoff *= u32::from(!adaptive);
+            self.tlp_probe_done = false;
             let growth =
                 if adaptive && !self.is_congested() { newly_acked * 2 } else { newly_acked };
             self.cwnd = (self.cwnd + growth).min(self.max_cwnd);
@@ -394,7 +408,7 @@ impl ReliabilityState {
         matches!((self.srtt, self.min_rtt), (Some(s), Some(m)) if s > m.saturating_mul(2) + Duration::from_millis(2))
     }
 
-    pub(crate) fn pto_timeout(&self, configured_rto: Duration) -> Duration {
+    pub(crate) fn pto_timeout(&self, configured_rto: Duration, ack_delay: Duration) -> Duration {
         let Some(srtt) = self.srtt else {
             let max_initial_pto = Duration::from_secs(5).max(configured_rto);
             return configured_rto
@@ -403,6 +417,7 @@ impl ReliabilityState {
         };
         let base = srtt
             + self.rttvar.saturating_mul(4).max(Duration::from_micros(200))
+            + ack_delay
             + Duration::from_micros(200);
         let shift = if !self.is_congested() && self.loss_ewma > 400 {
             0
@@ -412,6 +427,46 @@ impl ReliabilityState {
         let min_pto = Duration::from_micros(300).min(configured_rto);
         let max_pto = configured_rto.max(base).min(Duration::from_secs(10).max(configured_rto));
         base.saturating_mul(1u32 << shift).clamp(min_pto, max_pto)
+    }
+
+    pub(crate) fn tlp_timeout(&self, ack_delay: Duration) -> Option<Duration> {
+        let srtt = self.srtt?;
+        Some(srtt + self.rttvar.saturating_mul(2) + ack_delay + Duration::from_micros(200))
+    }
+
+    pub(crate) fn collect_tail_probe(
+        &mut self,
+        cid: u64,
+        now: Instant,
+        ack_delay: Duration,
+    ) -> Vec<Packet> {
+        if self.tlp_probe_done {
+            return Vec::new();
+        }
+        let Some(tlp) = self.tlp_timeout(ack_delay) else {
+            return Vec::new();
+        };
+        let Some((&tail_pn, &(sent_at, _))) = self.inflight_packets.last_key_value() else {
+            return Vec::new();
+        };
+        if now.saturating_duration_since(sent_at) < tlp {
+            return Vec::new();
+        }
+        let stream_frames: Vec<Frame> = self
+            .inflight_packets
+            .get(&tail_pn)
+            .map(|(_, frames)| {
+                frames.iter().filter(|f| matches!(f, Frame::Stream { .. })).cloned().collect()
+            })
+            .unwrap_or_default();
+        self.tlp_probe_done = true;
+        if stream_frames.is_empty() {
+            return Vec::new();
+        }
+        let new_pn = self.alloc_pn();
+        self.inflight_packets.insert(new_pn, (now, stream_frames.clone()));
+        self.link_group_pair(tail_pn, new_pn);
+        vec![Packet { header: PacketHeader { cid, pn: new_pn }, frames: stream_frames }]
     }
 
     fn collect_expired_retransmissions(
@@ -443,7 +498,12 @@ impl ReliabilityState {
         } else {
             0
         };
-        self.retransmit_pns_inner(cid, &expired, now, (adaptive_pto, adaptive_pto, extra))
+        let packets =
+            self.retransmit_pns_inner(cid, &expired, now, (adaptive_pto, adaptive_pto, extra));
+        if !packets.is_empty() {
+            self.tlp_probe_done = true;
+        }
+        packets
     }
 
     pub(crate) fn collect_pto_retransmissions(
@@ -532,6 +592,7 @@ struct StreamState {
     send_offset: u64,
     fin_sent: bool,
     send_queue: VecDeque<Bytes>,
+    queued_bytes: usize,
     fin_queued: bool,
     in_ready_queue: bool,
     recv_buf: StreamRecvBuffer,
@@ -659,6 +720,9 @@ impl Connection {
     }
 
     /// Waits until all queued outbound stream data and finishes have been acknowledged by the peer.
+    ///
+    /// This waits for peer acknowledgement, not just for handing data to the local UDP socket.
+    /// Applications sending multiple messages should write them all first and call `flush` once.
     pub async fn flush(&self) -> io::Result<()> {
         self.request(|reply| ConnCmd::Flush { reply }).await
     }
@@ -785,7 +849,7 @@ impl ConnectionActor {
     fn can_send_more(&self) -> bool {
         let inflight = self.reliability.inflight_len();
         self.reliability.can_send()
-            && (inflight == 0 || inflight * self.pmtu.chunk_size < MAX_INFLIGHT_BYTES)
+            && (inflight == 0 || inflight * self.pmtu.chunk_size < self.config.max_inflight_bytes)
     }
     async fn handle_pkt_batch(&mut self, batch: PktBatch, ack_timer_armed: &mut bool) -> bool {
         let mut eof_streams = Vec::new();
@@ -838,9 +902,17 @@ impl ConnectionActor {
             return true;
         }
         if self.reliability.inflight_len() > 0 {
-            let pto = self.reliability.pto_timeout(self.config.rto);
-            for pkt in self.reliability.collect_pto_retransmissions(self.cid, now, pto) {
-                self.send_retransmission(pkt, now).await;
+            let ack_delay = self.config.ack_delay;
+            let pto = self.reliability.pto_timeout(self.config.rto, ack_delay);
+            let retransmit = self.reliability.collect_pto_retransmissions(self.cid, now, pto);
+            if retransmit.is_empty() {
+                for pkt in self.reliability.collect_tail_probe(self.cid, now, ack_delay) {
+                    self.send_retransmission(pkt, now).await;
+                }
+            } else {
+                for pkt in retransmit {
+                    self.send_retransmission(pkt, now).await;
+                }
             }
             self.sync_reliability_metrics();
         }
@@ -874,12 +946,21 @@ impl ConnectionActor {
                 ack_timer_armed = true;
             }
 
-            let next_deadline = self
-                .reliability
-                .inflight_packets
-                .first_key_value()
-                .map(|(_, (t, _))| *t + self.reliability.pto_timeout(self.config.rto))
+            let ack_delay = self.config.ack_delay;
+            let pto_deadline =
+                self.reliability.inflight_packets.first_key_value().map(|(_, (t, _))| {
+                    *t + self.reliability.pto_timeout(self.config.rto, ack_delay)
+                });
+            let tlp_deadline = if self.reliability.tlp_probe_done {
+                None
+            } else {
+                self.reliability.tlp_timeout(ack_delay).and_then(|tlp| {
+                    self.reliability.inflight_packets.last_key_value().map(|(_, (t, _))| *t + tlp)
+                })
+            };
+            let next_deadline = pto_deadline
                 .into_iter()
+                .chain(tlp_deadline)
                 .chain(self.config.idle_timeout.map(|t| self.last_activity + t))
                 .min();
             if let Some(d) = next_deadline
@@ -1157,6 +1238,7 @@ impl ConnectionActor {
             return;
         }
         if let Some(chunk) = data {
+            state.queued_bytes += chunk.len();
             state.send_queue.push_back(chunk);
         }
         state.fin_queued |= finish;
@@ -1217,8 +1299,10 @@ impl ConnectionActor {
     ) -> Option<(Frame, Option<usize>, bool)> {
         let state = self.streams.get_mut(&stream_id)?;
         if !state.send_queue.is_empty() && !state.fin_sent {
+            let probe_target = probe_target.filter(|&t| state.queued_bytes >= t);
             let limit = probe_target.unwrap_or(self.pmtu.chunk_size).max(1);
             let data = Self::pop_stream_chunk(&mut state.send_queue, limit);
+            state.queued_bytes = state.queued_bytes.saturating_sub(data.len());
             let armed_probe = probe_target.filter(|&t| data.len() == t);
             let offset = state.send_offset;
             state.send_offset += data.len() as u64;
@@ -1769,7 +1853,10 @@ mod tests {
         assert_eq!(rel.inflight_len(), 0);
         assert_eq!(rel.srtt(), None);
         assert_eq!(rel.inflight_packets.first_key_value().map(|(_, (t, _))| *t), None);
-        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(300));
+        assert_eq!(
+            rel.pto_timeout(Duration::from_millis(300), Duration::ZERO),
+            Duration::from_millis(300)
+        );
         assert_eq!(rel.take_ack_frame_with_redundancy(16), None);
         assert_eq!(rel.take_ack_frame(0), None);
 
@@ -1789,11 +1876,17 @@ mod tests {
         rel.rttvar = Duration::from_millis(10);
         assert!(rel.is_congested());
         rel.pto_backoff = 2;
-        assert!(rel.pto_timeout(Duration::from_millis(300)) <= Duration::from_millis(300));
+        assert!(
+            rel.pto_timeout(Duration::from_millis(300), Duration::from_millis(5))
+                <= Duration::from_millis(300)
+        );
         assert_eq!(rel.effective_rto(Duration::from_millis(300)), Duration::from_millis(145));
         rel.srtt = None;
         rel.pto_backoff = 1;
-        assert_eq!(rel.pto_timeout(Duration::from_millis(300)), Duration::from_millis(600));
+        assert_eq!(
+            rel.pto_timeout(Duration::from_millis(300), Duration::from_millis(5)),
+            Duration::from_millis(600)
+        );
     }
 
     #[test]
@@ -2294,6 +2387,125 @@ mod tests {
         assert_eq!(h.actor.metrics.snapshot().packets_retransmitted, 2);
         let _ = recv_packet(&h.peer).await;
         let _ = recv_packet(&h.peer).await;
+    }
+
+    #[tokio::test]
+    async fn actor_pmtu_separates_probe_from_normal_frames_and_backs_off() {
+        let mut h = make_actor(EndpointConfig::default()).await;
+        let _s = h.actor.add_stream(1);
+        h.actor.pmtu.acked_packets = PMTU_WARMUP_ACKS;
+        for _ in 0..3 {
+            h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+                stream_id: 1,
+                data: Bytes::from(vec![b'x'; 1024]),
+            });
+        }
+        let (frame, armed_probe, is_fin) =
+            h.actor.next_stream_frame(1, h.actor.pmtu.next_target()).expect("frame");
+        assert!(!is_fin);
+        assert!(armed_probe.is_none());
+        assert!(matches!(frame, Frame::Stream { data, .. } if data.len() == 1337));
+        let (frame2, armed2, _) =
+            h.actor.next_stream_frame(1, h.actor.pmtu.next_target()).expect("frame2");
+        assert!(armed2.is_none());
+        assert!(matches!(frame2, Frame::Stream { data, .. } if data.len() == 1337));
+        let (frame3, armed3, _) =
+            h.actor.next_stream_frame(1, h.actor.pmtu.next_target()).expect("frame3");
+        assert!(armed3.is_none());
+        assert!(matches!(frame3, Frame::Stream { data, .. } if data.len() == 398));
+
+        let mut h = make_actor(EndpointConfig::default()).await;
+        let _s = h.actor.add_stream(1);
+        h.actor.pmtu.acked_packets = PMTU_WARMUP_ACKS;
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+            stream_id: 1,
+            data: Bytes::from(vec![b'p'; 4096]),
+        });
+        let (probe_frame, armed_probe, _) =
+            h.actor.next_stream_frame(1, h.actor.pmtu.next_target()).expect("probe frame");
+        assert_eq!(armed_probe, Some(4096));
+        assert!(matches!(probe_frame, Frame::Stream { data, .. } if data.len() == 4096));
+
+        let mut pmtu = PmtuState::new(1337);
+        pmtu.acked_packets = PMTU_WARMUP_ACKS;
+        assert_eq!(pmtu.next_target(), Some(4096));
+        pmtu.probe = Some((1, 4096));
+        pmtu.attempts = 1;
+        pmtu.on_probe_loss(0, false);
+        assert_eq!(pmtu.next_probe_at, PMTU_WARMUP_ACKS + (PMTU_WARMUP_ACKS << 1));
+        assert_eq!(pmtu.next_target(), None);
+        pmtu.acked_packets = pmtu.next_probe_at;
+        assert_eq!(pmtu.next_target(), Some(4096));
+        pmtu.probe = Some((2, 4096));
+        pmtu.attempts = PMTU_MAX_PROBE_ATTEMPTS;
+        pmtu.on_probe_loss(0, false);
+        assert!(pmtu.done);
+        assert_eq!(pmtu.next_target(), None);
+    }
+
+    #[test]
+    fn reliability_tail_probe_resends_latest_packet_once_until_ack_progress() {
+        let mut rel = ReliabilityState::new(16, 4, 32, None);
+        let t0 = Instant::now();
+        assert!(rel.tlp_timeout(Duration::from_millis(5)).is_none());
+        rel.srtt = Some(Duration::from_millis(100));
+        rel.rttvar = Duration::from_millis(50);
+        let pn1 = rel.alloc_pn();
+        rel.on_packet_sent(
+            pn1,
+            t0,
+            vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"a") }],
+        );
+        let pn2 = rel.alloc_pn();
+        let sent2 = t0 + Duration::from_millis(10);
+        rel.on_packet_sent(
+            pn2,
+            sent2,
+            vec![Frame::Stream { stream_id: 1, offset: 1, data: Bytes::from_static(b"b") }],
+        );
+        let tlp = rel.tlp_timeout(Duration::from_millis(5)).expect("tlp timeout");
+        assert_eq!(tlp, Duration::from_micros(205_200));
+        assert!(
+            rel.collect_tail_probe(
+                9,
+                sent2 + tlp - Duration::from_micros(1),
+                Duration::from_millis(5)
+            )
+            .is_empty()
+        );
+        let probe = rel.collect_tail_probe(9, sent2 + tlp, Duration::from_millis(5));
+        assert_eq!(probe.len(), 1);
+        assert_eq!(probe[0].header.pn, 3);
+        assert!(matches!(
+            &probe[0].frames[0],
+            Frame::Stream { offset: 1, data, .. } if &data[..] == b"b"
+        ));
+        assert!(rel.inflight_packets.contains_key(&pn1));
+        assert!(rel.inflight_packets.contains_key(&pn2));
+        assert!(rel.tlp_probe_done);
+        assert!(
+            rel.collect_tail_probe(9, sent2 + Duration::from_secs(1), Duration::from_millis(5))
+                .is_empty()
+        );
+        let _ = rel.on_ack_received(9, pn2, &[pn2], sent2 + Duration::from_millis(300));
+        assert!(!rel.tlp_probe_done);
+    }
+
+    #[tokio::test]
+    async fn actor_can_send_more_respects_max_inflight_bytes() {
+        let mut h = make_actor(EndpointConfig::default()).await;
+        h.actor.pmtu.chunk_size = 1337;
+        h.actor.config.max_inflight_bytes = 1337;
+        assert!(h.actor.can_send_more());
+        let pn = h.actor.reliability.alloc_pn();
+        h.actor.reliability.on_packet_sent(
+            pn,
+            Instant::now(),
+            vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"x") }],
+        );
+        assert!(!h.actor.can_send_more());
+        h.actor.config.max_inflight_bytes = 1337 * 2;
+        assert!(h.actor.can_send_more());
     }
 
     #[tokio::test]

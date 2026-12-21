@@ -12,8 +12,11 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::budget::{
+    BudgetHandle, RECV_CONN_FLOOR, SEND_CONN_FLOOR, pool_split, spawn_budget_coordinator,
+};
 use crate::connection::{Connection, spawn_connection};
-use crate::protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
+use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 128;
 const DEMUX_PKT_CHANNEL_CAP: usize = 1024;
@@ -155,19 +158,21 @@ pub struct EndpointConfig {
     pub fast_loss_threshold: Option<u64>,
     pub max_connections: usize,
     pub max_concurrent_streams: usize,
-    /// Maximum unread bytes buffered per stream (per-stream receive window).
+    /// Global send + receive buffer budget shared dynamically across active connections.
     ///
-    /// This limit is byte-based, not message-based: it does not bound the number of buffered
-    /// application messages or transport chunks, so many tiny messages can still produce many
-    /// buffered chunks. Applications with bounded downstream queues should stop reading when the
-    /// queue is full, and should batch tiny messages or add application-level message credits
-    /// when message-count backpressure is required.
-    pub max_stream_recv_bytes: usize,
-    /// Maximum unread bytes buffered across all streams of a connection (connection receive window).
+    /// Split into a send pool (`global_buffer_bytes * send_budget_ratio / 100`) and a receive
+    /// pool (the remainder); each pool is divided equally among connections active on that side.
+    pub global_buffer_bytes: usize,
+    /// Percentage (1..=99) of `global_buffer_bytes` reserved for the send pool.
+    pub send_budget_ratio: u8,
+    /// Maximum receive window per connection (per-connection cap for the dynamic receive share).
     ///
-    /// Byte-based; see [`Self::max_stream_recv_bytes`] for byte-window and downstream-queue caveats.
+    /// Byte-based, not message-based: it does not bound the number of buffered application
+    /// messages or transport chunks. Applications with bounded downstream queues should stop
+    /// reading when the queue is full.
     pub max_conn_recv_bytes: usize,
-    /// Maximum queued plus unacknowledged outbound bytes per connection.
+    /// Maximum queued plus unacknowledged outbound bytes per connection (per-connection cap
+    /// for the dynamic send share).
     ///
     /// Writes wait asynchronously when this budget is exhausted; contiguous acknowledgements
     /// release budget, and `StopSending` or connection termination releases remaining budget.
@@ -204,9 +209,10 @@ impl Default for EndpointConfig {
             fast_loss_threshold: Some(3),
             max_connections: 1_024,
             max_concurrent_streams: 1_024,
-            max_stream_recv_bytes: 4 * 1024 * 1024,
-            max_conn_recv_bytes: 16 * 1024 * 1024,
-            max_send_buffer_bytes: 1024 * 1024,
+            global_buffer_bytes: 1024 * 1024 * 1024,
+            send_budget_ratio: 50,
+            max_conn_recv_bytes: 4 * 1024 * 1024,
+            max_send_buffer_bytes: 4 * 1024 * 1024,
             max_accept_backlog: 1_024,
             idle_timeout: Some(Duration::from_secs(30)),
             log_migrations: true,
@@ -233,13 +239,26 @@ impl EndpointConfig {
             || self.ack_batch_threshold == 0
             || self.max_connections == 0
             || self.max_concurrent_streams == 0
-            || self.max_stream_recv_bytes == 0
+            || self.global_buffer_bytes == 0
+            || !(1..=99).contains(&self.send_budget_ratio)
             || self.max_conn_recv_bytes == 0
             || self.max_send_buffer_bytes == 0
             || self.max_accept_backlog == 0
             || self.idle_timeout.is_some_and(|d| d.is_zero())
         {
             return err("invalid endpoint configuration limit");
+        }
+        if self.max_send_buffer_bytes < SEND_CONN_FLOOR
+            || self.max_conn_recv_bytes < RECV_CONN_FLOOR
+        {
+            return err("per-connection send/receive cap must be at least 64 KiB");
+        }
+        let (send_pool, recv_pool) = pool_split(self);
+        let floor_total = self.max_connections.saturating_mul(SEND_CONN_FLOOR);
+        if send_pool < floor_total
+            || recv_pool < self.max_connections.saturating_mul(RECV_CONN_FLOOR)
+        {
+            return err("global_buffer_bytes split must cover max_connections * 64 KiB per side");
         }
         Ok(())
     }
@@ -293,12 +312,14 @@ pub struct Endpoint {
     accept_rx: Mutex<mpsc::Receiver<Connection>>,
     metrics: Arc<EndpointMetrics>,
     demux_handle: JoinHandle<()>,
+    coordinator_handle: JoinHandle<()>,
     recv_handles: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.demux_handle.abort();
+        self.coordinator_handle.abort();
         let handles =
             std::mem::take(&mut *self.recv_handles.lock().unwrap_or_else(|e| e.into_inner()));
         for handle in handles {
@@ -361,7 +382,8 @@ impl Endpoint {
             })
             .collect();
         drop(pkt_tx);
-        let router = DemuxRouter::new(slots.clone(), accept_tx, config, metrics.clone());
+        let (budget, coordinator_handle) = spawn_budget_coordinator(&config);
+        let router = DemuxRouter::new(slots.clone(), accept_tx, config, metrics.clone(), budget);
         let demux_handle = tokio::spawn(run_demux(router, cmd_rx, pkt_rx, metrics.clone()));
         Ok(Self {
             sockets: StdMutex::new(slots),
@@ -369,6 +391,7 @@ impl Endpoint {
             accept_rx: Mutex::new(accept_rx),
             metrics,
             demux_handle,
+            coordinator_handle,
             recv_handles: StdMutex::new(recv_handles),
         })
     }
@@ -419,6 +442,7 @@ impl Endpoint {
         if self.cmd_tx.send(DemuxCmd::Shutdown { reply }).await.is_ok() {
             let _ = rx.await;
         }
+        self.coordinator_handle.abort();
         let handles =
             std::mem::take(&mut *self.recv_handles.lock().unwrap_or_else(|e| e.into_inner()));
         for handle in handles {
@@ -564,6 +588,7 @@ struct DemuxRouter {
     routes: HashMap<u64, mpsc::Sender<PktBatch>>,
     pending: Option<(u64, mpsc::Sender<PktBatch>, PktBatch)>,
     metrics: Arc<EndpointMetrics>,
+    budget: BudgetHandle,
 }
 
 impl DemuxRouter {
@@ -572,6 +597,7 @@ impl DemuxRouter {
         accept_tx: mpsc::Sender<Connection>,
         config: EndpointConfig,
         metrics: Arc<EndpointMetrics>,
+        budget: BudgetHandle,
     ) -> Self {
         let has_accepted_inbound = vec![false; sockets.len()];
         Self {
@@ -582,6 +608,7 @@ impl DemuxRouter {
             routes: HashMap::new(),
             pending: None,
             metrics,
+            budget,
         }
     }
 
@@ -633,6 +660,7 @@ impl DemuxRouter {
             (self.sockets[socket_idx].socket.clone(), pkt_rx),
             self.config.clone(),
             role,
+            self.budget.clone(),
         );
         self.routes.insert(cid, pkt_tx.clone());
         self.sync_active_connections();
@@ -662,6 +690,14 @@ impl DemuxRouter {
             self.routes.remove(&cid);
         }
         if Packet::validate_bytes(&datagram).is_err() {
+            return false;
+        }
+        let Ok(packet) = Packet::decode(&datagram) else {
+            return false;
+        };
+        if !packet.frames.is_empty()
+            && packet.frames.iter().all(|frame| matches!(frame, Frame::Ack { .. }))
+        {
             return false;
         }
         if self.routes.len() >= self.config.max_connections {
@@ -956,9 +992,10 @@ mod tests {
         assert_eq!(defaults.rto, Duration::from_millis(70));
         assert_eq!(defaults.max_inflight_bytes, 2 * 1024 * 1024);
         assert_eq!(defaults.max_connections, 1_024);
-        assert_eq!(defaults.max_stream_recv_bytes, 4 * 1024 * 1024);
-        assert_eq!(defaults.max_conn_recv_bytes, 16 * 1024 * 1024);
-        assert_eq!(defaults.max_send_buffer_bytes, 1024 * 1024);
+        assert_eq!(defaults.global_buffer_bytes, 1024 * 1024 * 1024);
+        assert_eq!(defaults.send_budget_ratio, 50);
+        assert_eq!(defaults.max_conn_recv_bytes, 4 * 1024 * 1024);
+        assert_eq!(defaults.max_send_buffer_bytes, 4 * 1024 * 1024);
         assert_eq!(defaults.max_accept_backlog, 1_024);
         let invalid_cases = [
             EndpointConfig { max_chunk_size: 0, ..EndpointConfig::default() },
@@ -967,6 +1004,12 @@ mod tests {
             EndpointConfig { max_inflight_bytes: 0, ..EndpointConfig::default() },
             EndpointConfig { ack_batch_threshold: 0, ..EndpointConfig::default() },
             EndpointConfig { max_connections: 0, ..EndpointConfig::default() },
+            EndpointConfig { global_buffer_bytes: 0, ..EndpointConfig::default() },
+            EndpointConfig { send_budget_ratio: 0, ..EndpointConfig::default() },
+            EndpointConfig { send_budget_ratio: 100, ..EndpointConfig::default() },
+            EndpointConfig { max_send_buffer_bytes: 64 * 1024 - 1, ..EndpointConfig::default() },
+            EndpointConfig { max_conn_recv_bytes: 64 * 1024 - 1, ..EndpointConfig::default() },
+            EndpointConfig { global_buffer_bytes: 1024 * 1024, ..EndpointConfig::default() },
             EndpointConfig { idle_timeout: Some(Duration::ZERO), ..EndpointConfig::default() },
         ];
         for cfg in invalid_cases {
@@ -1010,7 +1053,8 @@ mod tests {
         assert_eq!(bad_cwnd.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
         for cfg in [
             EndpointConfig { max_concurrent_streams: 0, ..EndpointConfig::default() },
-            EndpointConfig { max_stream_recv_bytes: 0, ..EndpointConfig::default() },
+            EndpointConfig { global_buffer_bytes: 0, ..EndpointConfig::default() },
+            EndpointConfig { send_budget_ratio: 0, ..EndpointConfig::default() },
             EndpointConfig { max_conn_recv_bytes: 0, ..EndpointConfig::default() },
             EndpointConfig { max_send_buffer_bytes: 0, ..EndpointConfig::default() },
             EndpointConfig { max_accept_backlog: 0, ..EndpointConfig::default() },
@@ -1033,8 +1077,9 @@ mod tests {
                 connected_peer: Arc::new(RwLock::new(None)),
             }],
             accept_tx,
-            config,
+            config.clone(),
             metrics,
+            crate::budget::local_budget_handle(&config),
         );
         let src: SocketAddr = "127.0.0.1:40000".parse().unwrap();
 
@@ -1460,8 +1505,9 @@ mod tests {
                 connected_peer: Arc::new(RwLock::new(None)),
             }],
             accept_tx,
-            config,
+            config.clone(),
             metrics.clone(),
+            crate::budget::local_budget_handle(&config),
         );
         let src: SocketAddr = "127.0.0.1:40001".parse().unwrap();
         let datagram = |cid: u64| {

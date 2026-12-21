@@ -315,11 +315,7 @@ const FLOW_BULK_BYTES: usize = 256 * 1024;
 async fn rtt_flow_control_window_updates_complete_within_bounds() {
     for ms in FLOW_RTT_CASES_MS {
         let rtt = Duration::from_millis(ms);
-        let cfg = EndpointConfig {
-            max_stream_recv_bytes: 96 * 1024,
-            max_conn_recv_bytes: 128 * 1024,
-            ..test_config()
-        };
+        let cfg = EndpointConfig { max_conn_recv_bytes: 128 * 1024, ..test_config() };
         let server =
             Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.expect("bind server");
         let server_addr = server.local_addr().expect("server local addr");

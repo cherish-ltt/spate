@@ -198,6 +198,7 @@
 //! reading the next frame). For many tiny messages, batch them into larger frames on the sender or
 //! add application-level per-message credits; byte-based windows do not bound message chunk count.
 
+mod budget;
 /// Connection actor, reliability/congestion state machine ([`ReliabilityState`](connection::ReliabilityState)),
 /// [`Connection`], and [`ConnectionStats`].
 pub mod connection;

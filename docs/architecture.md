@@ -17,7 +17,7 @@ Spate 采用 **多 Socket 独立接收 + 中央无锁解复用器 + Per-Connecti
   - 流控状态：每流维护 `recv_end`、`bytes_read`、`sent_max_stream_data`，每连接维护 `conn_bytes_recvd`、`conn_bytes_read`、`sent_max_data`；窗口上限为 `bytes_read + max_stream_recv_bytes` / `conn_bytes_read + max_conn_recv_bytes`。`poll_read` 归还读取额度，达到窗口 `1/8` 阈值或窗口曾被用满后读走任意字节时立即更新窗口；控制帧合并到单包发送。发送侧维护 `peer_max_stream_data`、`peer_max_data`、按流独立的阻塞集合与零窗口探测定时器（自适应 PTO 起步、指数退避上限 `5s`），收到额度更新后恢复就绪。
 - **Stream Multiplexer (`src/stream.rs`)**：
   - 对上层暴露实现 `AsyncRead` / `AsyncWrite` 的 `Stream` 句柄，支持单次 `poll_read` 多分片合并读出；读取后通过 `read_credits` 原子累计归还接收窗口。
-  - 发送侧使用 `256 KiB` 写分块（按实际写入大小按需分配写 slab，不再为活跃写流固定预分配至少 512 KiB），通过 `write_tx.try_reserve()` 走无 `Arc` 克隆快路径，在发送时按当前 `PmtuState` 实际切片并由 `ConnectionActor` 按流队列动态合并或拆片。每连接发送缓冲预算 `max_send_buffer_bytes`（默认 `1 MiB`）覆盖写入通道排队、各流待发队列与未确认在途数据，每流子预算 `512 KiB`；按“已接受但尚未被连续确认的应用字节”计账，ACK 按流偏移合并推进连续确认位置后归还，重传与副本不重复扣减/归还。写块长度受 `min(write_block_size, max_send_buffer_bytes)` 限制，避免小预算下永久阻塞。
+  - 发送侧使用 `256 KiB` 写分块（按实际写入大小按需分配写 slab，不再为活跃写流固定预分配至少 512 KiB），通过 `write_tx.try_reserve()` 走无 `Arc` 克隆快路径，在发送时按当前 `PmtuState` 实际切片并由 `ConnectionActor` 按流队列动态合并或拆片。每连接发送缓冲预算 `max_send_buffer_bytes`（默认 `1 MiB`）覆盖写入通道排队、各流待发队列与未确认在途数据；每流子预算由 `StreamSendBudget` 动态控制：连接内仅 1 个活跃流时该流使用全部连接预算（`max_send_buffer_bytes`），出现第 2 个流时所有流上限回落为 `min(512 KiB, max_send_buffer_bytes)`，流数回到 1 时再升级（已接受数据继续发送，新写入在已用额度降到上限以下前阻塞）。按“已接受但尚未被连续确认的应用字节”计账，ACK 按流偏移合并推进连续确认位置后归还，重传与副本不重复扣减/归还。写块长度受 `min(write_block_size, max_send_buffer_bytes)` 限制，避免小预算下永久阻塞。
   - 丢弃 `Stream` 句柄时通过原子标记通知 Actor：归还未读接收额度、清空接收缓存、发送可靠 `StopSending` 并标记停止接收；后续该流帧仅 ACK 丢弃。发送侧收到 `StopSending` 时丢弃待发队列、释放剩余预算、设置停止标志，后续写入/刷新/结束返回 `BrokenPipe`，已接收数据仍可读完。
   - 接收侧 `StreamRecvBuffer` 使用 `BTreeMap<u64, Bytes>` 零拷贝存储乱序分片（按 `pop_first` 连续弹出），不再设置独立乱序配额，由单流/连接接收窗口统一约束。
 

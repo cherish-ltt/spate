@@ -19,7 +19,7 @@
 | `max_concurrent_streams` | `1_024` | 单连接同时活跃的最大双向流数量 |
 | `max_stream_recv_bytes` | `4 MiB` | 单流接收窗口上限（`bytes_read + 该值`），超窗帧丢弃且不回 ACK |
 | `max_conn_recv_bytes` | `16 MiB` | 连接级总接收窗口上限（所有流共享，`conn_bytes_read + 该值`） |
-| `max_send_buffer_bytes` | `1 MiB` | 单连接发送缓冲预算（写入通道排队 + 各流待发队列 + 未确认在途数据），每流子预算 `512 KiB`（取 `min(512 KiB, max_send_buffer_bytes)`）；高带宽高延迟大文件场景可按 BDP 显式调大 |
+| `max_send_buffer_bytes` | `1 MiB` | 单连接发送缓冲预算（写入通道排队 + 各流待发队列 + 未确认在途数据）；连接内仅 1 个活跃流时该流自动使用全部连接预算，多流时每流子预算回落为 `min(512 KiB, max_send_buffer_bytes)`；高带宽高延迟大文件场景可按 BDP 显式调大 |
 | `max_accept_backlog` | `1_024` | `accept()` 等待队列容量；队列满时丢弃新连接首包且不创建路由/Actor |
 | `idle_timeout` | `Some(30s)` | 连接空闲超时自动回收；`None` 表示关闭 |
 | `log_migrations` | `true` | 服务端检测到客户端地址迁移时是否在标准输出打印日志 |
@@ -50,8 +50,8 @@
 
 - **连接数与 accept 队列限额**：`run_demux` 在创建新连接前先清理已关闭通道的失效路由；若仍达到 `max_connections`，直接丢弃新连接首包。`accept()` 队列为有界通道（容量 `max_accept_backlog`），队列满或 `accept` 端关闭时丢弃新连接首包且不创建路由/Actor，避免无人消费 `accept` 时连接对象无限堆积。
 - **并发流与接收窗口内存防护**：双向 `finish()` 均已完成的流会立即释放 `max_concurrent_streams` 配额（本地 `open_stream` 超限返回错误；对端超出 `max_concurrent_streams` 的新建流帧会被丢弃且不回传 ACK，避免静默确认并允许空位释放后由重传恢复）。接收侧采用每流 `max_stream_recv_bytes` + 每连接 `max_conn_recv_bytes` 双层窗口：超窗 `Stream` 帧（含乱序）直接丢弃且不回 ACK，由发送端可靠重传恢复；应用 `poll_read` 归还额度，达到窗口 `1/8` 或窗口曾被用满后读走任意字节时立即发送 `MaxStreamData`/`MaxData` 更新。丢弃 `Stream` 句柄时立即释放未读额度、清空缓存并发送可靠 `StopSending`，对端停止该流发送并释放发送预算。发送端以保守初始额度 `64 KiB`（每流与每连接）起步，零额度流独立阻塞并通过不可靠 `WindowProbe`（自适应 PTO 起步、指数退避上限 `5s`）探测恢复。
-- **发送缓冲预算**：每连接 `max_send_buffer_bytes`（默认 `1 MiB`）约束写入通道排队、各流待发队列与未确认在途数据，每流子预算 `512 KiB`；ACK 按流偏移合并推进连续确认位置后归还预算，重传/副本不重复计账。写入在预算不足时异步等待，收到 `StopSending` 或连接终止时释放剩余预算并让后续写入返回 `BrokenPipe`。
-- **每连接内存估算**：修正探针自身缓冲后的实测（64 连接、release、回环、jumbo 9181B）显示，空闲连接约 `0.04 MiB/连接`，默认配置单流持续满载写入约 `1.1–1.2 MiB/连接`（每连接发送预算 `1 MiB` + 固定开销），对端不回 ACK 的满载场景约 `1.2–1.3 MiB/连接`。按默认 `max_connections = 1024` 估算，满载发送侧内存约 `1.1–1.3 GiB`；接收侧最坏占用另受 `max_conn_recv_bytes`（默认 `16 MiB`，仅实际缓冲数据时计入）约束。需要更高单连接吞吐或高带宽高延迟大文件传输时，请显式调大 `max_send_buffer_bytes` 并同步评估 `max_connections × 每连接内存`。
+- **发送缓冲预算**：每连接 `max_send_buffer_bytes`（默认 `1 MiB`）约束写入通道排队、各流待发队列与未确认在途数据；每流子预算动态升降级：连接内仅 1 个活跃流时该流使用全部连接预算（`max_send_buffer_bytes`），出现第 2 个流时所有流上限回落为 `min(512 KiB, max_send_buffer_bytes)`，流数回到 1 时再升级（已接受数据继续发送，新写入在已用额度降到上限以下前阻塞）。ACK 按流偏移合并推进连续确认位置后归还预算，重传/副本不重复计账。写入在预算不足时异步等待，收到 `StopSending` 或连接终止时释放剩余预算并让后续写入返回 `BrokenPipe`。
+- **每连接内存估算**：修正探针自身缓冲后的实测（64 连接、release、回环、jumbo 9181B）显示，空闲连接约 `0.05 MiB/连接`，默认配置单流持续满载写入约 `1.65–1.81 MiB/连接`（单流自动使用 `1 MiB` 发送预算 + 固定开销），对端不回 ACK 的满载场景约 `1.68–1.75 MiB/连接`。按默认 `max_connections = 1024` 估算，满载发送侧内存约 `1.6–1.8 GiB`（多流时每流回落 `512 KiB` 且连接总预算仍为 `1 MiB`，发送侧总占用不增加）；接收侧最坏占用另受 `max_conn_recv_bytes`（默认 `16 MiB`，仅实际缓冲数据时计入）约束。需要更高单连接吞吐或高带宽高延迟大文件传输时，请显式调大 `max_send_buffer_bytes` 并同步评估 `max_connections × 每连接内存`。
 - **优雅关闭与空闲回收**：调用 `conn.close(error_code, reason)` 会发送 `ConnectionClose`（`0x03`）帧通知对端立即退出；`reason` 上限为 `MAX_CLOSE_REASON_LEN`（`9195` 字节），超限时返回 `InvalidInput` 且保持原连接打开以便重试，底层发送失败时如实返回 `io::Error`，对已关闭连接重复调用则幂等返回 `Ok(())`；超过 `idle_timeout` 无任何收发活动的连接会由惰性动态 `loss_timer` 自动回收，释放任务与通道资源。
 
 ## 3. 实时遥测 (`ConnectionStats`)

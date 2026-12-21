@@ -15,7 +15,8 @@
 //!   [`Connection`] and implement [`tokio::io::AsyncRead`] and [`tokio::io::AsyncWrite`] without
 //!   cross-stream head-of-line blocking.
 //! - **Zero-Copy Framing & Out-of-Order Reassembly**: Hand-written [`bytes`]-backed wire encoding
-//!   and `BTreeMap<u64, Bytes>` stream reassembly with per-stream memory quotas and backpressure.
+//!   and `BTreeMap<u64, Bytes>` stream reassembly with per-stream and per-connection byte receive
+//!   windows and backpressure.
 //! - **RFC 8899 DPLPMTUD**: Starts safely within standard Internet MTUs (`max_chunk_size = 1337`
 //!   by default) and probes upward to `4096` / `8960` bytes when supported by the path.
 //! - **Connected-UDP Client Fast Path**: First outbound [`Endpoint::connect`] connects the client
@@ -177,6 +178,20 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! # Application Framing, Queues, and Backpressure
+//!
+//! [`Stream`] is a raw byte stream, not a message transport. Data read from it is delivered as
+//! transport chunks; read boundaries may merge or split application messages, so applications
+//! must implement their own framing (for example, length-prefixed frames).
+//!
+//! Receive flow control is byte-based and advances as soon as bytes are read from a [`Stream`].
+//! Spate cannot observe downstream application queues: reading data into a bounded queue and then
+//! dropping messages when it is full causes permanent loss because the transport bytes were
+//! already acknowledged and the receive window was already advanced. To apply real backpressure,
+//! stop reading from the stream while the downstream queue is full (await queue capacity before
+//! reading the next frame). For many tiny messages, batch them into larger frames on the sender or
+//! add application-level per-message credits; byte-based windows do not bound message chunk count.
 
 /// Connection actor, reliability/congestion state machine ([`ReliabilityState`](connection::ReliabilityState)),
 /// [`Connection`], and [`ConnectionStats`].

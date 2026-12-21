@@ -700,7 +700,13 @@ pub struct ConnectionStats {
     pub migrations: u64,
     pub srtt_us: u64,
     pub cwnd: usize,
+    /// Bytes currently counted against the connection send buffer budget: accepted but not yet
+    /// contiguously acknowledged by the peer.
     pub send_buffered_bytes: usize,
+    /// Unread bytes currently buffered inside Spate for this connection.
+    ///
+    /// This counts payload bytes not yet read from [`Stream`] handles; it does not include
+    /// downstream application queues and does not count buffered message chunks.
     pub recv_buffered_bytes: usize,
 }
 
@@ -792,11 +798,17 @@ impl Connection {
     }
 
     /// Opens a new bidirectional stream with the given `stream_id`.
+    ///
+    /// Reads are a raw byte stream without application message boundaries; see [`Stream`] for
+    /// framing, backpressure, and downstream queue caveats.
     pub async fn open_stream(&self, stream_id: u64) -> io::Result<Stream> {
         self.request(|reply| ConnCmd::OpenStream { stream_id, reply }).await
     }
 
     /// Accepts the next incoming peer-initiated stream, or returns `None` when the connection closes.
+    ///
+    /// Reads are a raw byte stream without application message boundaries; see [`Stream`] for
+    /// framing, backpressure, and downstream queue caveats.
     pub async fn accept_stream(&self) -> Option<Stream> {
         self.inner.accept_stream_rx.lock().await.recv().await
     }

@@ -155,9 +155,26 @@ pub struct EndpointConfig {
     pub fast_loss_threshold: Option<u64>,
     pub max_connections: usize,
     pub max_concurrent_streams: usize,
+    /// Maximum unread bytes buffered per stream (per-stream receive window).
+    ///
+    /// This limit is byte-based, not message-based: it does not bound the number of buffered
+    /// application messages or transport chunks, so many tiny messages can still produce many
+    /// buffered chunks. Applications with bounded downstream queues should stop reading when the
+    /// queue is full, and should batch tiny messages or add application-level message credits
+    /// when message-count backpressure is required.
     pub max_stream_recv_bytes: usize,
+    /// Maximum unread bytes buffered across all streams of a connection (connection receive window).
+    ///
+    /// Byte-based; see [`Self::max_stream_recv_bytes`] for byte-window and downstream-queue caveats.
     pub max_conn_recv_bytes: usize,
+    /// Maximum queued plus unacknowledged outbound bytes per connection.
+    ///
+    /// Writes wait asynchronously when this budget is exhausted; contiguous acknowledgements
+    /// release budget, and `StopSending` or connection termination releases remaining budget.
     pub max_send_buffer_bytes: usize,
+    /// Capacity of the endpoint `accept()` queue.
+    ///
+    /// When full, first packets of new connections are dropped without creating a route or actor.
     pub max_accept_backlog: usize,
     pub idle_timeout: Option<Duration>,
     pub log_migrations: bool,

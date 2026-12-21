@@ -37,6 +37,9 @@ pub(crate) struct StreamFlowControl {
 }
 
 /// Per-stream reassembly buffer handling out-of-order and overlapping byte ranges.
+///
+/// The buffer stores transport byte ranges only; application message boundaries are not
+/// preserved and contiguous ranges may be yielded as separate chunks.
 #[derive(Debug)]
 pub struct StreamRecvBuffer {
     next_offset: u64,
@@ -179,6 +182,26 @@ async fn acquire_budgets(
 }
 
 /// Bidirectional multiplexed QUIC-like stream implementing [`AsyncRead`] and [`AsyncWrite`].
+///
+/// # Byte-stream semantics and backpressure
+///
+/// A [`Stream`] is a raw byte stream: data read from it is delivered as transport chunk [`Bytes`],
+/// not framed application messages. One `poll_read`/`read` may merge multiple transport chunks or
+/// split a single chunk; applications must implement their own framing (for example,
+/// length-prefixed frames) and must not rely on read boundaries matching message boundaries.
+///
+/// Receive flow control is byte-based and is returned to the peer as soon as bytes are read out
+/// of this stream. Spate has no visibility into downstream queues: if the application reads data
+/// into its own bounded queue and then drops messages when that queue is full, those messages are
+/// permanently lost from the peer's perspective because the transport bytes were already
+/// acknowledged and the receive window was already advanced.
+///
+/// To apply real backpressure, keep a bounded downstream queue and stop reading from this stream
+/// while it is full (for example, await `send().await` or `reserve().await` before reading the
+/// next application frame). For many tiny application messages, also consider batching them into
+/// larger frames on the sender or using application-level per-message credits: the byte-based
+/// receive window (`max_stream_recv_bytes` / `max_conn_recv_bytes`) does not bound the number of
+/// buffered message chunks.
 pub struct Stream {
     stream_id: u64,
     rx: mpsc::UnboundedReceiver<Bytes>,

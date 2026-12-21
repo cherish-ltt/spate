@@ -4,6 +4,7 @@
 
 ## 变更记录
 
+- **测试**：修复发送预算黑盒测试原始 UDP 对端丢弃首包及提前停止 ACK 导致的 CI 超时竞态，改为完整记录首包、对重传数据去重并持续 ACK 直至写任务完成（commit `d5f8cde`）。
 - **文档**：为 `Stream`、`StreamRecvBuffer`、`EndpointConfig` 流控字段、`Connection::open_stream`/`accept_stream` 与 `ConnectionStats` 增加 rustdoc 注释，明确字节流无业务帧边界、读取即归还窗口、下游队列丢弃不可恢复及有界队列/批量帧/消息额度建议（commit `ae45918`）。
 - **功能（Issue #15）**：新增接收侧每流/每连接双层流控与线协议控制帧 `MaxStreamData(0x04)`、`MaxData(0x05)`、`StopSending(0x06)`、`WindowProbe(0x07)`；可靠控制帧纳入在途跟踪与 PTO/RTO 重发，`WindowProbe` 不可靠；超窗 `Stream` 帧丢弃且不回 ACK，`poll_read` 归还额度并按 1/8 阈值或窗口用满后立即更新；丢弃 `Stream` 句柄释放未读额度、清缓存并发送 `StopSending`；发送端以 `64 KiB` 保守初始额度按流独立阻塞，支持零窗口探测（自适应 PTO 起步、指数退避上限 `5s`），收到 `StopSending` 后停止发送并让后续 `write`/`flush`/`finish` 返回 `BrokenPipe`（不兼容旧版对端；commit `511f323`）。
 - **功能（Issue #14）**：新增每连接发送缓冲预算 `max_send_buffer_bytes`（默认 `4 MiB`，每流子预算 `2 MiB`），按连续 ACK 偏移归还，重传/副本不重复计账；`accept` 队列改为有界通道 `max_accept_backlog`（默认 `1024`），满则丢弃新连接首包且不创建路由/Actor；`max_connections` 默认由 `10_000` 降为 `1_024`；移除 `max_stream_ooo_bytes`，新增 `max_stream_recv_bytes`（`4 MiB`）、`max_conn_recv_bytes`（`16 MiB`）、`max_send_buffer_bytes`、`max_accept_backlog` 配置及零值校验；`ConnectionStats` 新增 `send_buffered_bytes`/`recv_buffered_bytes`，新增 `EndpointStats { active_connections, accept_backlog }` 与 `Endpoint::stats()`；写 slab 改为按实际写入大小按需分配，不再为活跃写流固定预分配至少 `512 KiB`（commit `511f323`）。

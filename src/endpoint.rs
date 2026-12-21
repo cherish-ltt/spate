@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use tokio::net::{ToSocketAddrs, UdpSocket};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -14,10 +15,126 @@ use crate::connection::{Connection, spawn_connection};
 use crate::protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 128;
+const DEMUX_PKT_CHANNEL_CAP: usize = 1024;
 const DEMUX_SLAB_CAP: usize = 1024 * 1024;
 const PACKET_OVERHEAD_BYTES: usize = 16 + 1 + 8 + 8 + 2; // PacketHeader(16) + StreamFrameHdr(19)
+const DUAL_STACK_ZERO_PORT_ATTEMPTS: usize = 5;
 
-pub(crate) type PktBatch = Vec<(SocketAddr, Bytes)>;
+/// One inbound datagram paired with the endpoint listen socket that received it.
+pub(crate) struct InboundDatagram {
+    pub(crate) src_addr: SocketAddr,
+    pub(crate) socket: Arc<UdpSocket>,
+    pub(crate) connected: bool,
+    pub(crate) datagram: Bytes,
+}
+
+pub(crate) type PktBatch = Vec<InboundDatagram>;
+
+/// Conversion trait for listen addresses accepted by [`Endpoint::bind`] and
+/// [`Endpoint::bind_with_config`].
+pub trait IntoBindAddrs {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>>;
+}
+
+impl IntoBindAddrs for SocketAddr {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        Ok(vec![self])
+    }
+}
+
+impl IntoBindAddrs for SocketAddrV4 {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        Ok(vec![SocketAddr::V4(self)])
+    }
+}
+
+impl IntoBindAddrs for SocketAddrV6 {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        Ok(vec![SocketAddr::V6(self)])
+    }
+}
+
+impl IntoBindAddrs for (IpAddr, u16) {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        Ok(vec![SocketAddr::new(self.0, self.1)])
+    }
+}
+
+impl IntoBindAddrs for (Ipv4Addr, u16) {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        Ok(vec![SocketAddr::new(IpAddr::V4(self.0), self.1)])
+    }
+}
+
+impl IntoBindAddrs for (Ipv6Addr, u16) {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        Ok(vec![SocketAddr::new(IpAddr::V6(self.0), self.1)])
+    }
+}
+
+impl IntoBindAddrs for (&str, u16) {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        let ip = self.0.parse::<IpAddr>().map_err(|_| invalid_listen_addr(self.0))?;
+        Ok(vec![SocketAddr::new(ip, self.1)])
+    }
+}
+
+impl IntoBindAddrs for (String, u16) {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        (self.0.as_str(), self.1).into_bind_addrs()
+    }
+}
+
+impl IntoBindAddrs for &str {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        let addr = self.parse::<SocketAddr>().map_err(|_| invalid_listen_addr(self))?;
+        Ok(vec![addr])
+    }
+}
+
+impl IntoBindAddrs for String {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        self.as_str().into_bind_addrs()
+    }
+}
+
+impl<T: IntoBindAddrs> IntoBindAddrs for Vec<T> {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        let mut addrs = Vec::new();
+        for item in self {
+            addrs.extend(item.into_bind_addrs()?);
+        }
+        Ok(addrs)
+    }
+}
+
+impl<T: IntoBindAddrs + Clone> IntoBindAddrs for &[T] {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        let mut addrs = Vec::new();
+        for item in self {
+            addrs.extend((*item).clone().into_bind_addrs()?);
+        }
+        Ok(addrs)
+    }
+}
+
+impl<T: IntoBindAddrs, const N: usize> IntoBindAddrs for [T; N] {
+    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+        let mut addrs = Vec::new();
+        for item in self {
+            addrs.extend(item.into_bind_addrs()?);
+        }
+        Ok(addrs)
+    }
+}
+
+fn invalid_input(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+fn invalid_listen_addr(input: &str) -> io::Error {
+    invalid_input(format!("listen address must be an IP:port literal: {input}"))
+}
 
 /// Optional outbound packet hook invoked immediately before `UdpSocket::send_to`.
 /// Returning `false` simulates dropping the packet on the wire.
@@ -112,48 +229,112 @@ enum DemuxCmd {
     },
 }
 
-/// UDP endpoint owning a single socket and multiplexing connections by `CID`.
-pub struct Endpoint {
+#[derive(Clone)]
+struct ListenSocket {
     socket: Arc<UdpSocket>,
+    is_v6: bool,
+    connected_peer: Arc<RwLock<Option<SocketAddr>>>,
+}
+
+/// UDP endpoint owning one IPv4 and/or one IPv6 listen socket and multiplexing
+/// connections by `CID`.
+pub struct Endpoint {
+    sockets: StdMutex<Vec<ListenSocket>>,
     cmd_tx: mpsc::Sender<DemuxCmd>,
     accept_rx: Mutex<mpsc::UnboundedReceiver<Connection>>,
     demux_handle: JoinHandle<()>,
+    recv_handles: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.demux_handle.abort();
+        let handles =
+            std::mem::take(&mut *self.recv_handles.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles {
+            handle.abort();
+        }
     }
 }
 
 impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Endpoint").field("local_addr", &self.socket.local_addr()).finish()
+        let addrs: Vec<SocketAddr> = self
+            .sockets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|slot| slot.socket.local_addr().ok())
+            .collect();
+        f.debug_struct("Endpoint").field("local_addrs", &addrs).finish()
     }
 }
 
 impl Endpoint {
-    /// Binds a new endpoint to `addr` with the default [`EndpointConfig`].
-    pub async fn bind(addr: impl ToSocketAddrs) -> io::Result<Self> {
-        Self::bind_with_config(addr, EndpointConfig::default()).await
+    /// Binds a new endpoint to one or more listen addresses with the default
+    /// [`EndpointConfig`].
+    pub async fn bind(addrs: impl IntoBindAddrs) -> io::Result<Self> {
+        Self::bind_with_config(addrs, EndpointConfig::default()).await
     }
 
-    /// Binds a new endpoint to `addr` with a custom [`EndpointConfig`].
+    /// Binds a new endpoint to one or more listen addresses with a custom
+    /// [`EndpointConfig`].
     pub async fn bind_with_config(
-        addr: impl ToSocketAddrs,
+        addrs: impl IntoBindAddrs,
         config: EndpointConfig,
     ) -> io::Result<Self> {
         config.validate()?;
-        let socket = Arc::new(UdpSocket::bind(addr).await?);
+        let (v4, v6) = validate_listen_addrs(addrs.into_bind_addrs()?)?;
+        let bound = bind_listen_sockets(v4, v6)?;
+        let slots: Vec<ListenSocket> = bound
+            .into_iter()
+            .map(|(socket, is_v6)| ListenSocket {
+                socket,
+                is_v6,
+                connected_peer: Arc::new(RwLock::new(None)),
+            })
+            .collect();
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
-        let demux_handle = tokio::spawn(run_demux(socket.clone(), cmd_rx, accept_tx, config));
-        Ok(Self { socket, cmd_tx, accept_rx: Mutex::new(accept_rx), demux_handle })
+        let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_PKT_CHANNEL_CAP);
+        let recv_handles = slots
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                tokio::spawn(run_socket_recv(
+                    slot.socket.clone(),
+                    idx,
+                    slot.connected_peer.clone(),
+                    pkt_tx.clone(),
+                ))
+            })
+            .collect();
+        drop(pkt_tx);
+        let demux_handle =
+            tokio::spawn(run_demux(slots.clone(), cmd_rx, pkt_rx, accept_tx, config));
+        Ok(Self {
+            sockets: StdMutex::new(slots),
+            cmd_tx,
+            accept_rx: Mutex::new(accept_rx),
+            demux_handle,
+            recv_handles: StdMutex::new(recv_handles),
+        })
     }
 
-    /// Returns the local socket address this endpoint is bound to.
+    /// Returns a single local listen address: the IPv4 address when present,
+    /// otherwise the IPv6 address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
+        let guard = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = guard
+            .first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "endpoint closed"))?;
+        slot.socket.local_addr()
+    }
+
+    /// Returns all actual local listen addresses, IPv4 first and IPv6 second.
+    pub fn local_addrs(&self) -> io::Result<Vec<SocketAddr>> {
+        let guard = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().map(|slot| slot.socket.local_addr()).collect()
     }
 
     /// Creates an outbound [`Connection`] associated with `cid` targeting `addr`.
@@ -171,17 +352,152 @@ impl Endpoint {
         self.accept_rx.lock().await.recv().await
     }
 
-    /// Gracefully stops the endpoint's UDP demultiplexer loop.
+    /// Gracefully stops all listen sockets and the UDP demultiplexer loop.
     pub async fn close(&self) {
         let (reply, rx) = oneshot::channel();
         if self.cmd_tx.send(DemuxCmd::Shutdown { reply }).await.is_ok() {
             let _ = rx.await;
         }
+        let handles =
+            std::mem::take(&mut *self.recv_handles.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles {
+            handle.abort();
+            let _ = handle.await;
+        }
+        self.sockets.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
+fn validate_listen_addrs(
+    addrs: Vec<SocketAddr>,
+) -> io::Result<(Option<SocketAddr>, Option<SocketAddr>)> {
+    if addrs.is_empty() {
+        return Err(invalid_input("at least one listen address is required"));
+    }
+    let (mut v4, mut v6) = (None, None);
+    for addr in addrs {
+        match addr {
+            SocketAddr::V4(_) => {
+                if v4.replace(addr).is_some() {
+                    return Err(invalid_input("at most one IPv4 listen address is allowed"));
+                }
+            },
+            SocketAddr::V6(v6_addr) => {
+                if v6_addr.ip().to_ipv4_mapped().is_some() {
+                    return Err(invalid_input(format!(
+                        "IPv4-mapped IPv6 listen address is not allowed: {addr}"
+                    )));
+                }
+                if v6.replace(addr).is_some() {
+                    return Err(invalid_input("at most one IPv6 listen address is allowed"));
+                }
+            },
+        }
+    }
+    Ok((v4, v6))
+}
+
+fn bind_udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let domain = if addr.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.bind(&SockAddr::from(addr))?;
+    socket.set_nonblocking(true)?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_socket)
+}
+
+fn bind_listen_sockets(
+    v4: Option<SocketAddr>,
+    v6: Option<SocketAddr>,
+) -> io::Result<Vec<(Arc<UdpSocket>, bool)>> {
+    bind_listen_sockets_with(v4, v6, bind_udp_socket)
+}
+
+fn bind_listen_sockets_with<F>(
+    v4: Option<SocketAddr>,
+    v6: Option<SocketAddr>,
+    mut bind: F,
+) -> io::Result<Vec<(Arc<UdpSocket>, bool)>>
+where
+    F: FnMut(SocketAddr) -> io::Result<UdpSocket>,
+{
+    match (v4, v6) {
+        (None, None) => Err(invalid_input("at least one listen address is required")),
+        (Some(addr), None) => Ok(vec![(Arc::new(bind(addr)?), false)]),
+        (None, Some(addr)) => Ok(vec![(Arc::new(bind(addr)?), true)]),
+        (Some(v4_addr), Some(v6_addr)) => {
+            let v4_zero = v4_addr.port() == 0;
+            let v6_zero = v6_addr.port() == 0;
+            if v4_zero && v6_zero {
+                let mut last_err = None;
+                for _ in 0..DUAL_STACK_ZERO_PORT_ATTEMPTS {
+                    let s4 = bind(v4_addr)?;
+                    let port = s4.local_addr()?.port();
+                    let mut addr6 = v6_addr;
+                    addr6.set_port(port);
+                    match bind(addr6) {
+                        Ok(s6) => return Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)]),
+                        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                            drop(s4);
+                            last_err = Some(e);
+                        },
+                        Err(e) => {
+                            drop(s4);
+                            return Err(e);
+                        },
+                    }
+                }
+                Err(last_err.expect("at least one bind attempt"))
+            } else if v4_zero {
+                let s6 = bind(v6_addr)?;
+                let port = s6.local_addr()?.port();
+                let mut addr4 = v4_addr;
+                addr4.set_port(port);
+                match bind(addr4) {
+                    Ok(s4) => Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)]),
+                    Err(e) => {
+                        drop(s6);
+                        Err(e)
+                    },
+                }
+            } else if v6_zero {
+                let s4 = bind(v4_addr)?;
+                let port = s4.local_addr()?.port();
+                let mut addr6 = v6_addr;
+                addr6.set_port(port);
+                match bind(addr6) {
+                    Ok(s6) => Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)]),
+                    Err(e) => {
+                        drop(s4);
+                        Err(e)
+                    },
+                }
+            } else {
+                let s4 = bind(v4_addr)?;
+                match bind(v6_addr) {
+                    Ok(s6) => Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)]),
+                    Err(e) => {
+                        drop(s4);
+                        Err(e)
+                    },
+                }
+            }
+        },
+    }
+}
+
+struct DemuxPacket {
+    socket_idx: usize,
+    src_addr: SocketAddr,
+    datagram: Bytes,
+}
+
 struct DemuxRouter {
-    socket: Arc<UdpSocket>,
+    sockets: Vec<ListenSocket>,
+    has_accepted_inbound: Vec<bool>,
     accept_tx: mpsc::UnboundedSender<Connection>,
     config: EndpointConfig,
     routes: HashMap<u64, mpsc::Sender<PktBatch>>,
@@ -190,11 +506,41 @@ struct DemuxRouter {
 
 impl DemuxRouter {
     fn new(
-        socket: Arc<UdpSocket>,
+        sockets: Vec<ListenSocket>,
         accept_tx: mpsc::UnboundedSender<Connection>,
         config: EndpointConfig,
     ) -> Self {
-        Self { socket, accept_tx, config, routes: HashMap::new(), pending: None }
+        let has_accepted_inbound = vec![false; sockets.len()];
+        Self {
+            sockets,
+            has_accepted_inbound,
+            accept_tx,
+            config,
+            routes: HashMap::new(),
+            pending: None,
+        }
+    }
+
+    fn connected_peer(&self, socket_idx: usize) -> Option<SocketAddr> {
+        *self.sockets[socket_idx].connected_peer.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_connected_peer(&self, socket_idx: usize, peer: Option<SocketAddr>) {
+        *self.sockets[socket_idx].connected_peer.write().unwrap_or_else(|e| e.into_inner()) = peer;
+    }
+
+    fn inbound_datagram(
+        &self,
+        socket_idx: usize,
+        src_addr: SocketAddr,
+        datagram: Bytes,
+    ) -> InboundDatagram {
+        InboundDatagram {
+            src_addr,
+            socket: self.sockets[socket_idx].socket.clone(),
+            connected: self.connected_peer(socket_idx) == Some(src_addr),
+            datagram,
+        }
     }
 
     fn flush(&mut self) {
@@ -209,36 +555,38 @@ impl DemuxRouter {
         &mut self,
         cid: u64,
         peer_addr: SocketAddr,
-        is_server: bool,
-        is_connected: bool,
+        socket_idx: usize,
+        role: (bool, bool),
     ) -> (mpsc::Sender<PktBatch>, Connection) {
         let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
         let conn = spawn_connection(
             (cid, peer_addr),
-            (self.socket.clone(), pkt_rx),
+            (self.sockets[socket_idx].socket.clone(), pkt_rx),
             self.config.clone(),
-            (is_server, is_connected),
+            role,
         );
         self.routes.insert(cid, pkt_tx.clone());
         (pkt_tx, conn)
     }
 
-    fn dispatch(&mut self, src_addr: SocketAddr, datagram: Bytes) -> bool {
+    fn dispatch(&mut self, socket_idx: usize, src_addr: SocketAddr, datagram: Bytes) -> bool {
         if datagram.len() < PACKET_HEADER_LEN {
             return false;
         }
         let cid = u64::from_be_bytes(datagram[0..8].try_into().expect("8-byte header prefix"));
-        if let Some((pcid, _, batch)) = self.pending.as_mut()
-            && *pcid == cid
-        {
-            batch.push((src_addr, datagram));
+        if self.pending.as_ref().is_some_and(|(pcid, _, _)| *pcid == cid) {
+            let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
+            if let Some((_, _, batch)) = self.pending.as_mut() {
+                batch.push(entry);
+            }
             return false;
         }
         if let Some(tx) = self.routes.get(&cid) {
             if !tx.is_closed() {
                 let tx = tx.clone();
                 self.flush();
-                self.pending = Some((cid, tx, vec![(src_addr, datagram)]));
+                let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
+                self.pending = Some((cid, tx, vec![entry]));
                 return false;
             }
             self.routes.remove(&cid);
@@ -252,10 +600,83 @@ impl DemuxRouter {
                 return false;
             }
         }
-        let (pkt_tx, conn) = self.open_route(cid, src_addr, true, false);
-        let _ = pkt_tx.try_send(vec![(src_addr, datagram)]);
+        let connected = self.connected_peer(socket_idx) == Some(src_addr);
+        let (pkt_tx, conn) = self.open_route(cid, src_addr, socket_idx, (true, connected));
+        let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
+        let _ = pkt_tx.try_send(vec![entry]);
         let _ = self.accept_tx.send(conn);
+        self.has_accepted_inbound[socket_idx] = true;
         true
+    }
+
+    fn handle_packet(&mut self, packet: DemuxPacket) {
+        self.dispatch(packet.socket_idx, packet.src_addr, packet.datagram);
+    }
+
+    fn select_socket(&self, peer_addr: SocketAddr) -> Option<usize> {
+        let want_v6 = peer_addr.is_ipv6();
+        self.sockets.iter().position(|slot| slot.is_v6 == want_v6)
+    }
+
+    async fn register_client(&mut self, cid: u64, peer_addr: SocketAddr) -> io::Result<Connection> {
+        if self.routes.get(&cid).is_some_and(|tx| !tx.is_closed()) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("CID {cid} already registered on endpoint"),
+            ));
+        }
+        let peer_addr = normalize_peer_addr(peer_addr);
+        let Some(socket_idx) = self.select_socket(peer_addr) else {
+            let family = if peer_addr.is_ipv4() { "IPv4" } else { "IPv6" };
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("endpoint has no {family} listen socket for {peer_addr}"),
+            ));
+        };
+        if !self.has_accepted_inbound[socket_idx]
+            && self.routes.is_empty()
+            && self.sockets[socket_idx].socket.connect(peer_addr).await.is_ok()
+        {
+            self.set_connected_peer(socket_idx, Some(peer_addr));
+        }
+        let is_connected = self.connected_peer(socket_idx) == Some(peer_addr);
+        let (_, conn) = self.open_route(cid, peer_addr, socket_idx, (false, is_connected));
+        Ok(conn)
+    }
+}
+
+fn normalize_peer_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(ip) => SocketAddr::new(IpAddr::V4(ip), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+async fn run_socket_recv(
+    socket: Arc<UdpSocket>,
+    socket_idx: usize,
+    connected_peer: Arc<RwLock<Option<SocketAddr>>>,
+    pkt_tx: mpsc::Sender<DemuxPacket>,
+) {
+    let mut slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
+    let mut burst = Vec::with_capacity(64);
+    loop {
+        let connected = *connected_peer.read().unwrap_or_else(|e| e.into_inner());
+        let Ok(src_addr) = recv_datagram_into_slab(&socket, &mut slab, connected).await else {
+            break;
+        };
+        burst.clear();
+        drain_slab_burst(&socket, &mut slab, connected, src_addr, |addr, dg| {
+            burst.push(DemuxPacket { socket_idx, src_addr: addr, datagram: dg });
+        });
+        for packet in burst.drain(..) {
+            if pkt_tx.send(packet).await.is_err() {
+                return;
+            }
+        }
     }
 }
 
@@ -310,46 +731,49 @@ pub(crate) fn drain_slab_burst(
 }
 
 async fn run_demux(
-    socket: Arc<UdpSocket>,
+    sockets: Vec<ListenSocket>,
     mut cmd_rx: mpsc::Receiver<DemuxCmd>,
+    mut pkt_rx: mpsc::Receiver<DemuxPacket>,
     accept_tx: mpsc::UnboundedSender<Connection>,
     config: EndpointConfig,
 ) {
-    let mut router = DemuxRouter::new(socket.clone(), accept_tx, config);
-    let mut slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
-    let (mut connected_peer, mut has_accepted_inbound) = (None, false);
+    let mut router = DemuxRouter::new(sockets, accept_tx, config);
+    let mut pkt_closed = false;
+    let mut shutdown_reply = None;
 
     loop {
         tokio::select! {
-            recv_res = recv_datagram_into_slab(&socket, &mut slab, connected_peer) => {
-                let Ok(src_addr) = recv_res else { break; };
-                drain_slab_burst(&socket, &mut slab, connected_peer, src_addr, |addr, dg| {
-                    has_accepted_inbound |= router.dispatch(addr, dg);
-                });
+            maybe_pkt = pkt_rx.recv(), if !pkt_closed => {
+                let Some(pkt) = maybe_pkt else {
+                    pkt_closed = true;
+                    continue;
+                };
+                router.handle_packet(pkt);
+                for _ in 0..63 {
+                    match pkt_rx.try_recv() {
+                        Ok(pkt) => router.handle_packet(pkt),
+                        Err(_) => break,
+                    }
+                }
                 router.flush();
             }
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
                 None => break,
                 Some(DemuxCmd::Shutdown { reply }) => {
-                    let _ = reply.send(());
+                    shutdown_reply = Some(reply);
                     break;
                 }
                 Some(DemuxCmd::RegisterClient { cid, peer_addr, reply }) => {
-                    if router.routes.get(&cid).is_some_and(|tx| !tx.is_closed()) {
-                        let _ = reply.send(Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            format!("CID {cid} already registered on endpoint"),
-                        )));
-                        continue;
-                    }
-                    if !has_accepted_inbound && router.routes.is_empty() && socket.connect(peer_addr).await.is_ok() {
-                        connected_peer = Some(peer_addr);
-                    }
-                    let (_, conn) = router.open_route(cid, peer_addr, false, connected_peer == Some(peer_addr));
-                    let _ = reply.send(Ok(conn));
+                    router.flush();
+                    let res = router.register_client(cid, peer_addr).await;
+                    let _ = reply.send(res);
                 }
             }
         }
+    }
+    drop(router);
+    if let Some(reply) = shutdown_reply {
+        let _ = reply.send(());
     }
 }
 
@@ -511,10 +935,18 @@ mod tests {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let (accept_tx, mut accept_rx) = mpsc::unbounded_channel();
         let config = EndpointConfig { max_connections: 1, ..EndpointConfig::default() };
-        let mut router = DemuxRouter::new(socket, accept_tx, config);
+        let mut router = DemuxRouter::new(
+            vec![ListenSocket {
+                socket: socket.clone(),
+                is_v6: false,
+                connected_peer: Arc::new(RwLock::new(None)),
+            }],
+            accept_tx,
+            config,
+        );
         let src: SocketAddr = "127.0.0.1:40000".parse().unwrap();
 
-        assert!(!router.dispatch(src, bytes::Bytes::from_static(b"bad")));
+        assert!(!router.dispatch(0, src, bytes::Bytes::from_static(b"bad")));
 
         let mut buf = BytesMut::new();
         Packet { header: crate::protocol::PacketHeader { cid: 42, pn: 1 }, frames: vec![] }
@@ -523,36 +955,42 @@ mod tests {
         let datagram = bytes::Bytes::from(buf.to_vec());
         let mut bad_frame = buf.clone();
         bad_frame.extend_from_slice(&[0x99]);
-        assert!(!router.dispatch(src, bad_frame.freeze()));
+        assert!(!router.dispatch(0, src, bad_frame.freeze()));
 
         // Closed route is removed and a new connection is created.
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
         router.routes.insert(42, tx);
-        assert!(router.dispatch(src, datagram.clone()));
+        assert!(router.dispatch(0, src, datagram.clone()));
         assert!(accept_rx.try_recv().is_ok());
 
         // Open route with free capacity consumes the datagram without accepting a new connection.
         let (tx, mut rx) = mpsc::channel(1);
         router.routes.insert(42, tx);
-        assert!(!router.dispatch(src, datagram.clone()));
-        assert!(!router.dispatch(src, datagram.clone()));
+        assert!(!router.dispatch(0, src, datagram.clone()));
+        assert!(!router.dispatch(0, src, datagram.clone()));
         router.flush();
         assert_eq!(rx.try_recv().unwrap().len(), 2);
 
         // Closed route detected during flush removes route.
         let (tx, rx2) = mpsc::channel(1);
         router.routes.insert(42, tx);
-        assert!(!router.dispatch(src, datagram.clone()));
+        assert!(!router.dispatch(0, src, datagram.clone()));
         drop(rx2);
         router.flush();
         assert!(!router.routes.contains_key(&42));
 
         // Full route drops the datagram on flush.
         let (tx, _rx) = mpsc::channel(1);
-        tx.try_send(vec![(src, datagram.clone())]).unwrap();
+        tx.try_send(vec![InboundDatagram {
+            src_addr: src,
+            socket: socket.clone(),
+            connected: false,
+            datagram: datagram.clone(),
+        }])
+        .unwrap();
         router.routes.insert(42, tx);
-        assert!(!router.dispatch(src, datagram.clone()));
+        assert!(!router.dispatch(0, src, datagram.clone()));
         router.flush();
 
         // max_connections reached while an open route remains.
@@ -563,14 +1001,14 @@ mod tests {
             .encode(&mut buf99)
             .unwrap();
         let dg99 = buf99.freeze();
-        assert!(!router.dispatch(src, dg99.clone()));
+        assert!(!router.dispatch(0, src, dg99.clone()));
 
         // Closed routes are purged before enforcing the connection limit.
         router.routes.clear();
         let (tx3, rx3) = mpsc::channel(1);
         drop(rx3);
         router.routes.insert(43, tx3);
-        assert!(router.dispatch(src, dg99));
+        assert!(router.dispatch(0, src, dg99));
         assert!(accept_rx.try_recv().is_ok());
     }
 
@@ -650,5 +1088,269 @@ mod tests {
         let conn = server.accept().await.unwrap();
         assert_eq!(conn.cid(), 900);
         server.close().await;
+    }
+
+    async fn ipv6_supported() -> bool {
+        match UdpSocket::bind("[::]:0").await {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {
+                println!("skipping IPv6 test: {e}");
+                false
+            },
+            Err(e) => panic!("unexpected IPv6 bind error: {e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_addrs_validation_rejects_invalid_inputs() {
+        let empty = Endpoint::bind(Vec::<SocketAddr>::new()).await.unwrap_err();
+        assert_eq!(empty.kind(), io::ErrorKind::InvalidInput);
+        assert!(empty.to_string().contains("at least one listen address"));
+
+        for (addrs, needle) in [
+            (vec!["127.0.0.1:0", "127.0.0.1:0"], "at most one IPv4"),
+            (vec!["127.0.0.1:0", "127.0.0.2:0"], "at most one IPv4"),
+            (vec!["[::1]:0", "[::1]:0"], "at most one IPv6"),
+            (vec!["localhost:0"], "IP:port literal"),
+            (vec!["not-an-address"], "IP:port literal"),
+            (vec!["[::ffff:127.0.0.1]:0"], "IPv4-mapped IPv6 listen address"),
+        ] {
+            let err = Endpoint::bind(addrs).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+            assert!(err.to_string().contains(needle), "unexpected error: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_addrs_accepts_single_and_collection_forms() {
+        let single_str = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        assert_eq!(single_str.local_addrs().unwrap().len(), 1);
+        single_str.close().await;
+
+        let single_string = Endpoint::bind(String::from("127.0.0.1:0")).await.unwrap();
+        single_string.close().await;
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let single_addr = Endpoint::bind(addr).await.unwrap();
+        single_addr.close().await;
+
+        let slice_ep = Endpoint::bind(&["127.0.0.1:0"][..]).await.unwrap();
+        slice_ep.close().await;
+
+        let tuple_ep = Endpoint::bind(("127.0.0.1", 0)).await.unwrap();
+        tuple_ep.close().await;
+
+        let ip_tuple_ep = Endpoint::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await.unwrap();
+        ip_tuple_ep.close().await;
+
+        let domain_tuple = Endpoint::bind(("localhost", 0)).await.unwrap_err();
+        assert_eq!(domain_tuple.kind(), io::ErrorKind::InvalidInput);
+        assert!(domain_tuple.to_string().contains("IP:port literal"));
+
+        let vec_ep = Endpoint::bind(vec![String::from("127.0.0.1:0")]).await.unwrap();
+        vec_ep.close().await;
+
+        assert!(vec_ep.local_addrs().unwrap().is_empty());
+        assert_eq!(vec_ep.local_addr().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            vec_ep.connect("127.0.0.1:1".parse().unwrap(), 1).await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_stack_zero_ports_coordinate_and_retry() {
+        if !ipv6_supported().await {
+            return;
+        }
+        let bound = bind_listen_sockets(
+            Some("127.0.0.1:0".parse().unwrap()),
+            Some("[::1]:0".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(bound.len(), 2);
+        assert!(!bound[0].1);
+        assert!(bound[1].1);
+        let v4_port = bound[0].0.local_addr().unwrap().port();
+        let v6_port = bound[1].0.local_addr().unwrap().port();
+        assert_ne!(v4_port, 0);
+        assert_eq!(v4_port, v6_port);
+        drop(bound);
+
+        // Success on the fifth (last allowed) attempt.
+        let attempts = Arc::new(StdMutex::new(0usize));
+        let v6_calls = Arc::new(StdMutex::new(0usize));
+        let attempts_clone = attempts.clone();
+        let v6_clone = v6_calls.clone();
+        let bound = bind_listen_sockets_with(
+            Some("127.0.0.1:0".parse().unwrap()),
+            Some("[::1]:0".parse().unwrap()),
+            move |addr| {
+                *attempts_clone.lock().unwrap() += 1;
+                if addr.is_ipv6() {
+                    let mut calls = v6_clone.lock().unwrap();
+                    *calls += 1;
+                    if *calls < 5 {
+                        return Err(io::Error::new(io::ErrorKind::AddrInUse, "simulated conflict"));
+                    }
+                }
+                let socket = std::net::UdpSocket::bind(addr)?;
+                socket.set_nonblocking(true)?;
+                UdpSocket::from_std(socket)
+            },
+        )
+        .unwrap();
+        assert_eq!(*attempts.lock().unwrap(), 10);
+        assert_eq!(*v6_calls.lock().unwrap(), 5);
+        assert_eq!(
+            bound[0].0.local_addr().unwrap().port(),
+            bound[1].0.local_addr().unwrap().port()
+        );
+        drop(bound);
+    }
+
+    #[tokio::test]
+    async fn bind_listen_sockets_rolls_back_and_preserves_errors() {
+        // Exhausting all 5 attempts returns the last AddrInUse and frees IPv4 sockets.
+        let ports = Arc::new(StdMutex::new(Vec::new()));
+        let ports_clone = ports.clone();
+        let v6_calls = Arc::new(StdMutex::new(0usize));
+        let v6_clone = v6_calls.clone();
+        let err = bind_listen_sockets_with(
+            Some("127.0.0.1:0".parse().unwrap()),
+            Some("[::1]:0".parse().unwrap()),
+            move |addr| {
+                if addr.is_ipv4() {
+                    let socket = std::net::UdpSocket::bind(addr)?;
+                    ports_clone.lock().unwrap().push(socket.local_addr()?.port());
+                    socket.set_nonblocking(true)?;
+                    UdpSocket::from_std(socket)
+                } else {
+                    *v6_clone.lock().unwrap() += 1;
+                    Err(io::Error::new(io::ErrorKind::AddrInUse, "simulated conflict"))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(*v6_calls.lock().unwrap(), 5);
+        assert_eq!(ports.lock().unwrap().len(), 5);
+        for &port in ports.lock().unwrap().iter() {
+            std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        }
+
+        // Non-AddrInUse errors are not retried and keep their original kind.
+        let ports = Arc::new(StdMutex::new(Vec::new()));
+        let ports_clone = ports.clone();
+        let v6_calls = Arc::new(StdMutex::new(0usize));
+        let v6_clone = v6_calls.clone();
+        let err = bind_listen_sockets_with(
+            Some("127.0.0.1:0".parse().unwrap()),
+            Some("[::1]:0".parse().unwrap()),
+            move |addr| {
+                if addr.is_ipv4() {
+                    let socket = std::net::UdpSocket::bind(addr)?;
+                    ports_clone.lock().unwrap().push(socket.local_addr()?.port());
+                    socket.set_nonblocking(true)?;
+                    UdpSocket::from_std(socket)
+                } else {
+                    *v6_clone.lock().unwrap() += 1;
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(*v6_calls.lock().unwrap(), 1);
+        for &port in ports.lock().unwrap().iter() {
+            std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        }
+
+        // One zero port binds the explicit family first, then reuses its port without retry.
+        let explicit_v4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = explicit_v4.local_addr().unwrap().port();
+        drop(explicit_v4);
+        let order = Arc::new(StdMutex::new(Vec::new()));
+        let order_clone = order.clone();
+        let bound = bind_listen_sockets_with(
+            Some(SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)),
+            Some("[::1]:0".parse().unwrap()),
+            move |addr| {
+                order_clone.lock().unwrap().push(addr);
+                let socket = std::net::UdpSocket::bind(addr)?;
+                socket.set_nonblocking(true)?;
+                UdpSocket::from_std(socket)
+            },
+        )
+        .unwrap();
+        assert_eq!(bound[0].0.local_addr().unwrap().port(), port);
+        assert_eq!(bound[1].0.local_addr().unwrap().port(), port);
+        let order = order.lock().unwrap();
+        assert!(order[0].is_ipv4());
+        assert_eq!(order[0].port(), port);
+        assert!(order[1].is_ipv6());
+        assert_eq!(order[1].port(), port);
+        drop(order);
+        drop(bound);
+
+        // Explicit conflict rolls back the first socket without retry.
+        let occupied_v6 = bind_udp_socket("[::1]:0".parse().unwrap()).unwrap();
+        let port = occupied_v6.local_addr().unwrap().port();
+        let v4_probe = std::net::UdpSocket::bind(("127.0.0.1", port));
+        if v4_probe.is_ok() {
+            drop(v4_probe);
+            let err = bind_listen_sockets(
+                Some(SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)),
+                Some(SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+            std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        }
+        drop(occupied_v6);
+    }
+
+    #[tokio::test]
+    async fn local_addrs_order_and_ipv4_mapped_peer_normalization() {
+        if !ipv6_supported().await {
+            return;
+        }
+        let dual = Endpoint::bind(["127.0.0.1:0", "[::1]:0"]).await.unwrap();
+        let addrs = dual.local_addrs().unwrap();
+        assert_eq!(addrs.len(), 2);
+        assert!(addrs[0].is_ipv4());
+        assert!(addrs[1].is_ipv6());
+        assert_eq!(addrs[0].port(), addrs[1].port());
+        assert_eq!(dual.local_addr().unwrap(), addrs[0]);
+        let debug = format!("{dual:?}");
+        assert!(debug.contains(&addrs[0].to_string()));
+        assert!(debug.contains(&addrs[1].to_string()));
+
+        let v6_only = Endpoint::bind("[::1]:0").await.unwrap();
+        let v6_addr = v6_only.local_addr().unwrap();
+        assert!(v6_addr.is_ipv6());
+        assert_eq!(v6_only.local_addrs().unwrap(), vec![v6_addr]);
+        assert_eq!(
+            v6_only.connect("127.0.0.1:9".parse().unwrap(), 1).await.unwrap_err().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+
+        let v4_only = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        assert_eq!(
+            v4_only.connect("[::1]:9".parse().unwrap(), 1).await.unwrap_err().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+
+        let mapped = normalize_peer_addr("[::ffff:127.0.0.1]:1234".parse().unwrap());
+        assert_eq!(mapped, "127.0.0.1:1234".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            normalize_peer_addr("[::1]:1234".parse().unwrap()),
+            "[::1]:1234".parse::<SocketAddr>().unwrap()
+        );
+
+        dual.close().await;
+        dual.close().await;
+        v6_only.close().await;
+        v4_only.close().await;
     }
 }

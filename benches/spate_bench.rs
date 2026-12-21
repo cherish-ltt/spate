@@ -7,9 +7,18 @@ use criterion::{
 };
 use spate_udp::{Endpoint, EndpointConfig, OutboundFilter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
+
+#[path = "../tests/common/rtt_proxy.rs"]
+mod rtt_proxy;
+
+use rtt_proxy::spawn_rtt_proxy;
 
 const TRANSFER_BYTES: usize = 50 * 1024 * 1024; // 50 MB
 const LOSS_TRANSFER_BYTES: usize = 10 * 1024 * 1024; // 10 MB
+const RTT_CASES_MS: [u64; 9] = [10, 50, 100, 200, 300, 400, 500, 600, 700];
+const RTT_ECHO_BYTES: usize = 3 * 1024;
+const RTT_BULK_BYTES: usize = 128 * 1024;
 
 /// Lock-free xorshift64* packet-drop filter for deterministic loss benchmarks.
 fn make_loss_filter(loss_rate: f64, seed: u64) -> OutboundFilter {
@@ -128,5 +137,100 @@ fn bench_loss_scenarios(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_single_stream_50mb, bench_loss_scenarios);
+async fn rtt_echo_once(rtt: Duration) -> usize {
+    let cfg = EndpointConfig { log_migrations: false, ..EndpointConfig::default() };
+    let server = Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let proxy = spawn_rtt_proxy(server_addr, rtt).await;
+    let payload = vec![0x5Au8; RTT_ECHO_BYTES];
+    let server_payload = payload.clone();
+    let (done_tx, done_rx) = oneshot::channel();
+
+    let server_task = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap();
+        let mut stream = conn.accept_stream().await.unwrap();
+        let mut buf = vec![0u8; server_payload.len()];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, server_payload);
+        stream.write_all(&buf).await.unwrap();
+        let _ = done_rx.await;
+        (server, conn)
+    });
+
+    let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
+    let conn = client.connect(proxy.addr, 0x5254_5403).await.unwrap();
+    let mut stream = conn.open_stream(1).await.unwrap();
+    for chunk in payload.chunks(1024) {
+        stream.write_all(chunk).await.unwrap();
+    }
+    conn.flush().await.unwrap();
+    let mut echo = vec![0u8; payload.len()];
+    stream.read_exact(&mut echo).await.unwrap();
+    assert_eq!(echo, payload);
+
+    let _ = done_tx.send(());
+    let (_server, _srv_conn) = server_task.await.unwrap();
+    client.close().await;
+    drop((stream, conn, proxy));
+    echo.len()
+}
+
+async fn rtt_bulk_once(rtt: Duration) -> usize {
+    let cfg = EndpointConfig { log_migrations: false, ..EndpointConfig::default() };
+    let server = Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let proxy = spawn_rtt_proxy(server_addr, rtt).await;
+    let payload = vec![0x3Cu8; RTT_BULK_BYTES];
+    let expected = payload.clone();
+
+    let server_task = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap();
+        let mut stream = conn.accept_stream().await.unwrap();
+        let mut received = Vec::with_capacity(RTT_BULK_BYTES);
+        stream.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+        (server, conn)
+    });
+
+    let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
+    let conn = client.connect(proxy.addr, 0x5254_5404).await.unwrap();
+    let mut stream = conn.open_stream(1).await.unwrap();
+    stream.write_all(&payload).await.unwrap();
+    stream.finish().await.unwrap();
+    conn.flush().await.unwrap();
+
+    let (_server, _srv_conn) = server_task.await.unwrap();
+    client.close().await;
+    drop((stream, conn, proxy));
+    payload.len()
+}
+
+fn bench_rtt_scenarios(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+
+    let mut latency = c.benchmark_group("spate_rtt_latency");
+    latency.sample_size(10);
+    latency.warm_up_time(Duration::from_millis(100));
+    latency.measurement_time(Duration::from_secs(1));
+    for ms in RTT_CASES_MS {
+        latency.bench_with_input(BenchmarkId::from_parameter(format!("{ms}ms")), &ms, |b, &ms| {
+            b.iter(|| rt.block_on(rtt_echo_once(Duration::from_millis(ms))))
+        });
+    }
+    latency.finish();
+
+    let mut bulk = c.benchmark_group("spate_rtt_throughput");
+    bulk.sample_size(10);
+    bulk.warm_up_time(Duration::from_millis(100));
+    bulk.measurement_time(Duration::from_secs(1));
+    bulk.throughput(Throughput::Bytes(RTT_BULK_BYTES as u64));
+    for ms in RTT_CASES_MS {
+        bulk.bench_with_input(BenchmarkId::from_parameter(format!("{ms}ms")), &ms, |b, &ms| {
+            b.iter(|| rt.block_on(rtt_bulk_once(Duration::from_millis(ms))))
+        });
+    }
+    bulk.finish();
+}
+
+criterion_group!(benches, bench_single_stream_50mb, bench_loss_scenarios, bench_rtt_scenarios);
 criterion_main!(benches);

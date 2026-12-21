@@ -375,7 +375,7 @@ async fn brutal_late_ack_for_evicted_original_pn_retires_retransmissions() {
 async fn brutal_stream_recv_window_drops_and_recovers_after_read() {
     timeout(Duration::from_secs(10), async {
         let server_cfg = EndpointConfig {
-            max_stream_recv_bytes: 16,
+            max_conn_recv_bytes: 64 * 1024,
             ack_delay: Duration::from_millis(2),
             ..quiet_config()
         };
@@ -411,7 +411,7 @@ async fn brutal_stream_recv_window_drops_and_recovers_after_read() {
             .expect("server accept stream");
         raw_wait_for_ack(&raw, server_addr, cid, &mut raw_pn, 1).await;
 
-        raw.send_to(&send_stream(2, 16, b"QRSTUVWXYZabcdef"), server_addr)
+        raw.send_to(&send_stream(2, 64 * 1024, b"QRSTUVWXYZabcdef"), server_addr)
             .await
             .expect("send over-window chunk");
         let mut buf = vec![0u8; 65536];
@@ -448,28 +448,6 @@ async fn brutal_stream_recv_window_drops_and_recovers_after_read() {
             .expect("read head timeout")
             .expect("read head");
         assert_eq!(&head, b"01234567");
-
-        timeout(Duration::from_secs(1), async {
-            loop {
-                let (n, _) = raw.recv_from(&mut buf).await.expect("raw recv update");
-                let pkt = Packet::decode(&buf[..n]).expect("decode update");
-                let updated = pkt.frames.iter().any(|frame| {
-                    matches!(
-                        frame,
-                        Frame::MaxStreamData { stream_id: 1, max_offset } if *max_offset >= 24
-                    )
-                });
-                if pkt.frames.iter().any(Frame::is_ack_eliciting) {
-                    raw_pn += 1;
-                    send_raw_ack(&raw, server_addr, cid, raw_pn, pkt.header.pn).await;
-                }
-                if updated {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("timed out waiting for stream window update");
 
         raw.send_to(&send_stream(4, 16, b"QRSTUVWX"), server_addr)
             .await

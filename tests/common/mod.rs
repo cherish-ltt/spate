@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod rtt_proxy;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 

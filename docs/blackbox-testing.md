@@ -1,19 +1,19 @@
-# 黑盒测试报告（`spate-udp` v0.1.2026122109，含 issue #7 双栈与 issue #8 修复更新）
+# 黑盒测试报告（`spate-udp` v0.1.2026122109，含 issue #7 双栈、issue #8 修复、issue #11 修复与新增暴力测试）
 
-本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。issue #7 双栈实现同步更新了 `src/`、`Cargo.toml`（引入 `socket2`）并新增 `tests/blackbox_dualstack_test.rs` 与相关文档。
+本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次补充 `tests/blackbox_brutal_test.rs`（6 个暴力黑盒测试）、扩展 `tests/blackbox_dualstack_test.rs` 至 14 个测试，并新增 `tests/repro_ingress_socket_hijack.rs` 复现 issue #11（已修复，默认回归测试）。
 
 ## 1. 测试概况
 
 | 项目 | 值 |
 | :--- | :--- |
-| 被测版本 | `spate-udp` `0.1.2026121809` |
-| 基线 Commit | `63d33759f166fd0ed74001ac97aec56972c1bd00`（`main`） |
+| 被测版本 | `spate-udp` `0.1.2026122109` |
+| 基线 Commit | `24865e5d88ae09b3a5c5900b5c8ff7e76a8929d8`（`main`） |
 | 测试环境 | Apple M1 Pro（8 逻辑核，16 GiB），macOS 27.2.1（26B131，arm64） |
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
-| 网络 | 本地回环 `127.0.0.1:0`，真实 UDP 套接字，无 mock 服务 |
+| 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **106/106 通过**（`1 ignored`）；新增黑盒 41/41 通过（含带 RTT 黑盒 4/4、双栈黑盒 8/8）；Issue #1/#2 回归 10/10 通过；限时压测 1/1 通过（0 错误） |
-| 覆盖率 | 行 **97.65%**（3858/3951）、区域 97.44%、函数 95.15%（`cargo llvm-cov --fail-under-lines 80` 通过） |
+| 结果 | 默认套件 **119/119 通过**（`1 ignored`）；新增黑盒 53/53 通过（含带 RTT 4/4、双栈 14/14、暴力 6/6）；Issue #1/#2/#11 回归 11/11 通过；限时压测 1/1 通过（历史实测，0 错误） |
+| 覆盖率 | 行 **97.71%**（3878/3969）、区域 97.50%、函数 95.19%（`cargo llvm-cov --fail-under-lines 80` 通过） |
 
 ## 2. 新增测试文件与运行命令
 
@@ -25,13 +25,15 @@
 | [`tests/blackbox_boundary_test.rs`](../tests/blackbox_boundary_test.rs) | 11 | 是 | 边界、畸形输入、协议编解码、乱序缓冲 |
 | [`tests/blackbox_concurrency_test.rs`](../tests/blackbox_concurrency_test.rs) | 6 | 是 | 并发竞争、丢包、连接限额 |
 | [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 4 | 是 | 10/50/100/200/270/300/400/500/540/600/700ms RTT 延迟代理下的 3×1KB 回显与 128 KiB 传输延迟/完整性/重传检查；PMTU 预热后合并不超 MTU；200ms RTT 尾部丢包 Tail Loss Probe 恢复 |
-| [`tests/blackbox_dualstack_test.rs`](../tests/blackbox_dualstack_test.rs) | 8 | 是 | Issue #7：IPv4+IPv6 双栈同端口、跨 socket 共享限额、仅 IPv6 拒收 IPv4、非法监听地址、IPv4-mapped 规范化与 `AddrNotAvailable`、跨族迁移 ingress socket、同 CID 并发首包只 accept 一次、`close`/释放监听 socket |
+| [`tests/blackbox_dualstack_test.rs`](../tests/blackbox_dualstack_test.rs) | 14 | 是 | Issue #7：IPv4+IPv6 双栈同端口/通配/显式端口/反向入参、跨 socket 共享限额与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、非法监听地址与冲突回滚、IPv4-mapped 规范化与 `AddrNotAvailable`、跨族 ping-pong 迁移 ingress socket、同 CID 双 socket 及 16 原始 socket 并发只 accept 一次、并发 close/循环重绑/Drop 释放 |
+| [`tests/blackbox_brutal_test.rs`](../tests/blackbox_brutal_test.rs) | 6 | 是 | 近期可靠性暴力场景：PMTU 探测全丢回退与普通帧不超 chunk_size；`max_inflight_bytes=1/256`；`rto=250ms` 初始 PTO；100ms RTT 连续 3 轮 Tail Loss Probe；延迟 ACK 旧 PN 回收与 RTT 采样；`max_stream_ooo_bytes=16` 超配额不 ACK 与补齐恢复 |
 | [`tests/repro_stream_quota_leak.rs`](../tests/repro_stream_quota_leak.rs) | 6 | 是 | 缺陷 #1 回归测试（双向 FIN 释放配额、双顺序与超限抑制静默 ACK） |
 | [`tests/repro_close_reason.rs`](../tests/repro_close_reason.rs) | 4 | 是 | 缺陷 #2 回归测试（0/9195 送达；9196/65535/65536/70000 返回 `InvalidInput`） |
+| [`tests/repro_ingress_socket_hijack.rs`](../tests/repro_ingress_socket_hijack.rs) | 1 | 是 | 缺陷 #11 回归：跨地址族非法报文不得劫持 ingress socket，后续合法回包正常送达 |
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：48 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 4 RTT + 8 dualstack + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 3 doctest = 106 通过
+# 默认套件：48 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 4 RTT + 14 dualstack + 6 brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 3 doctest = 119 通过
 cargo test --workspace --all-features
 
 # 新增黑盒测试
@@ -41,12 +43,16 @@ cargo test --test blackbox_boundary_test
 cargo test --test blackbox_concurrency_test
 cargo test --test blackbox_rtt_test -- --nocapture
 cargo test --test blackbox_dualstack_test
+cargo test --test blackbox_brutal_test -- --nocapture --test-threads=1
 
 # Issue #1 并发流配额回归测试（已默认启用）
 cargo test --test repro_stream_quota_leak
 
 # Issue #2 关闭原因边界回归测试（已默认启用）
 cargo test --test repro_close_reason
+
+# Issue #11 双栈跨族非法报文回归测试（已默认启用）
+cargo test --test repro_ingress_socket_hijack -- --nocapture --test-threads=1
 
 # 限时阶梯压测（约 100s，硬超时 120s）
 cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1
@@ -55,7 +61,7 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 ```
 
-测试等待均使用 `tokio::time::timeout` 或 channel 事件，未使用固定 `sleep` 等待就绪；所有测试只绑定 `127.0.0.1:0`，无外部副作用。
+测试等待均使用 `tokio::time::timeout` 或 channel 事件，未使用固定 `sleep` 等待就绪；常规测试绑定 `127.0.0.1:0`，双栈测试绑定 `127.0.0.1:0` 与 `[::1]:0`（不支持 IPv6 时显式跳过），无外部副作用。
 
 ## 3. 覆盖矩阵
 
@@ -64,36 +70,41 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 测试类型 | 覆盖情况 | 未覆盖 | 结果 |
 | :--- | :--- | :--- | :--- |
 | 冒烟测试 | 2/2 | 无 | PASS |
-| 正常功能 | 9/9 | 无 | PASS |
+| 正常功能 | 10/10 | 无 | PASS |
 | 异常及边界 | 11/11 | 无 | PASS |
 | 业务流程 | 双向半关闭、服务端发起流、close 通知、idle_timeout、迁移 + 统计 | — | PASS |
-| 并发及稳定性 | 6/6 | 长时间稳定性（>100s） | PASS |
-| 性能及限时压力 | 1/1（7 阶段，100.12s） | 多连接、跨主机 | PASS |
+| 并发及稳定性 | 6/6（另有双栈并发与多源同 CID 竞争 14/14） | 长时间稳定性（>100s） | PASS |
+| 双栈监听与跨族路由 | 14/14 | 同族多监听地址（设计不支持） | PASS |
+| 近期可靠性暴力场景 | 6/6 | 真实公网路径丢包/乱序 | PASS |
+| 缺陷回归（已修复） | 11/11（Issue #1 6 + #2 4 + #11 1） | — | PASS |
+| 性能及限时压力 | 1/1（7 阶段，100.12s，历史实测） | 多连接、跨主机 | PASS |
 
 ### 3.2 按功能领域
 
 | 功能领域 | 已覆盖场景 | 未覆盖 / 备注 | 结果 |
 | :--- | :--- | :--- | :--- |
-| Endpoint 与配置校验 | 默认/自定义配置绑定、`local_addr`、`validate` 非法组合矩阵、`AddrInUse`、Endpoint close 幂等并拒绝新工作 | IPv6、多地址族 | PASS |
+| Endpoint 与配置校验 | 默认/自定义配置绑定、`local_addr`、`validate` 非法组合矩阵、`AddrInUse`、Endpoint close 幂等并拒绝新工作、双栈监听地址校验/通配/显式端口冲突回滚/反向入参顺序 | 同族多监听地址（设计不支持） | PASS |
+| 双栈监听与跨族路由 | 双栈同端口与通配服务、`local_addrs` 顺序、跨 socket 共享 `max_connections` 与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、IPv4-mapped 规范化与 `AddrNotAvailable`、同 CID 双 socket/16 原始 socket 并发只 accept 一次、跨族 ping-pong 迁移、并发 close/循环重绑/Drop 释放、非法跨族报文不劫持 ingress socket（#11 已修复） | 同族多监听地址（设计不支持） | PASS |
 | 连接建立与状态 | `connect`/`accept`、`Connection::clone` 共享状态、`is_closed`、close 通知并阻断后续操作、重复 connect/close 循环、`max_connections` 上限与关闭后回收 | — | PASS |
 | 空闲超时 | `idle_timeout` 超时关闭、`idle_timeout: None` 保持连接可用 | 超时与迁移组合 | PASS |
 | 流生命周期 | `open_stream`/`accept_stream`、服务端发起流、双向半关闭、极端/重复 `stream_id`、同 id 竞争仅 1 成功、完成后配额回收与超限抑制 ACK（#1 已修复） | — | PASS |
 | 流数据传输 | `max_chunk_size` 1/64/1337/9181 + `initial_cwnd=1`、1 MiB 大包、读写 EOF 边界、backpressure | — | PASS |
 | 多路复用 | 4 客户端 × 4 流 × 16 KiB 完整性、无队头阻塞、5% 丢包 3 流完整性 | — | PASS |
-| 丢包与可靠性 | 5% 丢包完整性（新增）；30%/50%/70% 丢包与 OOO 配额溢出（既有 e2e） | 真实跨网络丢包 | PASS |
-| 连接迁移与统计 | `stats()`、`migrate()` 后数据连续、`peer_addr`/`migrations` 更新（新增）；e2e 迁移（既有） | `migrate_socket` 直接调用 | PASS |
+| 丢包与可靠性 | 5% 丢包完整性；30%/50%/70% 丢包与 OOO 配额溢出（既有 e2e）；PMTU 探测包全丢回退、`max_inflight_bytes=1/256`、`rto=250ms` 初始 PTO、连续 3 轮 TLP、延迟 ACK 旧 PN 回收、OOO 配额丢弃与恢复 | 真实跨网络丢包/乱序 | PASS |
+| 连接迁移与统计 | `stats()`、`migrate()` 后数据连续、`peer_addr`/`migrations` 更新；e2e 迁移（既有）；跨族 v4↔v6 多次迁移与回包源地址验证；非法跨族报文不改变 `peer_addr`/ingress（#11 已修复） | `migrate_socket` 直接调用 | PASS |
 | 协议编解码 | `Frame`/`Packet` 极端字段 roundtrip、截断/超长帧拒绝、2000 + 500 次确定性 fuzz | 覆盖率引导 fuzz | PASS |
-| 乱序重组 | `StreamRecvBuffer` 重叠插入模型 fuzz（2000 轮）、quota/EOF 边界 | — | PASS |
-| 并发竞争 | 同 stream id 竞争、并发 flush、connect/close 循环、多客户端多流 | 超大规模并发 | PASS |
-| 限时压力 | 7 阶段 64B 回显阶梯压测（并发 1 → 4 → 16 → 64 → 128 → 1） | 多连接、跨主机、长时间稳定 | PASS |
-| 高 RTT 延迟与吞吐 | 10/50/100/200/270/300/400/500/540/600/700ms RTT（单向延迟 RTT/2）下的 3×1KB 回显与 128 KiB 单向传输延迟上限、完整性、重传检查；PMTU 合并回归与 Tail Loss Probe 回归 | 真实公网路径与真实网络丢包/乱序（默认 `rto = 70ms` 下高 RTT 初始重传为预期取舍，见 issue #8） | PASS |
+| 乱序重组 | `StreamRecvBuffer` 重叠插入模型 fuzz（2000 轮）、quota/EOF 边界；真实 UDP 乱序超配额不 ACK 与补齐恢复 | — | PASS |
+| 并发竞争 | 同 stream id 竞争、并发 flush、connect/close 循环、多客户端多流、双栈 8 任务并发 close | 超大规模并发 | PASS |
+| 限时压力 | 7 阶段 64B 回显阶梯压测（并发 1 → 4 → 16 → 64 → 128 → 1，历史实测） | 多连接、跨主机、长时间稳定 | PASS |
+| 高 RTT 延迟与吞吐 | 10/50/100/200/270/300/400/500/540/600/700ms RTT（单向延迟 RTT/2）下的 3×1KB 回显与 128 KiB 单向传输延迟上限、完整性、重传检查；PMTU 合并回归、Tail Loss Probe 回归、连续 TLP 与配置 RTO 验证 | 真实公网路径与真实网络丢包/乱序（默认 `rto = 70ms` 下高 RTT 初始重传为预期取舍，见 issue #8） | PASS |
 
 ### 3.3 尚未覆盖的场景
 
 - 跨主机/公网路径、真实网络丢包/乱序、路径 MTU 变化与 DPLPMTUD 真实探测（已通过本地延迟代理覆盖 10–700ms RTT，但不等同于真实公网）。
-- IPv6 地址族、非 macOS 平台（Linux/Windows）。
+- 非 macOS 平台（Linux/Windows）；同族多监听地址（设计不支持）。
 - 超过 100s 的长时间稳定性、超过 128 并发流/单连接的规模压力。
 - `Connection::migrate_socket` 直接调用（`migrate()` 与既有 e2e 迁移已覆盖）。
+- 缺陷 #11 已修复并纳入默认回归套件，未覆盖真实网络下的跨族异常报文组合。
 - 覆盖率引导的模糊测试（仅确定性随机用例）。
 
 ## 4. 已确认缺陷
@@ -124,6 +135,17 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - **原现象**：`reason` 长度 0/9000/9195 正常送达；9196、10000、65535、70000 时 `close()` 返回 `Ok(())`、本地 `is_closed()==true`，但对端 300ms 内未收到 `ConnectionClose`、`is_closed()==false`。9195 = `9216 - 16 - 5` 为单包上限。
 - **修复**：新增 `MAX_CLOSE_REASON_LEN`（9195 字节），在 `Connection::close` 入口及 `ConnectionActor::send_close_packet` 校验长度超限返回 `InvalidInput`（保持连接打开以便重试）；仅在 `ConnectionClose` 实际发送成功后才终止 actor 并返回 `Ok(())`，同时保留已关闭连接重复 `close()` 的幂等 `Ok(())` 契约。
 
+### 缺陷 #11：双栈非法报文跨地址族到达劫持 ingress socket（已修复）
+
+- **类型 / 优先级**：Bug / P2
+- **Issue**：https://github.com/cherish-ltt/spate/issues/11
+- **回归**：`tests/repro_ingress_socket_hijack.rs` 的 1 个测试（已移除 `#[ignore]` 默认执行，1/1 通过）
+- **原现象**：双栈服务端 IPv4 连接收到来自 IPv6 监听 socket 的非法报文（携带相同 CID、未知帧类型 `0x99`）后，`srv_conn.peer_addr()` 保持原 IPv4 地址不变，但服务端后续合法回包超时，客户端 `read_exact` 在 2 秒内收不到数据。
+- **预期行为**：非法报文不得修改连接状态，不得切换 `peer_addr` 与 ingress socket；服务端后续回包仍应通过原 IPv4 监听 socket 发往原客户端。
+- **根因（代码证据）**：`DemuxRouter::dispatch` 对已存在 CID 路由直接投递；`ConnectionActor::handle_pkt_batch` 在 `handle_incoming_datagram` 校验合法性之前就执行 `self.socket = socket; self.is_connected = connected;`，校验失败后 ingress socket 已变为另一协议族，后续 `send_to(self.peer_addr)` 跨族发送失败。
+- **修复**：新增 `ConnectionActor::apply_ingress`，仅在报文通过快速路径结构检查或 `Packet::validate_bytes` 校验后更新 `socket` 与 `is_connected`；非法报文直接返回，不修改 ingress socket、`peer_addr` 或迁移状态。
+- **状态**：已修复，回归测试默认运行并通过。
+
 ## 5. 限时阶梯压力测试
 
 ### 5.1 方法
@@ -132,7 +154,7 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - 负载：1 条连接、128 条常驻回显流；每次 64B 确定性负载的 `write_all` → `read_exact` → 逐字节比较。
 - 阶段：预热 10s（并发 1）→ 基准 20s（并发 1）→ 阶梯 4×15s（并发 4/16/64/128）→ 恢复 10s（并发 1），合计 100s；外层 `tokio::time::timeout(120s)` 硬超时。
 - 指标：ops/s、双向 payload MiB/s、延迟样本（每 16 次采样一次，微秒）、成功率、进程 RSS（`ps -o rss=`）、进程 CPU 时间（`ps -o time=`）。
-- 实测耗时：**单轮 100.12s**（阶段合计 100.01s）；累计执行 1 轮 100.12s（预算 ≤10 分钟）。
+- 实测耗时：**单轮 100.12s**（阶段合计 100.01s）；累计执行 1 轮 100.12s（预算 ≤10 分钟）。本次仅新增测试与文档，未修改生产代码，未重跑限时阶梯压测，以下为既有实测记录。
 
 ### 5.2 实测结果
 
@@ -163,6 +185,6 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 
 - 所有测试只在 macOS 27.2.1（arm64）本地回环执行，未在 Linux/Windows 或真实网络验证。
 - 压测为 dev profile（opt-level 1）单轮观测，不能代表 release 构建或生产网络性能。
-- 未覆盖长时间稳定性（>100s）、大规模连接/流、IPv6、真实 MTU 探测路径。
+- 未覆盖长时间稳定性（>100s）、大规模连接/流、非 macOS 平台、同族多监听地址（设计不支持）与真实 MTU 探测路径。
 - 带 RTT 黑盒测试通过本地 UDP 延迟代理注入 10–700ms RTT（单向延迟 `RTT / 2`），不等同于真实公网链路；默认 `rto = 70ms` 采用流量换恢复速度的性能优先取向，高 RTT 档出现初始重传属预期（见 [issue #8](https://github.com/cherish-ltt/spate/issues/8)）。
-- 已报告的缺陷 #1 与 #2 均已修复，对应回归测试已移除 `#[ignore]` 并纳入默认测试套件。
+- 已报告的缺陷 #1、#2 与 #11 均已修复，对应回归测试已移除 `#[ignore]` 并纳入默认测试套件。

@@ -862,13 +862,9 @@ impl ConnectionActor {
         'drain: while handled < 128
             && let Some(batch) = pending.take().or_else(|| self.pkt_rx.try_recv().ok())
         {
-            for InboundDatagram { src_addr, socket, connected, datagram } in batch {
-                if !self.own_socket {
-                    self.socket = socket;
-                    self.is_connected = connected;
-                }
+            for inbound in batch {
                 let (ooo, closed, valid) =
-                    self.handle_incoming_datagram(src_addr, datagram, &mut eof_streams, now).await;
+                    self.handle_incoming_datagram(inbound, &mut eof_streams, now).await;
                 recv_pkts += u64::from(valid > 0);
                 recv_bytes += valid as u64;
                 saw_ooo |= ooo;
@@ -1102,6 +1098,13 @@ impl ConnectionActor {
         Stream::new(stream_id, app_rx, self.write_tx.clone())
     }
 
+    fn apply_ingress(&mut self, socket: Arc<UdpSocket>, connected: bool) {
+        if !self.own_socket {
+            self.socket = socket;
+            self.is_connected = connected;
+        }
+    }
+
     fn maybe_record_migration(&mut self, src_addr: SocketAddr) {
         if src_addr != self.peer_addr {
             let old_addr = self.peer_addr;
@@ -1138,16 +1141,18 @@ impl ConnectionActor {
 
     async fn handle_incoming_datagram(
         &mut self,
-        src_addr: SocketAddr,
-        mut buf: Bytes,
+        inbound: InboundDatagram,
         eof_streams: &mut Vec<u64>,
         now: Instant,
     ) -> (bool, bool, usize) {
+        let InboundDatagram { src_addr, socket, connected, datagram } = inbound;
+        let mut buf = datagram;
         let dg_len = buf.len();
         if dg_len >= 35
             && buf[16] == FRAME_TYPE_STREAM
             && 35 + u16::from_be_bytes([buf[33], buf[34]]) as usize == dg_len
         {
+            self.apply_ingress(socket, connected);
             self.last_activity = now;
             self.maybe_record_migration(src_addr);
             let pn = u64::from_be_bytes(buf[8..16].try_into().expect("8B pn"));
@@ -1162,6 +1167,7 @@ impl ConnectionActor {
         if Packet::validate_bytes(&buf).is_err() {
             return (false, false, 0);
         }
+        self.apply_ingress(socket, connected);
         self.last_activity = now;
         self.maybe_record_migration(src_addr);
         let (_cid, pn) = (buf.get_u64(), buf.get_u64());
@@ -1858,6 +1864,22 @@ mod tests {
         Packet::decode(&buf[..n]).unwrap()
     }
 
+    async fn feed_datagram(
+        actor: &mut ConnectionActor,
+        src_addr: SocketAddr,
+        datagram: Bytes,
+        eof_streams: &mut Vec<u64>,
+        now: Instant,
+    ) -> (bool, bool, usize) {
+        let inbound = InboundDatagram {
+            src_addr,
+            socket: actor.socket.clone(),
+            connected: actor.is_connected,
+            datagram,
+        };
+        actor.handle_incoming_datagram(inbound, eof_streams, now).await
+    }
+
     #[test]
     fn reliability_redundant_ack_pto_and_timeout_branches() {
         let mut rel = ReliabilityState::new(16, 4, 32, None);
@@ -2239,11 +2261,11 @@ mod tests {
         };
         let mut eofs = Vec::new();
         assert_eq!(
-            h.actor.handle_incoming_datagram(src2, Bytes::from_static(b"bad"), &mut eofs, t0).await,
+            feed_datagram(&mut h.actor, src2, Bytes::from_static(b"bad"), &mut eofs, t0).await,
             (false, false, 0)
         );
         let (saw_ooo, closed, _) =
-            h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
+            feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(!closed);
         assert!(!saw_ooo);
         assert_eq!(h.actor.peer_addr, src2);
@@ -2260,7 +2282,7 @@ mod tests {
             frames: vec![Frame::Stream { stream_id: 1, offset: 2, data: Bytes::from_static(b"x") }],
         };
         let (_, closed, _) =
-            h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
+            feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(!closed);
 
         h.actor.config.max_stream_ooo_bytes = 1;
@@ -2274,7 +2296,7 @@ mod tests {
             }],
         };
         let (saw_ooo, _, _) =
-            h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
+            feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(!saw_ooo);
         assert_eq!(h.actor.reliability.pending_ack_count(), before);
         let s2 = h.accept_rx.try_recv().unwrap();
@@ -2286,7 +2308,7 @@ mod tests {
             frames: vec![Frame::Stream { stream_id: 3, offset: 0, data: Bytes::from_static(b"z") }],
         };
         let (saw_ooo, _, _) =
-            h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
+            feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(!saw_ooo);
         assert_eq!(h.actor.reliability.pending_ack_count(), before);
         assert!(h.accept_rx.try_recv().is_err());
@@ -2296,7 +2318,7 @@ mod tests {
             frames: vec![Frame::ConnectionClose { error_code: 0, reason: Bytes::new() }],
         };
         let (saw_ooo, closed, _) =
-            h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
+            feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(closed);
         assert!(!saw_ooo);
 
@@ -2310,7 +2332,7 @@ mod tests {
                 data: Bytes::from_static(b"ok"),
             }],
         };
-        h.actor.handle_incoming_datagram(src2, encode_pkt(&pkt), &mut eofs, t0).await;
+        feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
         assert!(h.actor.streams.get(&2).unwrap().app_tx.is_none());
 
         let st = h.actor.streams.get_mut(&1).unwrap();
@@ -2354,13 +2376,12 @@ mod tests {
         h.actor.pmtu.reset(h.actor.config.max_chunk_size);
         h.actor.pmtu.probe = Some((50, 4096));
         let mut eofs = Vec::new();
+        let peer_addr = h.actor.peer_addr;
         let ack_pkt = Packet {
             header: PacketHeader { cid: 7, pn: 1 },
             frames: vec![Frame::Ack { largest_acked: 50, acked_pns: vec![50] }],
         };
-        h.actor
-            .handle_incoming_datagram(h.actor.peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0)
-            .await;
+        feed_datagram(&mut h.actor, peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0).await;
         assert_eq!(h.actor.pmtu.chunk_size, 4096);
         assert_eq!(h.actor.pmtu.probe, None);
         assert!(!h.actor.pmtu.done);
@@ -2370,9 +2391,7 @@ mod tests {
             header: PacketHeader { cid: 7, pn: 2 },
             frames: vec![Frame::Ack { largest_acked: 51, acked_pns: vec![] }],
         };
-        h.actor
-            .handle_incoming_datagram(h.actor.peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0)
-            .await;
+        feed_datagram(&mut h.actor, peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0).await;
         assert_eq!(h.actor.pmtu.chunk_size, PMTU_MAX_CANDIDATE);
         assert!(h.actor.pmtu.done);
 
@@ -2396,7 +2415,7 @@ mod tests {
             frames: vec![Frame::Ack { largest_acked: 5, acked_pns: vec![4] }],
         };
         let mut eofs = Vec::new();
-        h.actor.handle_incoming_datagram(peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0).await;
+        feed_datagram(&mut h.actor, peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0).await;
         assert_eq!(h.actor.metrics.snapshot().packets_retransmitted, 2);
         let _ = recv_packet(&h.peer).await;
         let _ = recv_packet(&h.peer).await;

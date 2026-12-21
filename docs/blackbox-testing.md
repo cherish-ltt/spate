@@ -1,6 +1,6 @@
-# 黑盒测试报告（`spate-udp` v0.1.2026121809，含 issue #8 修复更新）
+# 黑盒测试报告（`spate-udp` v0.1.2026122109，含 issue #7 双栈与 issue #8 修复更新）
 
-本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次工作只新增 `tests/` 与文档，不修改 `src/`、依赖或配置。
+本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。issue #7 双栈实现同步更新了 `src/`、`Cargo.toml`（引入 `socket2`）并新增 `tests/blackbox_dualstack_test.rs` 与相关文档。
 
 ## 1. 测试概况
 
@@ -12,8 +12,8 @@
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **93/93 通过**（`1 ignored`）；新增黑盒 33/33 通过（含带 RTT 黑盒 4/4）；Issue #1/#2 回归 10/10 通过；限时压测 1/1 通过（0 错误） |
-| 覆盖率 | 行 **98.90%**（3331/3368）、区域 98.87%、函数 98.70%（`cargo llvm-cov --fail-under-lines 80` 通过） |
+| 结果 | 默认套件 **106/106 通过**（`1 ignored`）；新增黑盒 41/41 通过（含带 RTT 黑盒 4/4、双栈黑盒 8/8）；Issue #1/#2 回归 10/10 通过；限时压测 1/1 通过（0 错误） |
+| 覆盖率 | 行 **97.65%**（3858/3951）、区域 97.44%、函数 95.15%（`cargo llvm-cov --fail-under-lines 80` 通过） |
 
 ## 2. 新增测试文件与运行命令
 
@@ -25,12 +25,13 @@
 | [`tests/blackbox_boundary_test.rs`](../tests/blackbox_boundary_test.rs) | 11 | 是 | 边界、畸形输入、协议编解码、乱序缓冲 |
 | [`tests/blackbox_concurrency_test.rs`](../tests/blackbox_concurrency_test.rs) | 6 | 是 | 并发竞争、丢包、连接限额 |
 | [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 4 | 是 | 10/50/100/200/270/300/400/500/540/600/700ms RTT 延迟代理下的 3×1KB 回显与 128 KiB 传输延迟/完整性/重传检查；PMTU 预热后合并不超 MTU；200ms RTT 尾部丢包 Tail Loss Probe 恢复 |
+| [`tests/blackbox_dualstack_test.rs`](../tests/blackbox_dualstack_test.rs) | 8 | 是 | Issue #7：IPv4+IPv6 双栈同端口、跨 socket 共享限额、仅 IPv6 拒收 IPv4、非法监听地址、IPv4-mapped 规范化与 `AddrNotAvailable`、跨族迁移 ingress socket、同 CID 并发首包只 accept 一次、`close`/释放监听 socket |
 | [`tests/repro_stream_quota_leak.rs`](../tests/repro_stream_quota_leak.rs) | 6 | 是 | 缺陷 #1 回归测试（双向 FIN 释放配额、双顺序与超限抑制静默 ACK） |
 | [`tests/repro_close_reason.rs`](../tests/repro_close_reason.rs) | 4 | 是 | 缺陷 #2 回归测试（0/9195 送达；9196/65535/65536/70000 返回 `InvalidInput`） |
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：43 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 4 RTT + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 3 doctest = 93 通过
+# 默认套件：48 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 4 RTT + 8 dualstack + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 3 doctest = 106 通过
 cargo test --workspace --all-features
 
 # 新增黑盒测试
@@ -39,6 +40,7 @@ cargo test --test blackbox_functional_test
 cargo test --test blackbox_boundary_test
 cargo test --test blackbox_concurrency_test
 cargo test --test blackbox_rtt_test -- --nocapture
+cargo test --test blackbox_dualstack_test
 
 # Issue #1 并发流配额回归测试（已默认启用）
 cargo test --test repro_stream_quota_leak

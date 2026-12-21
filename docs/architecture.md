@@ -1,15 +1,17 @@
 # 核心架构与机制
 
-Spate 采用 **单 Socket 无锁解复用器 + Per-Connection Actor 模型**，所有连接状态与流重组均在各自独立的 Tokio Task 内部闭环处理，热路径上不存在跨连接锁竞争。
+Spate 采用 **多 Socket 独立接收 + 中央无锁解复用器 + Per-Connection Actor 模型**，所有连接状态与流重组均在各自独立的 Tokio Task 内部闭环处理，热路径上不存在跨连接锁竞争。
 
 ## 1. 整体数据流
 
 - **UDP Demultiplexer (`src/endpoint.rs`)**：
-  - `Endpoint` 持有单个 `UdpSocket`，在事件循环内使用 `1 MiB` `BytesMut` Slab 接收数据报，每次唤醒通过 `drain_slab_burst` 批量排空最多 64 个就绪报文。
-  - 客户端单对端首个 `connect()` 自动关联底层 `UdpSocket::connect()`，收发走 `try_send` / `recv_buf` 快路径；服务端保持无连接 `recv_buf_from` / `try_send_to` 以支持多客户端及连接迁移。
-  - `DemuxRouter` 直接持有 socket、accept 通道与配置，在 `dispatch` 内仅读取包头 8 字节 `CID` 与做无堆分配的 `Packet::validate_bytes` 边界检查，按 `CID` 将同批数据报聚合为 `PktBatch = Vec<(SocketAddr, Bytes)>` 投递；未知 `CID` 通过 `open_route` 在未超出 `max_connections` 时创建服务端 `ConnectionActor` 并推入 `accept()` 队列。
+  - `Endpoint` 最多持有 1 个 IPv4 与 1 个 IPv6 `UdpSocket`（总数至少 1 个）。IPv6 socket 在 `bind` 前通过 `socket2` 显式设置 `IPV6_V6ONLY=1`；双栈端口 `0` 自动协调为同一端口，第二族 `AddrInUse` 时最多重试 5 次（含首次），其他错误直接整体回滚并保留原始 `io::ErrorKind`。
+  - 每个监听 socket 由独立接收任务持续读取，使用 `1 MiB` `BytesMut` Slab 接收数据报，每次唤醒通过 `drain_slab_burst` 批量排空最多 64 个就绪报文，再携带来源 socket 索引转发给中央 `DemuxRouter`；两族接收互不饿死。
+  - 客户端单对端首个 `connect()` 自动关联目标地址族对应的监听 socket 的 `UdpSocket::connect()`，收发走 `try_send` / `recv_buf` 快路径；`connected_peer` 与“是否已有入站”状态按监听 socket 独立维护，服务端保持无连接 `recv_buf_from` / `try_send_to` 以支持多客户端及连接迁移。`connect` 目标为 IPv4-mapped IPv6 地址时自动规范化为 IPv4；无匹配地址族监听返回 `AddrNotAvailable`。
+  - `DemuxRouter` 独占连接表、`accept` 队列与配置，在 `dispatch` 内仅读取包头 8 字节 `CID` 与做无堆分配的 `Packet::validate_bytes` 边界检查；路由键仅为 `CID`，与本地监听地址/地址族无关，因此同一 CID 跨 socket 并发首次到达也只创建一个连接、只投递一次 `accept`。同批数据报聚合为 `PktBatch = Vec<InboundDatagram>`（含 `src_addr`、ingress `socket`、`connected` 标志与 `datagram`）投递；未知 `CID` 通过 `open_route` 在未超出全局 `max_connections` 时创建服务端 `ConnectionActor` 并推入 `accept()` 队列。
 - **Connection Actor (`src/connection.rs`)**：
   - 独享 `ReliabilityState`、`PmtuState`、`HashMap<u64, StreamState>`、统一 `send_buf` 编码缓冲区、可复用 `ack_scratch` 及最近活跃时间戳 `last_activity`。
+  - 连接记录最近一次收到报文的 ingress socket 与对应 `connected` 状态，回包始终通过该 socket 发出以保证源地址与协议族正确；跨监听地址（含 IPv4/IPv6 之间）迁移时同步更新 `peer_addr` 与 ingress socket。`Connection::migrate` / `migrate_socket` 继续使用连接自有 socket（`own_socket`），不受 Endpoint 监听集合限制。
   - 通过 `tokio::select!` 统一驱动批量收包（单轮最多 128 包 + 循环前 `pkt_rx` pre-drain）、迁移套接字直收（`own_socket` 直接在 Actor 内读取新 `UdpSocket`，无需额外转发任务）、`max_inflight_bytes`（默认 `2 MiB`，可配置）字节感知在途上限约束下的 32 包突发流发射（`drain_ready_streams`）、控制命令、流写入、延迟 ACK 定时器与惰性动态最早过期 `loss_timer`。
   - 接收路径对单帧 `Frame::Stream` 走单遍校验直通快路径并零拷贝切片（保留 OOO 配额超限拒发 ACK 背压）；`handle_ack_bytes` 独立为子 `async fn` 将 `[0u64; 128]`（1 KiB）栈数组与主流收包 Future 状态机隔离；纯 ACK 发包在无 `outbound_filter` 时复用 `ack_scratch` 零堆分配直写 `send_buf`，收发指标按批累加提交 `ConnectionMetrics`。
 - **Stream Multiplexer (`src/stream.rs`)**：
@@ -46,4 +48,4 @@ sequenceDiagram
     A-->>C: Packet(PN=2, Ack=2) to 127.0.0.1:50002
 ```
 
-检测到客户端地址迁移后，服务端除更新 `peer_addr` 外还会自动重置 DPLPMTUD 探测状态，重新从安全基础块起步。
+检测到客户端地址迁移后，服务端除更新 `peer_addr` 外还会更新连接的 ingress socket（回包改由对应监听 socket 发出），并自动重置 DPLPMTUD 探测状态，重新从安全基础块起步。

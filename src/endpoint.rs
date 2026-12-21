@@ -18,6 +18,7 @@ use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 128;
 const DEMUX_PKT_CHANNEL_CAP: usize = 1024;
+const DEMUX_PKT_BATCH_SIZE: usize = 64;
 const DEMUX_SLAB_CAP: usize = 1024 * 1024;
 const PACKET_OVERHEAD_BYTES: usize = 16 + 1 + 8 + 8 + 2; // PacketHeader(16) + StreamFrameHdr(19)
 const DUAL_STACK_ZERO_PORT_ATTEMPTS: usize = 5;
@@ -364,7 +365,7 @@ impl Endpoint {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (accept_tx, accept_rx) = mpsc::channel(config.max_accept_backlog);
         let metrics = Arc::new(EndpointMetrics::default());
-        let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_PKT_CHANNEL_CAP);
+        let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_PKT_CHANNEL_CAP / DEMUX_PKT_BATCH_SIZE);
         let recv_handles = slots
             .iter()
             .enumerate()
@@ -678,7 +679,9 @@ impl DemuxRouter {
                 let tx = tx.clone();
                 self.flush();
                 let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
-                self.pending = Some((cid, tx, vec![entry]));
+                let mut batch = Vec::with_capacity(DEMUX_PKT_BATCH_SIZE);
+                batch.push(entry);
+                self.pending = Some((cid, tx, batch));
                 return false;
             }
             self.routes.remove(&cid);
@@ -769,10 +772,10 @@ async fn run_socket_recv(
     socket: Arc<UdpSocket>,
     socket_idx: usize,
     connected_peer: Arc<RwLock<Option<SocketAddr>>>,
-    pkt_tx: mpsc::Sender<DemuxPacket>,
+    pkt_tx: mpsc::Sender<Vec<DemuxPacket>>,
 ) {
     let mut slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
-    let mut burst = Vec::with_capacity(64);
+    let mut burst = Vec::with_capacity(DEMUX_PKT_BATCH_SIZE);
     loop {
         let connected = *connected_peer.read().unwrap_or_else(|e| e.into_inner());
         let Ok(src_addr) = recv_datagram_into_slab(&socket, &mut slab, connected).await else {
@@ -782,10 +785,9 @@ async fn run_socket_recv(
         drain_slab_burst(&socket, &mut slab, connected, src_addr, |addr, dg| {
             burst.push(DemuxPacket { socket_idx, src_addr: addr, datagram: dg });
         });
-        for packet in burst.drain(..) {
-            if pkt_tx.send(packet).await.is_err() {
-                return;
-            }
+        let batch = std::mem::replace(&mut burst, Vec::with_capacity(DEMUX_PKT_BATCH_SIZE));
+        if pkt_tx.send(batch).await.is_err() {
+            return;
         }
     }
 }
@@ -843,7 +845,7 @@ pub(crate) fn drain_slab_burst(
 async fn run_demux(
     mut router: DemuxRouter,
     mut cmd_rx: mpsc::Receiver<DemuxCmd>,
-    mut pkt_rx: mpsc::Receiver<DemuxPacket>,
+    mut pkt_rx: mpsc::Receiver<Vec<DemuxPacket>>,
     metrics: Arc<EndpointMetrics>,
 ) {
     let mut pkt_closed = false;
@@ -852,18 +854,25 @@ async fn run_demux(
     loop {
         tokio::select! {
             maybe_pkt = pkt_rx.recv(), if !pkt_closed => {
-                let Some(pkt) = maybe_pkt else {
+                let Some(batch) = maybe_pkt else {
                     pkt_closed = true;
                     continue;
                 };
-                router.handle_packet(pkt);
-                for _ in 0..63 {
+                for pkt in batch {
+                    router.handle_packet(pkt);
+                }
+                router.flush();
+                for _ in 0..15 {
                     match pkt_rx.try_recv() {
-                        Ok(pkt) => router.handle_packet(pkt),
+                        Ok(batch) => {
+                            for pkt in batch {
+                                router.handle_packet(pkt);
+                            }
+                            router.flush();
+                        },
                         Err(_) => break,
                     }
                 }
-                router.flush();
             }
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
                 None => break,

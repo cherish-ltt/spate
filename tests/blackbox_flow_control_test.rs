@@ -34,6 +34,33 @@ fn encode_packet(packet: &Packet) -> Vec<u8> {
     buf.to_vec()
 }
 
+fn record_stream_frames(
+    packet: &Packet,
+    received: &mut [u8],
+    seen: &mut [bool],
+    filled: &mut usize,
+    saw_fin: &mut bool,
+) {
+    for frame in &packet.frames {
+        if let Frame::Stream { stream_id: 1, offset, data } = frame {
+            if data.is_empty() {
+                *saw_fin = true;
+            } else {
+                let start = *offset as usize;
+                let end = start + data.len();
+                assert!(end <= received.len(), "stream frame out of bounds");
+                received[start..end].copy_from_slice(data);
+                for flag in &mut seen[start..end] {
+                    if !*flag {
+                        *flag = true;
+                        *filled += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn flow_control_server_not_reading_bounds_memory_and_recovers() {
     let server_cfg = EndpointConfig {
@@ -326,15 +353,20 @@ async fn flow_control_send_buffer_budget_blocks_and_releases_on_ack() {
     let conn = client.connect(raw_addr, cid).await.expect("connect");
     let obs = conn.clone();
     let mut stream = conn.open_stream(1).await.expect("open stream");
-    let write_task = tokio::spawn(async move {
+    let mut write_task = tokio::spawn(async move {
         stream.write_all(&payload).await?;
         stream.finish().await?;
         conn.flush().await
     });
 
     let mut buf = vec![0u8; 65536];
-    let mut client_addr = None;
+    let mut received = vec![0u8; expected.len()];
+    let mut seen = vec![false; expected.len()];
+    let mut filled = 0usize;
+    let mut saw_fin = false;
+    let mut pending_pns = Vec::new();
     let mut raw_pn = 1u64;
+    let mut client_addr = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while client_addr.is_none() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -345,6 +377,8 @@ async fn flow_control_send_buffer_budget_blocks_and_releases_on_ack() {
         let pkt = Packet::decode(&buf[..n]).expect("decode client packet");
         if !pkt.frames.is_empty() {
             client_addr = Some(src);
+            pending_pns.push(pkt.header.pn);
+            record_stream_frames(&pkt, &mut received, &mut seen, &mut filled, &mut saw_fin);
         }
     }
     let client_addr = client_addr.unwrap();
@@ -365,57 +399,35 @@ async fn flow_control_send_buffer_budget_blocks_and_releases_on_ack() {
     assert_eq!(obs.stats().send_buffered_bytes, 128 * 1024);
     assert!(!write_task.is_finished(), "write must block while send budget is exhausted");
 
-    let mut received = vec![0u8; expected.len()];
-    let mut filled = 0usize;
-    let mut saw_fin = false;
-    let mut pending_pns = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !saw_fin || filled < expected.len() {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (n, src) = timeout(remaining, raw.recv_from(&mut buf))
-            .await
-            .expect("timed out waiting for client data")
-            .expect("raw recv");
-        assert_eq!(src, client_addr);
-        let pkt = Packet::decode(&buf[..n]).expect("decode client packet");
-        pending_pns.push(pkt.header.pn);
-        for frame in &pkt.frames {
-            if let Frame::Stream { stream_id: 1, offset, data } = frame {
-                if data.is_empty() {
-                    saw_fin = true;
-                } else {
-                    let start = *offset as usize;
-                    received[start..start + data.len()].copy_from_slice(data);
-                    filled += data.len();
+    loop {
+        tokio::select! {
+            recv = raw.recv_from(&mut buf) => {
+                let (n, src) = recv.expect("raw recv");
+                assert_eq!(src, client_addr);
+                let pkt = Packet::decode(&buf[..n]).expect("decode client packet");
+                pending_pns.push(pkt.header.pn);
+                record_stream_frames(&pkt, &mut received, &mut seen, &mut filled, &mut saw_fin);
+                if !pending_pns.is_empty() {
+                    let largest = *pending_pns.iter().max().expect("pending pn");
+                    let ack = Packet {
+                        header: PacketHeader { cid, pn: raw_pn },
+                        frames: vec![Frame::Ack {
+                            largest_acked: largest,
+                            acked_pns: std::mem::take(&mut pending_pns),
+                        }],
+                    };
+                    raw_pn += 1;
+                    raw.send_to(&encode_packet(&ack), client_addr).await.expect("send raw ack");
                 }
             }
-        }
-        if pending_pns.len() >= 64
-            || (filled >= 128 * 1024 && obs.stats().send_buffered_bytes < 128 * 1024)
-        {
-            let largest = *pending_pns.iter().max().unwrap();
-            let ack = Packet {
-                header: PacketHeader { cid, pn: raw_pn },
-                frames: vec![Frame::Ack { largest_acked: largest, acked_pns: pending_pns.clone() }],
-            };
-            raw_pn += 1;
-            raw.send_to(&encode_packet(&ack), client_addr).await.expect("send raw ack");
-            pending_pns.clear();
+            res = &mut write_task => {
+                res.expect("write task panicked").expect("write/flush");
+                break;
+            }
         }
     }
-    if !pending_pns.is_empty() {
-        let largest = *pending_pns.iter().max().unwrap();
-        let ack = Packet {
-            header: PacketHeader { cid, pn: raw_pn },
-            frames: vec![Frame::Ack { largest_acked: largest, acked_pns: pending_pns.clone() }],
-        };
-        raw.send_to(&encode_packet(&ack), client_addr).await.expect("send final raw ack");
-    }
-    timeout(Duration::from_secs(5), write_task)
-        .await
-        .expect("write task timeout")
-        .expect("write task panicked")
-        .expect("write/flush");
+    assert!(saw_fin, "client FIN was not received");
+    assert_eq!(filled, expected.len());
     assert_eq!(received, expected);
     assert_eq!(obs.stats().send_buffered_bytes, 0);
     client.close().await;

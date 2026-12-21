@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
@@ -154,7 +155,10 @@ pub struct EndpointConfig {
     pub fast_loss_threshold: Option<u64>,
     pub max_connections: usize,
     pub max_concurrent_streams: usize,
-    pub max_stream_ooo_bytes: usize,
+    pub max_stream_recv_bytes: usize,
+    pub max_conn_recv_bytes: usize,
+    pub max_send_buffer_bytes: usize,
+    pub max_accept_backlog: usize,
     pub idle_timeout: Option<Duration>,
     pub log_migrations: bool,
     pub outbound_filter: Option<OutboundFilter>,
@@ -181,9 +185,12 @@ impl Default for EndpointConfig {
             max_cwnd: 128,
             max_inflight_bytes: 2 * 1024 * 1024,
             fast_loss_threshold: Some(3),
-            max_connections: 10_000,
+            max_connections: 1_024,
             max_concurrent_streams: 1_024,
-            max_stream_ooo_bytes: 4 * 1024 * 1024,
+            max_stream_recv_bytes: 4 * 1024 * 1024,
+            max_conn_recv_bytes: 16 * 1024 * 1024,
+            max_send_buffer_bytes: 4 * 1024 * 1024,
+            max_accept_backlog: 1_024,
             idle_timeout: Some(Duration::from_secs(30)),
             log_migrations: true,
             outbound_filter: None,
@@ -209,7 +216,10 @@ impl EndpointConfig {
             || self.ack_batch_threshold == 0
             || self.max_connections == 0
             || self.max_concurrent_streams == 0
-            || self.max_stream_ooo_bytes == 0
+            || self.max_stream_recv_bytes == 0
+            || self.max_conn_recv_bytes == 0
+            || self.max_send_buffer_bytes == 0
+            || self.max_accept_backlog == 0
             || self.idle_timeout.is_some_and(|d| d.is_zero())
         {
             return err("invalid endpoint configuration limit");
@@ -236,12 +246,35 @@ struct ListenSocket {
     connected_peer: Arc<RwLock<Option<SocketAddr>>>,
 }
 
+/// Snapshot of endpoint-level telemetry counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EndpointStats {
+    pub active_connections: usize,
+    pub accept_backlog: usize,
+}
+
+#[derive(Default)]
+struct EndpointMetrics {
+    active_connections: AtomicUsize,
+    accept_backlog: AtomicUsize,
+}
+
+impl EndpointMetrics {
+    fn snapshot(&self) -> EndpointStats {
+        EndpointStats {
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+            accept_backlog: self.accept_backlog.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// UDP endpoint owning one IPv4 and/or one IPv6 listen socket and multiplexing
 /// connections by `CID`.
 pub struct Endpoint {
     sockets: StdMutex<Vec<ListenSocket>>,
     cmd_tx: mpsc::Sender<DemuxCmd>,
-    accept_rx: Mutex<mpsc::UnboundedReceiver<Connection>>,
+    accept_rx: Mutex<mpsc::Receiver<Connection>>,
+    metrics: Arc<EndpointMetrics>,
     demux_handle: JoinHandle<()>,
     recv_handles: StdMutex<Vec<JoinHandle<()>>>,
 }
@@ -295,7 +328,8 @@ impl Endpoint {
             })
             .collect();
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
-        let (accept_tx, accept_rx) = mpsc::unbounded_channel();
+        let (accept_tx, accept_rx) = mpsc::channel(config.max_accept_backlog);
+        let metrics = Arc::new(EndpointMetrics::default());
         let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_PKT_CHANNEL_CAP);
         let recv_handles = slots
             .iter()
@@ -310,12 +344,13 @@ impl Endpoint {
             })
             .collect();
         drop(pkt_tx);
-        let demux_handle =
-            tokio::spawn(run_demux(slots.clone(), cmd_rx, pkt_rx, accept_tx, config));
+        let router = DemuxRouter::new(slots.clone(), accept_tx, config, metrics.clone());
+        let demux_handle = tokio::spawn(run_demux(router, cmd_rx, pkt_rx, metrics.clone()));
         Ok(Self {
             sockets: StdMutex::new(slots),
             cmd_tx,
             accept_rx: Mutex::new(accept_rx),
+            metrics,
             demux_handle,
             recv_handles: StdMutex::new(recv_handles),
         })
@@ -349,7 +384,16 @@ impl Endpoint {
 
     /// Accepts the next inbound [`Connection`] discovered by the demultiplexer.
     pub async fn accept(&self) -> Option<Connection> {
-        self.accept_rx.lock().await.recv().await
+        let conn = self.accept_rx.lock().await.recv().await;
+        if conn.is_some() {
+            self.metrics.accept_backlog.fetch_sub(1, Ordering::Relaxed);
+        }
+        conn
+    }
+
+    /// Returns a lock-free snapshot of endpoint-level telemetry counters.
+    pub fn stats(&self) -> EndpointStats {
+        self.metrics.snapshot()
     }
 
     /// Gracefully stops all listen sockets and the UDP demultiplexer loop.
@@ -498,17 +542,19 @@ struct DemuxPacket {
 struct DemuxRouter {
     sockets: Vec<ListenSocket>,
     has_accepted_inbound: Vec<bool>,
-    accept_tx: mpsc::UnboundedSender<Connection>,
+    accept_tx: mpsc::Sender<Connection>,
     config: EndpointConfig,
     routes: HashMap<u64, mpsc::Sender<PktBatch>>,
     pending: Option<(u64, mpsc::Sender<PktBatch>, PktBatch)>,
+    metrics: Arc<EndpointMetrics>,
 }
 
 impl DemuxRouter {
     fn new(
         sockets: Vec<ListenSocket>,
-        accept_tx: mpsc::UnboundedSender<Connection>,
+        accept_tx: mpsc::Sender<Connection>,
         config: EndpointConfig,
+        metrics: Arc<EndpointMetrics>,
     ) -> Self {
         let has_accepted_inbound = vec![false; sockets.len()];
         Self {
@@ -518,7 +564,12 @@ impl DemuxRouter {
             config,
             routes: HashMap::new(),
             pending: None,
+            metrics,
         }
+    }
+
+    fn sync_active_connections(&self) {
+        self.metrics.active_connections.store(self.routes.len(), Ordering::Relaxed);
     }
 
     fn connected_peer(&self, socket_idx: usize) -> Option<SocketAddr> {
@@ -548,6 +599,7 @@ impl DemuxRouter {
             && let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(batch)
         {
             self.routes.remove(&cid);
+            self.sync_active_connections();
         }
     }
 
@@ -566,6 +618,7 @@ impl DemuxRouter {
             role,
         );
         self.routes.insert(cid, pkt_tx.clone());
+        self.sync_active_connections();
         (pkt_tx, conn)
     }
 
@@ -596,15 +649,25 @@ impl DemuxRouter {
         }
         if self.routes.len() >= self.config.max_connections {
             self.routes.retain(|_, tx| !tx.is_closed());
+            self.sync_active_connections();
             if self.routes.len() >= self.config.max_connections {
                 return false;
             }
+        }
+        if self.accept_tx.is_closed() || self.accept_tx.capacity() == 0 {
+            return false;
         }
         let connected = self.connected_peer(socket_idx) == Some(src_addr);
         let (pkt_tx, conn) = self.open_route(cid, src_addr, socket_idx, (true, connected));
         let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
         let _ = pkt_tx.try_send(vec![entry]);
-        let _ = self.accept_tx.send(conn);
+        self.metrics.accept_backlog.fetch_add(1, Ordering::Relaxed);
+        if self.accept_tx.try_send(conn).is_err() {
+            self.metrics.accept_backlog.fetch_sub(1, Ordering::Relaxed);
+            self.routes.remove(&cid);
+            self.sync_active_connections();
+            return false;
+        }
         self.has_accepted_inbound[socket_idx] = true;
         true
     }
@@ -731,13 +794,11 @@ pub(crate) fn drain_slab_burst(
 }
 
 async fn run_demux(
-    sockets: Vec<ListenSocket>,
+    mut router: DemuxRouter,
     mut cmd_rx: mpsc::Receiver<DemuxCmd>,
     mut pkt_rx: mpsc::Receiver<DemuxPacket>,
-    accept_tx: mpsc::UnboundedSender<Connection>,
-    config: EndpointConfig,
+    metrics: Arc<EndpointMetrics>,
 ) {
-    let mut router = DemuxRouter::new(sockets, accept_tx, config);
     let mut pkt_closed = false;
     let mut shutdown_reply = None;
 
@@ -772,6 +833,7 @@ async fn run_demux(
         }
     }
     drop(router);
+    metrics.active_connections.store(0, Ordering::Relaxed);
     if let Some(reply) = shutdown_reply {
         let _ = reply.send(());
     }
@@ -822,11 +884,13 @@ mod tests {
         let srv_c2 = server.accept().await.unwrap();
 
         let mut received = HashMap::new();
+        let mut srv_conns = Vec::new();
         for srv_conn in [srv_c1, srv_c2] {
             let mut st = srv_conn.accept_stream().await.unwrap();
             let mut buf = Vec::new();
             st.read_to_end(&mut buf).await.unwrap();
             received.insert(srv_conn.cid(), buf);
+            srv_conns.push(srv_conn);
         }
 
         assert_eq!(received.get(&1001).unwrap(), b"msg-for-1001");
@@ -836,6 +900,7 @@ mod tests {
         conn2.flush().await.unwrap();
         server.close().await;
         assert!(server.accept().await.is_none());
+        drop(srv_conns);
     }
 
     #[tokio::test]
@@ -873,6 +938,11 @@ mod tests {
         let defaults = EndpointConfig::default();
         assert_eq!(defaults.rto, Duration::from_millis(70));
         assert_eq!(defaults.max_inflight_bytes, 2 * 1024 * 1024);
+        assert_eq!(defaults.max_connections, 1_024);
+        assert_eq!(defaults.max_stream_recv_bytes, 4 * 1024 * 1024);
+        assert_eq!(defaults.max_conn_recv_bytes, 16 * 1024 * 1024);
+        assert_eq!(defaults.max_send_buffer_bytes, 4 * 1024 * 1024);
+        assert_eq!(defaults.max_accept_backlog, 1_024);
         let invalid_cases = [
             EndpointConfig { max_chunk_size: 0, ..EndpointConfig::default() },
             EndpointConfig { min_cwnd: 0, ..EndpointConfig::default() },
@@ -923,7 +993,10 @@ mod tests {
         assert_eq!(bad_cwnd.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
         for cfg in [
             EndpointConfig { max_concurrent_streams: 0, ..EndpointConfig::default() },
-            EndpointConfig { max_stream_ooo_bytes: 0, ..EndpointConfig::default() },
+            EndpointConfig { max_stream_recv_bytes: 0, ..EndpointConfig::default() },
+            EndpointConfig { max_conn_recv_bytes: 0, ..EndpointConfig::default() },
+            EndpointConfig { max_send_buffer_bytes: 0, ..EndpointConfig::default() },
+            EndpointConfig { max_accept_backlog: 0, ..EndpointConfig::default() },
         ] {
             assert_eq!(cfg.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }
@@ -933,8 +1006,9 @@ mod tests {
     #[tokio::test]
     async fn dispatch_datagram_routes_and_limits() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let (accept_tx, mut accept_rx) = mpsc::unbounded_channel();
+        let (accept_tx, mut accept_rx) = mpsc::channel(4);
         let config = EndpointConfig { max_connections: 1, ..EndpointConfig::default() };
+        let metrics = Arc::new(EndpointMetrics::default());
         let mut router = DemuxRouter::new(
             vec![ListenSocket {
                 socket: socket.clone(),
@@ -943,6 +1017,7 @@ mod tests {
             }],
             accept_tx,
             config,
+            metrics,
         );
         let src: SocketAddr = "127.0.0.1:40000".parse().unwrap();
 
@@ -1352,5 +1427,50 @@ mod tests {
         dual.close().await;
         v6_only.close().await;
         v4_only.close().await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_accept_backlog_rejects_new_connection_without_route() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (accept_tx, mut accept_rx) = mpsc::channel(1);
+        let config =
+            EndpointConfig { max_connections: 4, max_accept_backlog: 1, ..Default::default() };
+        let metrics = Arc::new(EndpointMetrics::default());
+        let mut router = DemuxRouter::new(
+            vec![ListenSocket {
+                socket: socket.clone(),
+                is_v6: false,
+                connected_peer: Arc::new(RwLock::new(None)),
+            }],
+            accept_tx,
+            config,
+            metrics.clone(),
+        );
+        let src: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let datagram = |cid: u64| {
+            let mut buf = BytesMut::new();
+            Packet { header: crate::protocol::PacketHeader { cid, pn: 1 }, frames: vec![] }
+                .encode(&mut buf)
+                .unwrap();
+            bytes::Bytes::from(buf.to_vec())
+        };
+
+        assert!(router.dispatch(0, src, datagram(42)));
+        assert_eq!(router.routes.len(), 1);
+        assert_eq!(metrics.snapshot().active_connections, 1);
+        assert_eq!(metrics.snapshot().accept_backlog, 1);
+
+        assert!(!router.dispatch(0, src, datagram(43)));
+        assert_eq!(router.routes.len(), 1);
+        assert!(!router.routes.contains_key(&43));
+        assert_eq!(metrics.snapshot().active_connections, 1);
+        assert_eq!(metrics.snapshot().accept_backlog, 1);
+
+        let _first = accept_rx.try_recv().unwrap();
+        metrics.accept_backlog.fetch_sub(1, Ordering::Relaxed);
+        assert!(router.dispatch(0, src, datagram(43)));
+        assert_eq!(router.routes.len(), 2);
+        assert_eq!(metrics.snapshot().active_connections, 2);
+        assert_eq!(metrics.snapshot().accept_backlog, 1);
     }
 }

@@ -2,11 +2,14 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc::{self, OwnedPermit, error::TrySendError};
+use tokio::sync::{Notify, Semaphore, TryAcquireError};
 
 /// Outgoing commands sent from a [`Stream`] handle to its owning Connection actor.
 #[derive(Debug)]
@@ -15,11 +18,22 @@ pub(crate) enum StreamWriteCmd {
     Finish { stream_id: u64 },
 }
 
-const DEFAULT_MAX_OOO_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_WRITE_BLOCK: usize = 256 * 1024;
 
 fn broken_pipe(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, msg)
+}
+
+/// Shared flow-control handles between a [`Stream`] handle and its connection actor.
+#[derive(Clone)]
+pub(crate) struct StreamFlowControl {
+    pub(crate) stream_budget: Arc<Semaphore>,
+    pub(crate) conn_budget: Arc<Semaphore>,
+    pub(crate) chunk_limit: usize,
+    pub(crate) stopped: Arc<AtomicBool>,
+    pub(crate) read_credits: Arc<AtomicU64>,
+    pub(crate) handle_dropped: Arc<AtomicBool>,
+    pub(crate) credit_notify: Arc<Notify>,
 }
 
 /// Per-stream reassembly buffer handling out-of-order and overlapping byte ranges.
@@ -28,7 +42,6 @@ pub struct StreamRecvBuffer {
     next_offset: u64,
     ooo_buffer: BTreeMap<u64, Bytes>,
     ooo_bytes: usize,
-    max_ooo_bytes: usize,
     ready: VecDeque<Bytes>,
     fin_offset: Option<u64>,
 }
@@ -40,18 +53,12 @@ impl Default for StreamRecvBuffer {
 }
 
 impl StreamRecvBuffer {
-    /// Creates an empty receive buffer starting at offset 0 with the default OOO byte quota.
+    /// Creates an empty receive buffer starting at offset 0.
     pub fn new() -> Self {
-        Self::with_max_ooo_bytes(DEFAULT_MAX_OOO_BYTES)
-    }
-
-    /// Creates an empty receive buffer enforcing a per-stream out-of-order byte cap.
-    pub fn with_max_ooo_bytes(max_ooo_bytes: usize) -> Self {
         Self {
             next_offset: 0,
             ooo_buffer: BTreeMap::new(),
             ooo_bytes: 0,
-            max_ooo_bytes,
             ready: VecDeque::new(),
             fin_offset: None,
         }
@@ -70,6 +77,13 @@ impl StreamRecvBuffer {
         self.ready.pop_front()
     }
 
+    /// Drops all buffered out-of-order and ready data.
+    pub(crate) fn clear(&mut self) {
+        self.ooo_buffer.clear();
+        self.ooo_bytes = 0;
+        self.ready.clear();
+    }
+
     pub(crate) fn try_deliver_in_order(&mut self, offset: u64, len: usize) -> bool {
         let ok = self.ooo_buffer.is_empty()
             && self.ready.is_empty()
@@ -81,16 +95,12 @@ impl StreamRecvBuffer {
 
     /// Inserts a received `(offset, data)` frame into the reassembly buffer.
     pub fn insert(&mut self, offset: u64, data: Bytes) -> usize {
-        self.insert_tracked(offset, data).0
-    }
-
-    pub(crate) fn insert_tracked(&mut self, offset: u64, data: Bytes) -> (usize, bool) {
         if data.is_empty() {
             self.fin_offset = Some(self.fin_offset.map_or(offset, |prev| prev.min(offset)));
-            return (0, false);
+            return 0;
         }
         if offset.saturating_add(data.len() as u64) <= self.next_offset {
-            return (0, false);
+            return 0;
         }
         let (adj_offset, adj_data) = if offset < self.next_offset {
             (self.next_offset, data.slice((self.next_offset - offset) as usize..))
@@ -111,19 +121,15 @@ impl StreamRecvBuffer {
                     self.ready.push_back(bytes);
                 }
             }
-            return ((self.next_offset - start) as usize, false);
+            return (self.next_offset - start) as usize;
         }
         let old_len = self.ooo_buffer.get(&adj_offset).map_or(0, Bytes::len);
         if old_len >= adj_data.len() {
-            return (0, false);
+            return 0;
         }
-        let delta = adj_data.len() - old_len;
-        if self.ooo_bytes.saturating_add(delta) > self.max_ooo_bytes {
-            return (0, true);
-        }
-        self.ooo_bytes += delta;
+        self.ooo_bytes += adj_data.len() - old_len;
         self.ooo_buffer.insert(adj_offset, adj_data);
-        (0, false)
+        0
     }
 }
 
@@ -133,6 +139,45 @@ type ReserveFut = Pin<
     >,
 >;
 
+type BudgetFut = Pin<Box<dyn Future<Output = Result<(), ()>> + Send>>;
+
+enum BudgetError {
+    Full,
+    Closed,
+}
+
+fn try_acquire_budgets(
+    stream_budget: &Semaphore,
+    conn_budget: &Semaphore,
+    bytes: u32,
+) -> Result<(), BudgetError> {
+    let sp = stream_budget.try_acquire_many(bytes).map_err(|e| match e {
+        TryAcquireError::NoPermits => BudgetError::Full,
+        TryAcquireError::Closed => BudgetError::Closed,
+    })?;
+    match conn_budget.try_acquire_many(bytes) {
+        Ok(cp) => {
+            sp.forget();
+            cp.forget();
+            Ok(())
+        },
+        Err(TryAcquireError::NoPermits) => Err(BudgetError::Full),
+        Err(TryAcquireError::Closed) => Err(BudgetError::Closed),
+    }
+}
+
+async fn acquire_budgets(
+    stream_budget: Arc<Semaphore>,
+    conn_budget: Arc<Semaphore>,
+    bytes: u32,
+) -> Result<(), ()> {
+    let sp = stream_budget.acquire_many_owned(bytes).await.map_err(|_| ())?;
+    let cp = conn_budget.acquire_many_owned(bytes).await.map_err(|_| ())?;
+    sp.forget();
+    cp.forget();
+    Ok(())
+}
+
 /// Bidirectional multiplexed QUIC-like stream implementing [`AsyncRead`] and [`AsyncWrite`].
 pub struct Stream {
     stream_id: u64,
@@ -140,9 +185,20 @@ pub struct Stream {
     read_buf: Bytes,
     write_tx: mpsc::Sender<StreamWriteCmd>,
     reserve_fut: Option<ReserveFut>,
+    budget_fut: Option<BudgetFut>,
+    budget_acquired: bool,
     write_slab: BytesMut,
     write_block_size: usize,
     shutdown_sent: bool,
+    flow: StreamFlowControl,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.flow.handle_dropped.store(true, Ordering::Release);
+        self.flow.credit_notify.notify_one();
+        self.flow.stream_budget.close();
+    }
 }
 
 impl std::fmt::Debug for Stream {
@@ -156,6 +212,7 @@ impl Stream {
         stream_id: u64,
         rx: mpsc::UnboundedReceiver<Bytes>,
         write_tx: mpsc::Sender<StreamWriteCmd>,
+        flow: StreamFlowControl,
     ) -> Self {
         Self {
             stream_id,
@@ -163,9 +220,12 @@ impl Stream {
             read_buf: Bytes::new(),
             write_tx,
             reserve_fut: None,
+            budget_fut: None,
+            budget_acquired: false,
             write_slab: BytesMut::new(),
             write_block_size: STREAM_WRITE_BLOCK,
             shutdown_sent: false,
+            flow,
         }
     }
 
@@ -234,6 +294,10 @@ impl AsyncRead for Stream {
             self.read_buf.advance(n);
             copied += n;
         }
+        if copied > 0 {
+            self.flow.read_credits.fetch_add(copied as u64, Ordering::Relaxed);
+            self.flow.credit_notify.notify_one();
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -244,27 +308,68 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.flow.stopped.load(Ordering::Acquire) {
+            return Poll::Ready(Err(broken_pipe("stream stopped by peer")));
+        }
         if self.shutdown_sent {
             return Poll::Ready(Err(broken_pipe("stream already finished")));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let (chunk_len, stream_id) = (buf.len().min(self.write_block_size), self.stream_id);
-        self.poll_send_cmd(cx, |slab| {
+        let chunk_len = buf.len().min(self.write_block_size).min(self.flow.chunk_limit);
+        let bytes = chunk_len as u32;
+        if !self.budget_acquired {
+            match try_acquire_budgets(&self.flow.stream_budget, &self.flow.conn_budget, bytes) {
+                Ok(()) => self.budget_acquired = true,
+                Err(BudgetError::Closed) => {
+                    return Poll::Ready(Err(broken_pipe("stream or connection closed")));
+                },
+                Err(BudgetError::Full) => {
+                    if self.budget_fut.is_none() {
+                        self.budget_fut = Some(Box::pin(acquire_budgets(
+                            self.flow.stream_budget.clone(),
+                            self.flow.conn_budget.clone(),
+                            bytes,
+                        )));
+                    }
+                    let res =
+                        std::task::ready!(self.budget_fut.as_mut().expect("fut").as_mut().poll(cx));
+                    self.budget_fut = None;
+                    match res {
+                        Ok(()) => self.budget_acquired = true,
+                        Err(()) => {
+                            return Poll::Ready(Err(broken_pipe("stream or connection closed")));
+                        },
+                    }
+                },
+            }
+        }
+        let stream_id = self.stream_id;
+        let res = self.poll_send_cmd(cx, |slab| {
             if slab.capacity() < chunk_len {
-                *slab = BytesMut::with_capacity(
-                    chunk_len.saturating_mul(2).max(STREAM_WRITE_BLOCK * 2),
-                );
+                *slab = BytesMut::with_capacity(chunk_len);
             }
             slab.extend_from_slice(&buf[..chunk_len]);
             StreamWriteCmd::Data { stream_id, data: slab.split().freeze() }
-        })
-        .map_ok(|()| chunk_len)
+        });
+        match res {
+            Poll::Ready(Ok(())) => {
+                self.budget_acquired = false;
+                Poll::Ready(Ok(chunk_len))
+            },
+            Poll::Ready(Err(err)) => {
+                self.budget_acquired = false;
+                Poll::Ready(Err(err))
+            },
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(if self.write_tx.is_closed() {
+        Poll::Ready(if self.flow.stopped.load(Ordering::Acquire) {
+            Err(broken_pipe("stream stopped by peer"))
+        } else if self.write_tx.is_closed() {
             Err(broken_pipe("connection closed"))
         } else {
             Ok(())
@@ -272,6 +377,9 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.flow.stopped.load(Ordering::Acquire) {
+            return Poll::Ready(Err(broken_pipe("stream stopped by peer")));
+        }
         if self.shutdown_sent {
             return Poll::Ready(Ok(()));
         }
@@ -289,6 +397,18 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
+    fn test_flow() -> StreamFlowControl {
+        StreamFlowControl {
+            stream_budget: Arc::new(Semaphore::new(4 * 1024 * 1024)),
+            conn_budget: Arc::new(Semaphore::new(4 * 1024 * 1024)),
+            chunk_limit: 4 * 1024 * 1024,
+            stopped: Arc::new(AtomicBool::new(false)),
+            read_credits: Arc::new(AtomicU64::new(0)),
+            handle_dropped: Arc::new(AtomicBool::new(false)),
+            credit_notify: Arc::new(Notify::new()),
+        }
+    }
+
     impl Stream {
         pub(crate) fn with_write_block_size(
             stream_id: u64,
@@ -296,7 +416,7 @@ mod tests {
             write_tx: mpsc::Sender<StreamWriteCmd>,
             write_block_size: usize,
         ) -> Self {
-            let mut s = Self::new(stream_id, rx, write_tx);
+            let mut s = Self::new(stream_id, rx, write_tx, test_flow());
             s.write_block_size = write_block_size.max(1);
             s
         }
@@ -435,7 +555,7 @@ mod tests {
         let (_app_tx, app_rx) = mpsc::unbounded_channel();
         let (write_tx, write_rx) = mpsc::channel(1);
         drop(write_rx);
-        let mut stream = Stream::new(1, app_rx, write_tx);
+        let mut stream = Stream::new(1, app_rx, write_tx, test_flow());
 
         assert_eq!(stream.write(b"abc").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(stream.flush().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
@@ -443,26 +563,21 @@ mod tests {
     }
 
     #[test]
-    fn recv_buffer_enforces_max_ooo_bytes() {
-        let mut buf = StreamRecvBuffer::with_max_ooo_bytes(8);
-        // Fits within 8-byte cap
-        assert_eq!(buf.insert(4, Bytes::from_static(b"1234")), 0);
-        assert_eq!(buf.ooo_bytes(), 4);
-        // Would exceed 8-byte cap (4 + 6 > 8), dropped safely
-        assert_eq!(buf.insert(10, Bytes::from_static(b"567890")), 0);
-        assert_eq!(buf.ooo_bytes(), 4);
-        // Exact remaining capacity (4 + 4 == 8) accepted
-        assert_eq!(buf.insert(8, Bytes::from_static(b"abcd")), 0);
-        assert_eq!(buf.ooo_bytes(), 8);
-
-        // Filling initial gap drains everything and frees OOO budget
-        assert_eq!(buf.insert(0, Bytes::from_static(b"0000")), 12);
+    fn recv_buffer_clear_and_overlapping_ooo() {
+        let mut buf = StreamRecvBuffer::new();
+        assert_eq!(buf.insert(4, Bytes::from_static(b"ab")), 0);
+        assert_eq!(buf.insert(4, Bytes::from_static(b"abcdef")), 0);
+        assert_eq!(buf.insert(4, Bytes::from_static(b"a")), 0);
+        assert_eq!(buf.ooo_bytes(), 6);
+        buf.clear();
         assert_eq!(buf.ooo_bytes(), 0);
-        assert_eq!(collect_ready(&mut buf), b"00001234abcd");
+        assert!(buf.pop_ready().is_none());
+        assert_eq!(buf.insert(0, Bytes::from_static(b"012345")), 6);
+        assert_eq!(buf.next_offset(), 6);
     }
 
     #[test]
-    fn recv_buffer_default_fin_overlap_collision_and_quota() {
+    fn recv_buffer_default_fin_overlap_collision() {
         let mut buf = StreamRecvBuffer::default();
         assert_eq!(buf.ooo_bytes(), 0);
         assert_eq!(buf.next_offset(), 0);
@@ -486,15 +601,6 @@ mod tests {
         assert_eq!(collision.insert(4, Bytes::from_static(b"abcd")), 0);
         assert_eq!(collision.insert(4, Bytes::from_static(b"a")), 0);
         assert_eq!(collision.ooo_bytes(), 4);
-
-        // Quota rejection reports dropped=true; draining skips fully covered OOO chunks.
-        let mut limited = StreamRecvBuffer::with_max_ooo_bytes(4);
-        assert_eq!(limited.insert(4, Bytes::from_static(b"ab")), 0);
-        assert_eq!(limited.insert_tracked(4, Bytes::from_static(b"abcdef")), (0, true));
-        assert_eq!(limited.insert_tracked(4, Bytes::from_static(b"a")), (0, false));
-        assert_eq!(limited.insert(0, Bytes::from_static(b"012345")), 6);
-        assert_eq!(limited.ooo_bytes(), 0);
-        assert_eq!(limited.next_offset(), 6);
     }
 
     #[test]
@@ -541,5 +647,43 @@ mod tests {
         let mut rb = ReadBuf::new(&mut buf);
         assert!(matches!(Pin::new(&mut stream).poll_read(&mut cx, &mut rb), Poll::Ready(Ok(()))));
         assert_eq!(rb.filled().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn stream_read_credits_stopped_flag_and_drop_signal() {
+        let flow = test_flow();
+        let credits = flow.read_credits.clone();
+        let handle_dropped = flow.handle_dropped.clone();
+        let stopped = flow.stopped.clone();
+        let stream_budget = flow.stream_budget.clone();
+        let notify = flow.credit_notify.clone();
+        let (app_tx, app_rx) = mpsc::unbounded_channel();
+        let (write_tx, _write_rx) = mpsc::channel(4);
+        let mut stream = Stream::new(1, app_rx, write_tx, flow);
+        app_tx.send(Bytes::from_static(b"hello")).unwrap();
+
+        let mut first = [0u8; 3];
+        stream.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"hel");
+        assert_eq!(credits.load(Ordering::Relaxed), 3);
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        assert!(
+            notified.as_mut().poll(&mut Context::from_waker(std::task::Waker::noop())).is_ready()
+        );
+
+        stopped.store(true, Ordering::Release);
+        assert_eq!(stream.write(b"x").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(stream.flush().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(stream.finish().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        let mut rest = [0u8; 2];
+        stream.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"lo");
+        assert_eq!(credits.load(Ordering::Relaxed), 5);
+
+        drop(stream);
+        assert!(handle_dropped.load(Ordering::Acquire));
+        assert!(stream_budget.is_closed());
+        drop(app_tx);
     }
 }

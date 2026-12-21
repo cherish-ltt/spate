@@ -224,13 +224,13 @@ async fn e2e_extreme_loss_30_50_70_integrity() {
 }
 
 #[tokio::test]
-async fn e2e_ooo_quota_overflow_retransmits_instead_of_truncating() {
+async fn e2e_recv_window_overflow_retransmits_instead_of_truncating() {
     const SIZE: usize = 512 * 1024;
 
     let server_cfg = EndpointConfig {
         rto: Duration::from_millis(80),
         ack_delay: Duration::from_millis(2),
-        max_stream_ooo_bytes: 64 * 1024,
+        max_stream_recv_bytes: 64 * 1024,
         idle_timeout: Some(Duration::from_secs(2)),
         log_migrations: false,
         ..EndpointConfig::default()

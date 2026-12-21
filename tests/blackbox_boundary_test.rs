@@ -77,6 +77,74 @@ async fn boundary_config_validation_matrix_and_bind_errors() {
     assert_ne!(wildcard.local_addr().expect("wildcard local addr").port(), 0);
 }
 
+#[tokio::test]
+async fn boundary_dynamic_budget_exact_thresholds() {
+    let base = EndpointConfig {
+        max_connections: 1,
+        global_buffer_bytes: 128 * 1024,
+        send_budget_ratio: 50,
+        max_send_buffer_bytes: 64 * 1024,
+        max_conn_recv_bytes: 64 * 1024,
+        ..EndpointConfig::default()
+    };
+    base.validate().expect("exact 64 KiB per-pool floor must be valid");
+    let ep =
+        Endpoint::bind_with_config("127.0.0.1:0", base.clone()).await.expect("bind exact floor");
+    ep.close().await;
+
+    let below = EndpointConfig { global_buffer_bytes: 128 * 1024 - 1, ..base.clone() };
+    assert_eq!(
+        below.validate().expect_err("one byte below pool floor").kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        Endpoint::bind_with_config("127.0.0.1:0", below)
+            .await
+            .expect_err("one byte below pool floor bind")
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    let ratio1 =
+        EndpointConfig { global_buffer_bytes: 6_553_600, send_budget_ratio: 1, ..base.clone() };
+    ratio1.validate().expect("ratio 1 with exact send pool floor must be valid");
+    let ep = Endpoint::bind_with_config("127.0.0.1:0", ratio1).await.expect("bind ratio 1");
+    ep.close().await;
+
+    let ratio1_below =
+        EndpointConfig { global_buffer_bytes: 6_553_599, send_budget_ratio: 1, ..base.clone() };
+    assert_eq!(
+        ratio1_below.validate().expect_err("ratio 1 below send pool floor").kind(),
+        ErrorKind::InvalidInput
+    );
+
+    let ratio99 =
+        EndpointConfig { global_buffer_bytes: 6_553_600, send_budget_ratio: 99, ..base.clone() };
+    ratio99.validate().expect("ratio 99 with exact receive pool floor must be valid");
+    let ep = Endpoint::bind_with_config("127.0.0.1:0", ratio99).await.expect("bind ratio 99");
+    ep.close().await;
+
+    let default_floor = EndpointConfig {
+        max_connections: 1024,
+        global_buffer_bytes: 128 * 1024 * 1024,
+        ..EndpointConfig::default()
+    };
+    default_floor.validate().expect("default 1024-connection pool floor must be valid");
+    let ep =
+        Endpoint::bind_with_config("127.0.0.1:0", default_floor).await.expect("bind default floor");
+    ep.close().await;
+
+    let default_floor_below = EndpointConfig {
+        max_connections: 1024,
+        global_buffer_bytes: 128 * 1024 * 1024 - 1,
+        ..EndpointConfig::default()
+    };
+    assert_eq!(
+        default_floor_below.validate().expect_err("below default 1024-connection floor").kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
 #[test]
 fn boundary_protocol_roundtrip_extreme_fields() {
     let max_stream = Packet {

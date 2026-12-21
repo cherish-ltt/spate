@@ -12,9 +12,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::budget::{
-    BudgetHandle, RECV_CONN_FLOOR, SEND_CONN_FLOOR, pool_split, spawn_budget_coordinator,
-};
+use crate::budget::{BudgetPool, RECV_CONN_FLOOR, SEND_CONN_FLOOR, pool_split};
 use crate::connection::{Connection, spawn_connection};
 use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
 
@@ -312,14 +310,12 @@ pub struct Endpoint {
     accept_rx: Mutex<mpsc::Receiver<Connection>>,
     metrics: Arc<EndpointMetrics>,
     demux_handle: JoinHandle<()>,
-    coordinator_handle: JoinHandle<()>,
     recv_handles: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.demux_handle.abort();
-        self.coordinator_handle.abort();
         let handles =
             std::mem::take(&mut *self.recv_handles.lock().unwrap_or_else(|e| e.into_inner()));
         for handle in handles {
@@ -382,7 +378,7 @@ impl Endpoint {
             })
             .collect();
         drop(pkt_tx);
-        let (budget, coordinator_handle) = spawn_budget_coordinator(&config);
+        let budget = BudgetPool::new(&config);
         let router = DemuxRouter::new(slots.clone(), accept_tx, config, metrics.clone(), budget);
         let demux_handle = tokio::spawn(run_demux(router, cmd_rx, pkt_rx, metrics.clone()));
         Ok(Self {
@@ -391,7 +387,6 @@ impl Endpoint {
             accept_rx: Mutex::new(accept_rx),
             metrics,
             demux_handle,
-            coordinator_handle,
             recv_handles: StdMutex::new(recv_handles),
         })
     }
@@ -442,7 +437,6 @@ impl Endpoint {
         if self.cmd_tx.send(DemuxCmd::Shutdown { reply }).await.is_ok() {
             let _ = rx.await;
         }
-        self.coordinator_handle.abort();
         let handles =
             std::mem::take(&mut *self.recv_handles.lock().unwrap_or_else(|e| e.into_inner()));
         for handle in handles {
@@ -588,7 +582,7 @@ struct DemuxRouter {
     routes: HashMap<u64, mpsc::Sender<PktBatch>>,
     pending: Option<(u64, mpsc::Sender<PktBatch>, PktBatch)>,
     metrics: Arc<EndpointMetrics>,
-    budget: BudgetHandle,
+    budget: Arc<BudgetPool>,
 }
 
 impl DemuxRouter {
@@ -597,7 +591,7 @@ impl DemuxRouter {
         accept_tx: mpsc::Sender<Connection>,
         config: EndpointConfig,
         metrics: Arc<EndpointMetrics>,
-        budget: BudgetHandle,
+        budget: Arc<BudgetPool>,
     ) -> Self {
         let has_accepted_inbound = vec![false; sockets.len()];
         Self {
@@ -1079,7 +1073,7 @@ mod tests {
             accept_tx,
             config.clone(),
             metrics,
-            crate::budget::local_budget_handle(&config),
+            BudgetPool::new(&config),
         );
         let src: SocketAddr = "127.0.0.1:40000".parse().unwrap();
 
@@ -1507,7 +1501,7 @@ mod tests {
             accept_tx,
             config.clone(),
             metrics.clone(),
-            crate::budget::local_budget_handle(&config),
+            BudgetPool::new(&config),
         );
         let src: SocketAddr = "127.0.0.1:40001".parse().unwrap();
         let datagram = |cid: u64| {

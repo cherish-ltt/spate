@@ -11,10 +11,8 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time;
 
-#[cfg(test)]
-use crate::budget::local_budget_handle;
 use crate::budget::{
-    BudgetEvent, BudgetGuard, BudgetHandle, BudgetSnapshot, INITIAL_PEER_CONN_WINDOW,
+    BUDGET_IDLE_COALESCE, BudgetPool, BudgetSnapshot, INITIAL_PEER_CONN_WINDOW,
     INITIAL_PEER_STREAM_WINDOW, RECV_CONN_FLOOR, RECV_STREAM_FLOOR, SEND_CONN_FLOOR,
 };
 use crate::endpoint::{
@@ -877,7 +875,7 @@ pub(crate) fn spawn_connection(
     (socket, pkt_rx): (Arc<UdpSocket>, mpsc::Receiver<PktBatch>),
     config: EndpointConfig,
     (is_server, is_connected): (bool, bool),
-    budget: BudgetHandle,
+    budget: Arc<BudgetPool>,
 ) -> Connection {
     let (peer_addr_tx, peer_addr_rx) = watch::channel(peer_addr);
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -885,7 +883,8 @@ pub(crate) fn spawn_connection(
     let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
     let metrics = Arc::new(ConnectionMetrics::default());
     metrics.cwnd.store(config.initial_cwnd, Ordering::Relaxed);
-    let (budget_events, budget_snapshot, budget_guard, budget_token) = budget.connection_parts();
+    let budget_rx = budget.subscribe();
+    let credits_dirty = Arc::new(AtomicBool::new(false));
     let initial_send_limit = SEND_CONN_FLOOR.min(config.max_send_buffer_bytes).max(1);
     let initial_recv_window = RECV_CONN_FLOOR.min(config.max_conn_recv_bytes).max(1) as u64;
     let actor = ConnectionActor {
@@ -936,13 +935,14 @@ pub(crate) fn spawn_connection(
         send_buffered_bytes: 0,
         send_active: false,
         recv_active: false,
+        send_idle_at: None,
+        recv_idle_at: None,
         send_activity: SendActivityTracker::new(),
         active_recv_streams: 0,
         recv_conn_window: initial_recv_window,
-        budget_events,
-        budget_snapshot,
-        budget_token,
-        _budget_guard: Some(budget_guard),
+        budget_pool: budget,
+        budget_rx,
+        credits_dirty: credits_dirty.clone(),
         retired_recv_credits: HashMap::new(),
         credit_notify: Arc::new(Notify::new()),
         config,
@@ -1004,18 +1004,28 @@ struct ConnectionActor {
     send_buffered_bytes: usize,
     send_active: bool,
     recv_active: bool,
+    send_idle_at: Option<Instant>,
+    recv_idle_at: Option<Instant>,
     send_activity: Arc<SendActivityTracker>,
     active_recv_streams: usize,
     recv_conn_window: u64,
-    budget_events: Option<mpsc::UnboundedSender<BudgetEvent>>,
-    budget_snapshot: watch::Receiver<BudgetSnapshot>,
-    budget_token: u64,
-    _budget_guard: Option<BudgetGuard>,
+    budget_pool: Arc<BudgetPool>,
+    budget_rx: watch::Receiver<BudgetSnapshot>,
+    credits_dirty: Arc<AtomicBool>,
     retired_recv_credits: HashMap<u64, RetiredRecvCredit>,
     credit_notify: Arc<Notify>,
     config: EndpointConfig,
     is_server: bool,
     is_connected: bool,
+}
+
+impl Drop for ConnectionActor {
+    fn drop(&mut self) {
+        self.budget_pool.set_active(
+            if self.send_active { -1 } else { 0 },
+            if self.recv_active { -1 } else { 0 },
+        );
+    }
 }
 
 impl ConnectionActor {
@@ -1104,8 +1114,9 @@ impl ConnectionActor {
             if let Some(stream_id) = self.pending_max_stream_data.pop_first() {
                 let window = self.recv_stream_window(self.active_recv_streams);
                 if let Some(state) = self.streams.get_mut(&stream_id) {
-                    let limit = state.bytes_read.saturating_add(window);
-                    state.sent_max_stream_data = state.sent_max_stream_data.max(limit);
+                    let limit =
+                        state.sent_max_stream_data.max(state.bytes_read.saturating_add(window));
+                    state.sent_max_stream_data = limit;
                     state.adv_read = state.bytes_read;
                     return Some(Frame::MaxStreamData { stream_id, max_offset: limit });
                 }
@@ -1116,8 +1127,10 @@ impl ConnectionActor {
             }
             if self.pending_max_data {
                 self.pending_max_data = false;
-                let limit = self.conn_bytes_read.saturating_add(self.recv_conn_window);
-                self.sent_max_data = self.sent_max_data.max(limit);
+                let limit = self
+                    .sent_max_data
+                    .max(self.conn_bytes_read.saturating_add(self.recv_conn_window));
+                self.sent_max_data = limit;
                 self.conn_adv_read = self.conn_bytes_read;
                 return Some(Frame::MaxData { max_offset: limit });
             }
@@ -1144,6 +1157,7 @@ impl ConnectionActor {
     }
 
     fn process_stream_credits(&mut self) {
+        self.credits_dirty.store(false, Ordering::Release);
         let mut freed_total: u64 = 0;
         let mut became_idle = 0usize;
         for state in self.streams.values_mut() {
@@ -1178,6 +1192,7 @@ impl ConnectionActor {
             }
             freed_total = freed_total.saturating_add(released as u64);
             if entry.unread == 0 {
+                self.active_recv_streams = self.active_recv_streams.saturating_sub(1);
                 self.retired_recv_credits.remove(&stream_id);
             }
         }
@@ -1502,14 +1517,20 @@ impl ConnectionActor {
         let loss_timer = time::sleep(Duration::from_secs(3600));
         tokio::pin!(loss_timer);
         let mut armed_loss_deadline: Option<Instant> = None;
-        let mut budget_rx = self.budget_snapshot.clone();
-        let mut budget_watch_open = self.budget_events.is_some();
+        let mut budget_rx = self.budget_rx.clone();
 
         loop {
             while let Ok(batch) = self.pkt_rx.try_recv() {
                 if self.handle_pkt_batch(batch, &mut ack_timer_armed).await {
                     return;
                 }
+            }
+            if self.credits_dirty.swap(false, Ordering::AcqRel) {
+                self.process_stream_credits();
+                if self.has_pending_control() {
+                    self.flush_control_frames(Instant::now()).await;
+                }
+                self.sync_flow_metrics();
             }
             if !self.ready_send_streams.is_empty() && self.can_send_more() {
                 self.drain_ready_streams(Instant::now(), 32).await;
@@ -1545,6 +1566,7 @@ impl ConnectionActor {
                 .chain(tlp_deadline)
                 .chain(self.config.idle_timeout.map(|t| self.last_activity + t))
                 .chain(self.flow_probe_at)
+                .chain(self.budget_idle_deadline())
                 .min();
             if let Some(d) = next_deadline
                 && armed_loss_deadline
@@ -1581,18 +1603,6 @@ impl ConnectionActor {
                         break;
                     }
                 }
-                _ = &mut notified => {
-                    while let Ok(write_cmd) = self.write_rx.try_recv() {
-                        self.enqueue_write_cmd(write_cmd);
-                    }
-                    self.process_stream_credits();
-                    self.process_dropped_streams();
-                    if self.has_pending_control() {
-                        self.flush_control_frames(Instant::now()).await;
-                    }
-                    self.sync_flow_metrics();
-                }
-                _ = tokio::task::yield_now(), if !self.ready_send_streams.is_empty() && self.can_send_more() => {}
                 maybe_cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else { break; };
                     if self.handle_cmd(cmd).await { break; }
@@ -1611,17 +1621,26 @@ impl ConnectionActor {
                         self.enqueue_write_cmd(cmd);
                     }
                 }
-                changed = budget_rx.changed(), if budget_watch_open => {
+                changed = budget_rx.changed() => {
                     if changed.is_ok() {
-                        let snapshot = { *budget_rx.borrow() };
-                        self.apply_budget_snapshot(snapshot);
+                        self.apply_budget_snapshot();
                         if self.has_pending_control() {
                             self.flush_control_frames(Instant::now()).await;
                         }
-                    } else {
-                        budget_watch_open = false;
                     }
                 }
+                _ = &mut notified => {
+                    while let Ok(write_cmd) = self.write_rx.try_recv() {
+                        self.enqueue_write_cmd(write_cmd);
+                    }
+                    self.process_stream_credits();
+                    self.process_dropped_streams();
+                    if self.has_pending_control() {
+                        self.flush_control_frames(Instant::now()).await;
+                    }
+                    self.sync_flow_metrics();
+                }
+                _ = tokio::task::yield_now(), if !self.ready_send_streams.is_empty() && self.can_send_more() => {}
             }
         }
     }
@@ -1700,7 +1719,8 @@ impl ConnectionActor {
         }
     }
 
-    fn apply_budget_snapshot(&mut self, snapshot: BudgetSnapshot) {
+    fn apply_budget_snapshot(&mut self) {
+        let snapshot = self.budget_pool.snapshot();
         let cap_send = self.config.max_send_buffer_bytes;
         let send_lower = self.send_conn_limit_lower();
         let send_limit = if self.send_active {
@@ -1726,39 +1746,52 @@ impl ConnectionActor {
         }
     }
 
+    fn budget_idle_deadline(&self) -> Option<Instant> {
+        self.send_idle_at.into_iter().chain(self.recv_idle_at).min()
+    }
+
     fn maybe_sync_budget_activity(&mut self) {
-        let send_active = !self.send_budget_conn.is_closed() && self.send_budget_conn.used() > 0;
-        let recv_active = self.conn_unread_bytes > 0;
-        if send_active == self.send_active && recv_active == self.recv_active {
-            return;
+        let now = Instant::now();
+        let send_now = !self.send_budget_conn.is_closed() && self.send_budget_conn.used() > 0;
+        let recv_now = self.conn_unread_bytes > 0;
+        let (mut send_delta, mut recv_delta) = (0i8, 0i8);
+        if send_now {
+            self.send_idle_at = None;
+            if !self.send_active {
+                self.send_active = true;
+                send_delta = 1;
+            }
+        } else if self.send_active {
+            match self.send_idle_at {
+                None => self.send_idle_at = Some(now + BUDGET_IDLE_COALESCE),
+                Some(at) if now >= at => {
+                    self.send_idle_at = None;
+                    self.send_active = false;
+                    send_delta = -1;
+                },
+                Some(_) => {},
+            }
         }
-        let send_became_active = !self.send_active && send_active;
-        let send_became_idle = self.send_active && !send_active;
-        let recv_became_active = !self.recv_active && recv_active;
-        let recv_became_idle = self.recv_active && !recv_active;
-        self.send_active = send_active;
-        self.recv_active = recv_active;
-        if let Some(events) = self.budget_events.clone() {
-            if send_became_active || send_became_idle {
-                let lower = self.send_conn_limit_lower();
-                self.send_budget_conn.set_limit(lower);
-                self.update_stream_limits();
+        if recv_now {
+            self.recv_idle_at = None;
+            if !self.recv_active {
+                self.recv_active = true;
+                recv_delta = 1;
             }
-            if recv_became_active || recv_became_idle {
-                let lower = self.recv_conn_limit_lower();
-                if self.recv_conn_window != lower {
-                    self.recv_conn_window = lower;
-                    self.refresh_recv_advertisements();
-                }
+        } else if self.recv_active {
+            match self.recv_idle_at {
+                None => self.recv_idle_at = Some(now + BUDGET_IDLE_COALESCE),
+                Some(at) if now >= at => {
+                    self.recv_idle_at = None;
+                    self.recv_active = false;
+                    recv_delta = -1;
+                },
+                Some(_) => {},
             }
-            let _ = events.send(BudgetEvent::Activity {
-                token: self.budget_token,
-                send_active,
-                recv_active,
-            });
-        } else {
-            let snapshot = { *self.budget_snapshot.borrow() };
-            self.apply_budget_snapshot(snapshot);
+        }
+        if send_delta != 0 || recv_delta != 0 {
+            self.budget_pool.set_active(send_delta, recv_delta);
+            self.apply_budget_snapshot();
         }
     }
 
@@ -1814,6 +1847,7 @@ impl ConnectionActor {
             send_activity: self.send_activity.clone(),
             stopped: stopped_flag,
             read_credits,
+            credits_dirty: self.credits_dirty.clone(),
             handle_dropped,
             credit_notify: self.credit_notify.clone(),
         };
@@ -1968,8 +2002,8 @@ impl ConnectionActor {
             self.active_recv_streams.max(1)
         };
         let stream_window = self.recv_stream_window(active_streams);
-        let conn_window = self.recv_conn_window;
-        let conn_unread = self.conn_unread_bytes as u64;
+        let conn_limit =
+            self.sent_max_data.max(self.conn_bytes_read.saturating_add(self.recv_conn_window));
         let state = self.streams.get_mut(&stream_id).expect("stream present");
         if recv_stopped {
             if data.is_empty() {
@@ -1978,9 +2012,8 @@ impl ConnectionActor {
             return (state.recv_buf.is_eof() || state.peer_fin_seen, false);
         }
         let new_bytes = end.saturating_sub(stream_end);
-        if stream_unread.saturating_add(new_bytes) > stream_window
-            || conn_unread.saturating_add(new_bytes) > conn_window
-        {
+        let stream_limit = state.sent_max_stream_data.max(bytes_read.saturating_add(stream_window));
+        if end > stream_limit || self.conn_bytes_recvd.saturating_add(new_bytes) > conn_limit {
             return (false, true);
         }
         if new_bytes > 0 {
@@ -2037,7 +2070,6 @@ impl ConnectionActor {
         self.pending_max_stream_data.remove(&stream_id);
         let unread = state.recv_end.saturating_sub(state.bytes_read) as usize;
         if unread > 0 {
-            self.active_recv_streams = self.active_recv_streams.saturating_sub(1);
             self.retired_recv_credits.insert(
                 stream_id,
                 RetiredRecvCredit {
@@ -2694,8 +2726,9 @@ mod tests {
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
         let (peer_addr_tx, peer_addr_rx) = watch::channel(peer_addr);
         let metrics = Arc::new(ConnectionMetrics::default());
-        let (budget_events, budget_snapshot, budget_guard, budget_token) =
-            local_budget_handle(&config).connection_parts();
+        let budget_pool = BudgetPool::new(&config);
+        let budget_rx = budget_pool.subscribe();
+        let credits_dirty = Arc::new(AtomicBool::new(false));
         let initial_send_limit = SEND_CONN_FLOOR.min(config.max_send_buffer_bytes).max(1);
         let initial_recv_window = RECV_CONN_FLOOR.min(config.max_conn_recv_bytes).max(1) as u64;
         let actor = ConnectionActor {
@@ -2746,13 +2779,14 @@ mod tests {
             send_buffered_bytes: 0,
             send_active: false,
             recv_active: false,
+            send_idle_at: None,
+            recv_idle_at: None,
             send_activity: SendActivityTracker::new(),
             active_recv_streams: 0,
             recv_conn_window: initial_recv_window,
-            budget_events,
-            budget_snapshot,
-            budget_token,
-            _budget_guard: Some(budget_guard),
+            budget_pool,
+            budget_rx,
+            credits_dirty,
             retired_recv_credits: HashMap::new(),
             credit_notify: Arc::new(Notify::new()),
             config,
@@ -3646,7 +3680,7 @@ mod tests {
             (socket.clone(), pkt_rx),
             config.clone(),
             (false, false),
-            local_budget_handle(&config),
+            BudgetPool::new(&config),
         );
         let mut stream = conn.open_stream(1).await.unwrap();
         stream.write_all(b"pto-data").await.unwrap();

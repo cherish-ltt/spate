@@ -34,6 +34,7 @@ pub(crate) struct StreamFlowControl {
     pub(crate) send_activity: Arc<SendActivityTracker>,
     pub(crate) stopped: Arc<AtomicBool>,
     pub(crate) read_credits: Arc<AtomicU64>,
+    pub(crate) credits_dirty: Arc<AtomicBool>,
     pub(crate) handle_dropped: Arc<AtomicBool>,
     pub(crate) credit_notify: Arc<Notify>,
 }
@@ -166,8 +167,10 @@ impl ByteBudget {
     }
 
     pub(crate) fn set_limit(&self, limit: usize) {
-        self.limit.store(limit.max(1), Ordering::Release);
-        self.notify.notify_waiters();
+        let limit = limit.max(1);
+        if self.limit.swap(limit, Ordering::AcqRel) != limit {
+            self.notify.notify_waiters();
+        }
     }
 
     pub(crate) fn close(&self) {
@@ -530,7 +533,9 @@ impl AsyncRead for Stream {
         }
         if copied > 0 {
             self.flow.read_credits.fetch_add(copied as u64, Ordering::Relaxed);
-            self.flow.credit_notify.notify_one();
+            if !self.flow.credits_dirty.swap(true, Ordering::AcqRel) {
+                self.flow.credit_notify.notify_one();
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -650,6 +655,7 @@ mod tests {
             send_activity: SendActivityTracker::new(),
             stopped: Arc::new(AtomicBool::new(false)),
             read_credits: Arc::new(AtomicU64::new(0)),
+            credits_dirty: Arc::new(AtomicBool::new(false)),
             handle_dropped: Arc::new(AtomicBool::new(false)),
             credit_notify: Arc::new(Notify::new()),
         }

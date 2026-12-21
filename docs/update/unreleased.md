@@ -4,5 +4,5 @@
 
 ## 变更记录
 
-- **文档**：`README.md` 中的版本更新日志链接改为 `<details>` 折叠展示。
-- **规范**：`AGENTS.md` 更新 README 与版本更新记录规范，未发布改动统一记录到 `docs/update/unreleased.md`，发版时统一消费。
+- **文档**：`README.md` 中的版本更新日志链接改为 `<details>` 折叠展示（commit `a960e04`）。
+- **规范**：`AGENTS.md` 更新 README 与版本更新记录规范，未发布改动统一记录到 `docs/update/unreleased.md`，发版时统一消费（commit `a960e04`）。

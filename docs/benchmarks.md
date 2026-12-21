@@ -12,14 +12,17 @@ cargo llvm-cov --fail-under-lines 80
 # 运行 Criterion 吞吐基准测试（0%、0.1%、1%、5%、10%、30%、50%、70% 丢包 + 10–700ms RTT 延迟/吞吐组）
 cargo bench --bench spate_bench
 
-# 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发 / 流控 / 带 RTT / 双栈 / 暴力）
-cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test --test blackbox_flow_control_test --test blackbox_rtt_test --test blackbox_dualstack_test --test blackbox_brutal_test
+# 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发 / 流控 / 带 RTT / 双栈 / 暴力 / 动态预算暴力）
+cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test --test blackbox_flow_control_test --test blackbox_rtt_test --test blackbox_dualstack_test --test blackbox_brutal_test --test blackbox_budget_brutal_test
 
 # 单独运行带 RTT 黑盒测试（10ms–700ms，含 270ms/540ms，查看实测耗时）
 cargo test --test blackbox_rtt_test -- --nocapture
 
 # 单独运行暴力黑盒测试（PMTU 黑洞回退 / 极小在途上限 / RTO / 连续 TLP / 延迟 ACK / 接收窗口丢弃与恢复）
 cargo test --test blackbox_brutal_test -- --nocapture --test-threads=1
+
+# 单独运行动态预算暴力黑盒测试（多连接/多流份额重平衡 / 阻塞写入关闭唤醒 / 未知 CID 纯 ACK 过滤 / 连接释放回收共享份额）
+cargo test --test blackbox_budget_brutal_test -- --nocapture --test-threads=1
 
 # 单独运行流控黑盒测试（不读内存有界 / 丢弃流 / 多流独立阻塞 / 连接总窗口 / 发送预算 / 单流与多流动态升降级 / 共享发送池与接收池 / 发送降级不丢数据 / accept 队列）
 cargo test --test blackbox_flow_control_test -- --nocapture
@@ -102,12 +105,13 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 | :--- | ---: | :--- | :--- |
 | `tests/smoke_test.rs` | 2 | 是 | 基础流往返 + 优雅关闭；非法配置 + 畸形 UDP 后连接仍可用 |
 | `tests/blackbox_functional_test.rs` | 10 | 是 | 双向半关闭、服务端发起流、无 HOL 阻塞、stats + migrate、close 通知并阻断后续操作、idle_timeout 开启/关闭、Connection clone 共享状态、chunk_size 1/64/1337/9181 + cwnd=1、自定义 `max_inflight_bytes` 小/大窗口传输 |
-| `tests/blackbox_boundary_test.rs` | 11 | 是 | 配置校验矩阵（含 `global_buffer_bytes` 零值、`send_budget_ratio` 0/100、`max_conn_recv_bytes`/`max_send_buffer_bytes` 小于 64 KiB、总预算不足覆盖 `max_connections × 64 KiB`、`max_accept_backlog` 零值）+ AddrInUse、协议极端字段往返、截断/超长帧拒绝、2000 + 500 次确定性 fuzz、非法 UDP 不扰动活连接、stream_id 0/u64::MAX/重复 id、读写 EOF 边界、1 MiB 大包、Endpoint close 幂等、StreamRecvBuffer 重叠插入模型 fuzz（2000 轮）+ EOF 边界 |
+| `tests/blackbox_boundary_test.rs` | 12 | 是 | 配置校验矩阵（含 `global_buffer_bytes` 零值、`send_budget_ratio` 0/100、`max_conn_recv_bytes`/`max_send_buffer_bytes` 小于 64 KiB、总预算不足覆盖 `max_connections × 64 KiB`、`max_accept_backlog` 零值）+ AddrInUse、协议极端字段往返、截断/超长帧拒绝、2000 + 500 次确定性 fuzz、非法 UDP 不扰动活连接、stream_id 0/u64::MAX/重复 id、读写 EOF 边界、1 MiB 大包、Endpoint close 幂等、StreamRecvBuffer 重叠插入模型 fuzz（2000 轮）+ EOF 边界 |
 | `tests/blackbox_concurrency_test.rs` | 6 | 是 | 4 客户端 × 4 流 × 16 KiB 完整性、同 stream id 8 任务竞争仅 1 成功、4 个并发 flush、8 轮 connect/close、5% 丢包 3 流完整性、max_connections=1 拒绝新 CID 及关闭后路由回收 |
 | `tests/blackbox_flow_control_test.rs` | 12 | 是 | 服务端不读时接收内存有界且恢复读取完整；丢弃流释放额度并对端停发；多流额度独立阻塞与恢复；连接级总窗口约束全部流并恢复；发送缓冲预算 128 KiB 阻塞与 ACK 释放；默认单流发送预算 4 MiB 阻塞与 ACK 释放；默认每连接发送预算 4 MiB 约束多流；单流 1 MiB → 第二流加入回落每流 512 KiB 动态升降级；两连接共享 512 KiB 发送池（各 256 KiB）→ 释放后空闲连接回落、活跃连接扩容至 512 KiB；发送份额下调保留已接受数据；两连接共享 512 KiB 接收池（各 256 KiB）→ 释放后扩容至 512 KiB；accept 队列满拒绝新连接并恢复 |
 | `tests/blackbox_rtt_test.rs` | 5 | 是 | 10/50/100/200/270/300/400/500/540/600/700ms RTT 延迟代理下的 3×1KB 回显与 128 KiB 单向传输延迟/完整性/重传检查；PMTU 预热后合并发送不超 `chunk_size + 35` 且探测仍可升级；200ms RTT 尾部丢包 Tail Loss Probe 早于完整 PTO 恢复；10–700ms RTT 下 256 KiB 流控窗口更新传输完整性与延迟上限检查 |
 | `tests/blackbox_dualstack_test.rs` | 14 | 是 | IPv4+IPv6 双栈同端口/通配/显式端口/反向入参绑定与 `local_addrs` 顺序；跨 socket 共享 `max_connections` 及关闭后跨族释放槽位；仅 IPv6 监听拒收 IPv4 且释放 IPv4 端口；非法监听地址 `InvalidInput` 与显式端口冲突回滚；IPv4-mapped `connect` 规范化与缺失地址族 `AddrNotAvailable`；跨地址族来回 ping-pong 迁移更新 `peer_addr` 与 ingress socket；同 CID 双 socket 并发及 16 个原始 UDP socket 并发首包只建一个连接只 accept 一次；8 任务并发 `close` 幂等、循环重绑与 `Drop` 释放监听 socket |
 | `tests/blackbox_brutal_test.rs` | 6 | 是 | PMTU 探测包全丢时回退到基础分片并保持普通帧不超过 `chunk_size`；`max_inflight_bytes=1/256` 极小窗口完整传输；`rto=250ms` 下初始 PTO 不被提前触发；100ms RTT 连续 3 轮尾包丢失 Tail Loss Probe 恢复；延迟 ACK 针对已被淘汰的原始 PN 仍能回收重传组并采样 RTT；接收窗口内乱序可重组、超窗帧丢弃不回 ACK、读后发送 `MaxStreamData` 更新并恢复尾部/FIN |
+| `tests/blackbox_budget_brutal_test.rs` | 5 | 是 | Issue #19 动态预算暴力：4 连接共享发送池逐连接释放份额重平衡；单连接 4 流共享发送池逐流释放份额重平衡；64 KiB 发送预算阻塞写入后关闭连接唤醒返回 `BrokenPipe`；未知 CID 纯 ACK 不创建路由/连接槽且 `Ack+Stream`/纯 Stream 正常建连；两连接共享发送池中 abort/drop 连接释放份额后另一连接扩容并完成数据传输 |
 | `tests/repro_stream_quota_leak.rs` | 6 | 是 | Issue #1 回归：双向完成释放配额（双侧 FIN 顺序）、活跃流共存及超限不静默 ACK 重传恢复 |
 | `tests/repro_close_reason.rs` | 4 | 是 | Issue #2 回归：reason 边界 0 / 9195（送达）与 9196 / 65535 / 65536 / 70000（返回 `InvalidInput` 且保持连接可用） |
 | `tests/repro_ingress_socket_hijack.rs` | 1 | 是 | Issue #11 回归：双栈连接收到另一地址族监听 socket 的非法报文后，不切换 `peer_addr`/ingress socket，后续合法回包正常送达 |
@@ -240,7 +244,7 @@ RTT 黑盒测试 `tests/blackbox_rtt_test.rs` 5/5 通过，所有延迟上限、
   - `100ms` 吞吐：R3 中位 `240.14 ms`（区间 `217.33–272.20 ms`），基线 `260.86 ms`（`227.75–294.87 ms`）；
   - `700ms` 吞吐：R3 中位 `1.6335 s`（`1.4213–1.8481 s`），基线 `1.6290 s`（`1.4173–1.8423 s`），差异 `+0.3%`；
   - 两次 A/B 区间重叠，未发现本次改动引起的 RTT 性能退化。
-- 当前默认套件：**147 passed, 1 ignored**（63 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 3 doctest）；`tests/blackbox_rtt_test.rs` 5/5 通过，延迟上限、完整性、重传阈值保持不变。
+- R3 基线默认套件：**146 passed, 1 ignored**（62 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 3 doctest）；`tests/blackbox_rtt_test.rs` 5/5 通过，延迟上限、完整性、重传阈值保持不变。
 
 ### 6.3.3 全局动态流控预算重测（Issue #19，R4）
 
@@ -261,7 +265,8 @@ RTT 黑盒测试 `tests/blackbox_rtt_test.rs` 5/5 通过，所有延迟上限、
 - `spate_rtt_latency` 全档波动 `-7.3% .. +3.4%`，均在 5% 阈值内；10ms 档基线值偏高来自同次运行噪声，修复窗口通告前曾稳定多出约 `2.3–2.7ms`（详见下条）。
 - 窗口通告优化：激活后动态窗口从 `64 KiB` 增长时不再立刻重发可靠 `MaxData`/`MaxStreamData`，改为仅在对端填满当前通告窗口，或已读字节达到当前窗口 `1/8` 阈值时才更新；避免小消息回显路径多出可靠控制帧导致 `flush` 额外等待其 ACK。
 - `spate_rtt_throughput` 128 KiB 单流写入高于初始 `64 KiB` 信用，需要窗口更新；单次运行受背景负载（load average `6.3–11.5`）影响，同机基线自身 400ms 档区间为 `902.40 ms–1.1462 s`，优化后为 `816.26 ms–943.67 ms`，区间重叠。按 `AGENTS.md` 11.9 补充 400ms 交替 A/B 三轮（当前 vs 基线）：中位耗时分别为 `1.0648 s / 980.82 ms / 986.93 ms` 与 `816.21 ms / 981.74 ms / 943.23 ms`，第 2 轮基本持平（`-0.1%`），第 3 轮 `+4.6%`，三轮中位数 `986.93 ms` vs `943.23 ms`（`+4.6%`），在 5% 阈值内；另 R3 记录 400ms 基线为 `856.71 ms`，本次 `860.65 ms`（`+0.5%`）。100/200/300ms 单次差异同样处于基线区间波动范围内，未发现系统性退化。
-- 当前默认套件：**147 passed, 1 ignored**（63 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 3 doctest）；`tests/blackbox_rtt_test.rs` 5/5 通过，延迟上限、完整性、重传阈值保持不变；`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 行覆盖率 **97.21%**。
+- 当前默认套件：**153 passed, 1 ignored**（63 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 3 doctest）；`tests/blackbox_rtt_test.rs` 5/5 通过，延迟上限、完整性、重传阈值保持不变；`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 行覆盖率 **97.26%**。
+- 新增 `tests/blackbox_budget_brutal_test.rs` 5 个动态预算暴力测试与 `boundary_dynamic_budget_exact_thresholds` 精确阈值测试，覆盖多连接/多流共享池份额重平衡、阻塞写入关闭唤醒、未知 CID 纯 ACK 过滤、连接 abort/drop 释放共享份额与配置边界；连续 10 轮运行 5/5 通过，全量套件通过。
 
 ### 6.4 测试结论
 

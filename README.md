@@ -25,11 +25,11 @@
 
 ## 核心特性（参考 QUIC 设计）
 
-- **可靠 UDP 与消除重传歧义**：Packet Number（`PN`）严格单调递增且永不复用，配合 RFC 9002 风格 EWMA RTT/RTO 自适应重传、时间阈值丢包检测与包序号阈值快速重传。
+- **可靠 UDP 与消除重传歧义**：Packet Number（`PN`）严格单调递增且永不复用，配合 RFC 9002 风格 EWMA RTT/RTO 自适应重传（默认激进 `rto = 70ms`，允许以更多流量换取更快恢复）、时间阈值丢包检测与包序号阈值快速重传。
 - **Stream 多路复用（消除队头阻塞）**：单连接内并发多条独立 `Stream`（实现 `tokio::io::AsyncRead` / `AsyncWrite`），单条流乱序仅影响自身重组缓冲区；乱序缓冲使用 `BTreeMap<u64, Bytes>` 零拷贝存储。
 - **Connected UDP 快速路径**：客户端单对端首次 `connect()` 后自动关联 `UdpSocket::connect()`，通过 `try_send` / `recv_buf` 跳过逐包内核路由查找；服务端保持无连接收发以支持多客户端与连接迁移。
-- **RFC 8899 DPLPMTUD**：基于标准 `Stream` 帧探测路径 MTU，默认 `1337B` 安全起步，路径支持时自动升至 `4096 / 9181B`，探测失败自动拆片回退，连接迁移时重置。
-- **高丢包快恢复**：动态惰性 PTO 定时器、冗余 ACK 历史、非拥塞随机丢包下保持 `cwnd` 与尾部双份 PTO。
+- **RFC 8899 DPLPMTUD**：基于标准 `Stream` 帧探测路径 MTU，默认 `1337B` 安全起步，路径支持时自动升至 `4096 / 9181B`；普通数据帧严格不超过当前安全分片，探测失败按已确认包数指数退避并拆片回退，连接迁移时重置。
+- **高丢包快恢复**：动态惰性 PTO 定时器、约 `2×RTT` 的 Tail Loss Probe、冗余 ACK 历史、非拥塞随机丢包下保持 `cwnd` 与尾部冗余；单连接在途字节上限 `max_inflight_bytes` 默认 `2 MiB` 且可配置。
 - **CID 无状态连接迁移**：基于 64 位 Connection ID（`CID`）路由，客户端切换端口或网络后服务端自动更新对端地址，传输无缝继续。
 - **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、乱序缓冲区内存配额、空闲超时、`ConnectionClose` 优雅关闭与无锁原子指标 `ConnectionStats`；乱序配额满载时拒绝对丢弃分片回传 ACK，避免永久缺口截断。
 
@@ -104,6 +104,7 @@ async fn main() -> std::io::Result<()> {
 - [docs/production-guide.md](docs/production-guide.md) — 生产配置项、DoS 资源限额、监控指标与系统调优
 - [docs/benchmarks.md](docs/benchmarks.md) — 基准测试复现方法、全量实测数据与调优演进
 - [docs/blackbox-testing.md](docs/blackbox-testing.md) — 黑盒测试覆盖矩阵、缺陷复现与限时阶梯压测实测
+- [docs/update/v0.1.2026122109.md](docs/update/v0.1.2026122109.md) — 版本更新日志与发版说明（`v0.1.2026122109`）
 - [docs/update/v0.1.2026122000.md](docs/update/v0.1.2026122000.md) — 版本更新日志与发版说明（`v0.1.2026122000`）
 - [docs/update/v0.1.2026121818.md](docs/update/v0.1.2026121818.md) — 版本更新日志与发版说明（`v0.1.2026121818`）
 - [docs/update/v0.1.2026121809.md](docs/update/v0.1.2026121809.md) — 版本更新日志与发版说明（`v0.1.2026121809`）

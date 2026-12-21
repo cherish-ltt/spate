@@ -4,6 +4,7 @@
 
 ## 变更记录
 
+- **功能**：支持单个 `Endpoint` 同时监听 IPv4 与 IPv6 地址并统一承载同一服务（多地址 `bind`/`bind_with_config`、`local_addrs`、显式 `IPV6_V6ONLY=1`、双栈端口 0 协调与重试、共享连接表/限额/accept、按 ingress socket 回包与跨族迁移、`connect` IPv4-mapped 规范化与 `AddrNotAvailable`），引入 `socket2` 并新增 `tests/blackbox_dualstack_test.rs`（8 个测试）及相关文档更新（commit `5b040d8`）。
 - **文档**：`README.md` 中的版本更新日志链接改为 `<details>` 折叠展示（commit `a960e04`）。
 - **规范**：`AGENTS.md` 更新 README 与版本更新记录规范，未发布改动统一记录到 `docs/update/unreleased.md`，发版时统一消费（commit `a960e04`）。
 - **规范**：`docs/update/unreleased.md` 改动条目必须附带对应 commit hash，写入 `AGENTS.md` 11.4（commit `7e19e96`）。

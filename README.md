@@ -86,7 +86,28 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-## 性能概览（默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD，`64/128` 窗口，Apple M1 Pro macOS 本地回环）
+## 性能概览（10–700ms RTT 延迟代理实测，Apple M1 Pro macOS）
+
+性能验收与后续更新以带 RTT 的实测结果为主。以下为 `docs/benchmarks.md` 第 6.3 节的 release 基准实测（默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD、`64/128` 窗口；每档 10 samples，本地 UDP 延迟代理按 `RTT / 2` 双向注入）：
+
+| RTT | `spate_rtt_latency` 中位耗时（3×1KB 回显） | `spate_rtt_throughput` 中位耗时（128 KiB 单向） | `spate_rtt_throughput` 吞吐 |
+| ---: | ---: | ---: | ---: |
+| 10ms | 19.43 ms | 42.31 ms | 2.95 MiB/s |
+| 50ms | 64.05 ms | 159.00 ms | 805.0 KiB/s |
+| 100ms | 108.37 ms | 305.89 ms | 408.6 KiB/s |
+| 200ms | 207.58 ms | 507.56 ms | 252.2 KiB/s |
+| 300ms | 308.57 ms | 687.23 ms | 186.3 KiB/s |
+| 400ms | 408.39 ms | 944.02 ms | 135.6 KiB/s |
+| 500ms | 506.42 ms | 1.4235 s | 89.9 KiB/s |
+| 600ms | 606.93 ms | 1.4628 s | 87.5 KiB/s |
+| 700ms | 708.74 ms | 1.7065 s | 75.0 KiB/s |
+
+> 注：RTT 基准每次迭代包含本地端点创建/关闭与 PMTU 状态推进，不等同于真实公网表现；完整方法、10–700ms 黑盒测试延迟与重传数据见 [docs/benchmarks.md](docs/benchmarks.md)。
+
+<details>
+<summary>0 RTT 本地回环吞吐（参考，非主要验收）</summary>
+
+默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD，`64/128` 窗口，Apple M1 Pro macOS 本地回环：
 
 | 场景 | 传输量 | 平均耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -98,6 +119,8 @@ async fn main() -> std::io::Result<()> {
 | `30%` 丢包 | 10 MiB | 10.33 ms | **968.40 MiB/s** | ~8,124 Mbps |
 | `50%` 丢包 | 5 MiB | 6.54 ms | **765.01 MiB/s** | ~6,417 Mbps |
 | `70%` 丢包 | 1 MiB | 3.88 ms | **257.46 MiB/s** | ~2,160 Mbps |
+
+</details>
 
 ## 补充文档
 

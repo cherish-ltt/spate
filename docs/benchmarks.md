@@ -39,6 +39,8 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 
 ## 2. 实测数据（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD，`64/128` 窗口）
 
+> 验收口径：性能优化与验收以带 RTT 的链路场景（10–700ms）为主要依据，0 RTT 本地回环吞吐仅作参考记录，不作为主要验收红线（详见 `AGENTS.md` 11.9 与第 6 节 RTT 实测）。
+
 测试环境：Apple M1 Pro、macOS localhost (`127.0.0.1` loopback)、Tokio 多线程运行时、`benches/spate_bench.rs`（默认 `max_chunk_size = 1337` 安全起步 + 2 阶段 DPLPMTUD `4096 → 9181`、`initial_cwnd = 64`、`max_cwnd = 128`；`0%` 场景单次传输 `50 MiB`，丢包模拟场景通过无锁 `AtomicU64` xorshift64* 过滤单次传输 `10 MiB`）。
 
 以下为 `v0.1.2026121809`（`e005202`）相对上一发布版本 `v0.1.2026121723`（`990200e`）的同机实测对比数据：

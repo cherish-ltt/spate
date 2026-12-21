@@ -12,8 +12,8 @@ cargo llvm-cov --fail-under-lines 80
 # 运行 Criterion 吞吐基准测试（0%、0.1%、1%、5%、10%、30%、50%、70% 丢包 + 10–700ms RTT 延迟/吞吐组）
 cargo bench --bench spate_bench
 
-# 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发 / 带 RTT）
-cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test --test blackbox_rtt_test
+# 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发 / 带 RTT / 双栈）
+cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test --test blackbox_rtt_test --test blackbox_dualstack_test
 
 # 单独运行带 RTT 黑盒测试（10ms–700ms，含 270ms/540ms，查看实测耗时）
 cargo test --test blackbox_rtt_test -- --nocapture
@@ -65,17 +65,17 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 
 ## 4. 质量与覆盖率
 
-- 单元测试：43/43 通过
+- 单元测试：48/48 通过
 - 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（含 OOO 配额溢出不截断回归测试 `e2e_ooo_quota_overflow_retransmits_instead_of_truncating`、30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
-- 新增黑盒测试：`tests/smoke_test.rs` 2/2、`tests/blackbox_functional_test.rs` 10/10、`tests/blackbox_boundary_test.rs` 11/11、`tests/blackbox_concurrency_test.rs` 6/6、`tests/blackbox_rtt_test.rs` 4/4，共 **33/33 通过**
+- 新增黑盒测试：`tests/smoke_test.rs` 2/2、`tests/blackbox_functional_test.rs` 10/10、`tests/blackbox_boundary_test.rs` 11/11、`tests/blackbox_concurrency_test.rs` 6/6、`tests/blackbox_rtt_test.rs` 4/4、`tests/blackbox_dualstack_test.rs` 8/8，共 **41/41 通过**
 - 既有高 RTT 回归测试：`tests/repro_wan_high_rtt.rs` **1/1 通过**（150ms RTT）
 - Issue #1 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_stream_quota_leak.rs` **6/6 通过**
 - Issue #2 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_close_reason.rs` **4/4 通过**
 - 限时阶梯压力测试（`#[ignore]`）：`tests/performance_stress_test.rs` 1/1 通过（100.12s，0 错误）
 - 文档测试 (`doctest`)：3/3 通过
-- 代码行覆盖率：实测 **98.90%**（`3331/3368` 行，区域覆盖率 `98.87%`，函数覆盖率 `98.70%`，`cargo llvm-cov --fail-under-lines 80` 通过）
+- 代码行覆盖率：实测 **97.65%**（`3858/3951` 行，区域覆盖率 `97.44%`，函数覆盖率 `95.15%`，`cargo llvm-cov --fail-under-lines 80` 通过）
 
-默认 `cargo test --workspace --all-features`：**93 passed, 1 ignored**（43 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 4 RTT + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 3 doctest；`performance_stress_test` 1 个 `#[ignore]`）。
+默认 `cargo test --workspace --all-features`：**106 passed, 1 ignored**（48 单元 + 2 smoke + 10 functional + 11 boundary + 6 concurrency + 4 RTT + 8 dualstack + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 3 doctest；`performance_stress_test` 1 个 `#[ignore]`）。
 
 ## 5. 黑盒测试与限时阶梯压测（`v0.1.2026121809`，commit `63d3375`）
 
@@ -90,6 +90,7 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 | `tests/blackbox_boundary_test.rs` | 11 | 是 | 配置校验矩阵 + AddrInUse、协议极端字段往返、截断/超长帧拒绝、2000 + 500 次确定性 fuzz、非法 UDP 不扰动活连接、stream_id 0/u64::MAX/重复 id、读写 EOF 边界、1 MiB 大包、Endpoint close 幂等、StreamRecvBuffer 重叠插入模型 fuzz（2000 轮）+ quota/EOF 边界 |
 | `tests/blackbox_concurrency_test.rs` | 6 | 是 | 4 客户端 × 4 流 × 16 KiB 完整性、同 stream id 8 任务竞争仅 1 成功、4 个并发 flush、8 轮 connect/close、5% 丢包 3 流完整性、max_connections=1 拒绝新 CID 及关闭后路由回收 |
 | `tests/blackbox_rtt_test.rs` | 4 | 是 | 10/50/100/200/270/300/400/500/540/600/700ms RTT 延迟代理下的 3×1KB 回显与 128 KiB 单向传输延迟/完整性/重传检查；PMTU 预热后合并发送不超 `chunk_size + 35` 且探测仍可升级；200ms RTT 尾部丢包 Tail Loss Probe 早于完整 PTO 恢复 |
+| `tests/blackbox_dualstack_test.rs` | 8 | 是 | IPv4+IPv6 双栈同端口服务与 `local_addrs` 顺序；跨 socket 共享 `max_connections`；仅 IPv6 监听拒收 IPv4 且释放 IPv4 端口；非法监听地址 `InvalidInput`；IPv4-mapped `connect` 规范化与缺失地址族 `AddrNotAvailable`；跨地址族迁移更新 `peer_addr` 与 ingress socket；同 CID 双 socket 并发首包只建一个连接只 accept 一次；`close` 幂等与释放监听 socket |
 | `tests/repro_stream_quota_leak.rs` | 6 | 是 | Issue #1 回归：双向完成释放配额（双侧 FIN 顺序）、活跃流共存及超限不静默 ACK 重传恢复 |
 | `tests/repro_close_reason.rs` | 4 | 是 | Issue #2 回归：reason 边界 0 / 9195（送达）与 9196 / 65535 / 65536 / 70000（返回 `InvalidInput` 且保持连接可用） |
 | `tests/performance_stress_test.rs` | 1 | `#[ignore]` | 7 阶段 64B 回显阶梯压测：预热 10s → 基准 20s → 阶梯 4×15s（并发 4/16/64/128）→ 恢复 10s |
@@ -100,6 +101,7 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 | :--- | :--- | :--- | :--- | :--- |
 | [#1](https://github.com/cherish-ltt/spate/issues/1) | P1 | 双向完成的流不释放 `max_concurrent_streams` 配额，后续新流被静默丢弃 | `tests/repro_stream_quota_leak.rs`（6 个） | **已修复**：`cargo test --test repro_stream_quota_leak` 6/6 通过 |
 | [#2](https://github.com/cherish-ltt/spate/issues/2) | P3 | `Connection::close` 对超长 reason 返回 `Ok` 但 `ConnectionClose` 未送达对端 | `tests/repro_close_reason.rs`（4 个） | **已修复**：`cargo test --test repro_close_reason` 4/4 通过 |
+| [#7](https://github.com/cherish-ltt/spate/issues/7) | P2 | 单个 `Endpoint` 仅支持单个监听地址，双栈需拆分为多个端点 | `tests/blackbox_dualstack_test.rs`（8 个）+ 单元测试（监听地址校验、端口 0 协调/重试/回滚、`local_addrs` 与 IPv4-mapped 规范化） | **已实现**：单 `Endpoint` 支持 IPv4+IPv6 双栈统一监听，`IPV6_V6ONLY=1`，共享连接表/限额/accept，按 ingress socket 回包并支持跨族迁移；未发版，记录于 `docs/update/unreleased.md` |
 | [#8](https://github.com/cherish-ltt/spate/issues/8) | P1 | PMTU 探测目标被当作普通合并上限导致超 MTU 大包；默认初始 RTO 过保守；尾部丢包恢复慢；在途上限硬编码 | `tests/blackbox_rtt_test.rs`（PMTU 合并、Tail Loss Probe、11 档 RTT）+ `tests/blackbox_functional_test.rs`（`max_inflight_bytes`） | **已修复（Spate 侧）**：PMTU 探测与普通发送严格分离并指数退避；默认 `rto = 70ms`、PTO 计入 `ack_delay`、新增约 `2×RTT` 的 Tail Loss Probe；`max_inflight_bytes` 默认 `2 MiB` 可配置；`lynn_tcp#116` 下游逐帧 flush 不在本仓库修改 |
 
 ### 5.3 限时阶梯压测实测（dev profile，单轮 100.12s，0 错误）

@@ -11,7 +11,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time;
 
-use crate::endpoint::{EndpointConfig, PktBatch, drain_slab_burst, recv_datagram_into_slab};
+use crate::endpoint::{
+    EndpointConfig, InboundDatagram, PktBatch, drain_slab_burst, recv_datagram_into_slab,
+};
 use crate::protocol::{
     FRAME_TYPE_ACK, FRAME_TYPE_CONNECTION_CLOSE, FRAME_TYPE_STREAM, Frame, MAX_CLOSE_REASON_LEN,
     MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet, PacketHeader,
@@ -860,9 +862,13 @@ impl ConnectionActor {
         'drain: while handled < 128
             && let Some(batch) = pending.take().or_else(|| self.pkt_rx.try_recv().ok())
         {
-            for (addr, datagram) in batch {
+            for InboundDatagram { src_addr, socket, connected, datagram } in batch {
+                if !self.own_socket {
+                    self.socket = socket;
+                    self.is_connected = connected;
+                }
                 let (ooo, closed, valid) =
-                    self.handle_incoming_datagram(addr, datagram, &mut eof_streams, now).await;
+                    self.handle_incoming_datagram(src_addr, datagram, &mut eof_streams, now).await;
                 recv_pkts += u64::from(valid > 0);
                 recv_bytes += valid as u64;
                 saw_ooo |= ooo;
@@ -1019,15 +1025,22 @@ impl ConnectionActor {
 
     fn collect_own_batch(&mut self, src_addr: SocketAddr) -> PktBatch {
         let cid_bytes = self.cid.to_be_bytes();
+        let socket = self.socket.clone();
+        let connected = self.is_connected;
         let mut batch = Vec::new();
         drain_slab_burst(
-            &self.socket,
+            &socket,
             &mut self.recv_slab,
-            self.is_connected.then_some(self.peer_addr),
+            connected.then_some(self.peer_addr),
             src_addr,
             |addr, dg| {
                 if dg.len() >= PACKET_HEADER_LEN && dg[..8] == cid_bytes {
-                    batch.push((addr, dg));
+                    batch.push(InboundDatagram {
+                        src_addr: addr,
+                        socket: socket.clone(),
+                        connected,
+                        datagram: dg,
+                    });
                 }
             },
         );
@@ -2687,7 +2700,8 @@ mod tests {
             })),
             ..EndpointConfig::default()
         };
-        let conn = spawn_connection((42, peer_addr), (socket, pkt_rx), config, (false, false));
+        let conn =
+            spawn_connection((42, peer_addr), (socket.clone(), pkt_rx), config, (false, false));
         let mut stream = conn.open_stream(1).await.unwrap();
         stream.write_all(b"pto-data").await.unwrap();
         stream.finish().await.unwrap();
@@ -2704,7 +2718,15 @@ mod tests {
                         acked_pns: vec![pkt.header.pn],
                     }],
                 };
-                pkt_tx.send(vec![(peer_addr, encode_pkt(&ack))]).await.unwrap();
+                pkt_tx
+                    .send(vec![InboundDatagram {
+                        src_addr: peer_addr,
+                        socket: socket.clone(),
+                        connected: false,
+                        datagram: encode_pkt(&ack),
+                    }])
+                    .await
+                    .unwrap();
                 acked = true;
             }
             if acked && conn.stats().packets_retransmitted >= 1 {
@@ -2723,7 +2745,15 @@ mod tests {
                 data: Bytes::from_static(b"in"),
             }],
         };
-        pkt_tx.send(vec![(peer_addr, encode_pkt(&stream_pkt))]).await.unwrap();
+        pkt_tx
+            .send(vec![InboundDatagram {
+                src_addr: peer_addr,
+                socket: socket.clone(),
+                connected: false,
+                datagram: encode_pkt(&stream_pkt),
+            }])
+            .await
+            .unwrap();
         let ack = recv_packet(&peer).await;
         assert!(matches!(ack.frames[0], Frame::Ack { largest_acked: 200, .. }));
         drop(conn);

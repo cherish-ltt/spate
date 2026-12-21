@@ -2,7 +2,7 @@
 
 ## 1. `EndpointConfig` 参数说明
 
-`Endpoint::bind_with_config(addr, config)` 会在绑定端口前自动调用 `config.validate()` 检查参数合法性：
+`Endpoint::bind_with_config(addrs, config)` 会在绑定端口前自动调用 `config.validate()` 检查参数合法性：
 
 | 字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -24,7 +24,24 @@
 
 ### 客户端单播说明
 
-客户端单 `Endpoint` 首次 `connect()` 且无服务端入站时，会自动对底层 socket 执行 `connect()` 加速单播收发；若需连接多个不同服务端地址，请为不同服务端创建独立 `Endpoint`。
+客户端单 `Endpoint` 首次 `connect()` 且无服务端入站时，会自动对目标地址族对应的监听 socket 执行 `connect()` 加速单播收发；`connected_peer` 与“是否已有入站”状态按监听 socket 独立维护，连接路由表仍全局共享。单个客户端 `Endpoint` 仍不承诺同时连接多个不同对端；若需连接多个不同服务端地址，请为不同服务端创建独立 `Endpoint`。
+
+### 双栈监听（IPv4 + IPv6）
+
+- **绑定方式**：`Endpoint::bind` / `bind_with_config` 同时接受单个地址与地址集合（如 `"127.0.0.1:0"`、`["127.0.0.1:0", "[::1]:0"]`、切片或 `Vec`）。每个地址族最多 1 个地址，地址总数至少为 1；空列表、同族超过 1 个（含重复）、非 `ip:port` 字面量（域名不做解析）、IPv4-mapped IPv6 监听地址（如 `[::ffff:0.0.0.0]:port`）均返回 `InvalidInput`。保留 `SocketAddrV6` 的 `scope_id`。
+- **`IPV6_V6ONLY` 行为**：所有 IPv6 监听 socket 在 `bind` 前显式设置 `IPV6_V6ONLY=1`，不依赖平台默认值。仅监听 `[::]:port` 时也只服务 IPv6，不接收 IPv4 流量；需要同时服务 IPv4 时必须显式提供 IPv4 监听地址。两族监听同一端口时各自只接收对应地址族，避免 IPv4-mapped 报文重复接收。
+- **端口 0 协调**：
+  - 双栈且两族端口均为 `0`：IPv4 先绑定并由系统分配端口，IPv6 使用同一端口；若 IPv6 返回 `AddrInUse`，关闭已绑定 socket 并换新系统端口重试，最多尝试 5 次（含首次）；达到上限返回最后一次 `AddrInUse` 且无残留监听；其他错误不重试。
+  - 仅一族端口为 `0`：先绑定显式端口一族，另一族使用同一端口；失败直接回滚不重试。
+  - 两族均显式指定端口：按指定值绑定，允许相同或不同；失败直接回滚不重试。
+  - 单地址端口 `0` 由系统分配。
+- **统一服务语义**：所有监听地址共用同一个连接表、`CID` 路由、`accept` 队列、`EndpointConfig`、`max_connections`、`max_concurrent_streams` 与统计；路由键仅为 `CID`，不包含本地监听地址或地址族。同一 `CID` 从任意监听 socket（含跨 IPv4/IPv6）并发首次到达也只创建一个连接、只投递一次 `accept`。不额外承诺跨 socket 的全局到达顺序。
+- **收发与迁移**：连接记录最近一次收包使用的 ingress socket，回包通过该 socket 发出；允许跨监听地址（含 IPv4/IPv6 之间）迁移，收到合法迁移报文后同步更新 `peer_addr` 与 ingress socket。沿用“最后到达的合法报文来源地址生效”的迁移语义，不新增地址验证或加密。`Connection::migrate` / `migrate_socket` 行为不变（使用连接自有 socket，不要求属于监听地址集合）。
+- **地址查询**：`local_addr()` 保持返回单个地址：有 IPv4 返回 IPv4，否则返回 IPv6；新增 `local_addrs() -> io::Result<Vec<SocketAddr>>` 返回全部实际监听地址，固定 IPv4 在前、IPv6 在后（端口为 `0` 时返回系统分配后的端口）；`Debug` 输出全部监听地址。
+- **客户端 `connect`**：从监听地址集合中选择与目标地址族匹配的本地 socket；不存在匹配地址族时返回 `AddrNotAvailable` 并说明缺少的地址族监听。目标为 IPv4-mapped IPv6（如 `::ffff:192.0.2.1`）时自动规范化为对应 IPv4 地址，按 IPv4 选择本地 socket，`peer_addr()` 返回规范化后的 IPv4 地址。
+- **关闭与释放**：`Endpoint::close` 关闭全部监听 socket 接收与 demux 任务且保持幂等，关闭后 `connect` 返回 `BrokenPipe`；`Drop` 释放全部监听 socket。绑定失败时关闭已绑定 socket 并保留原始 `io::ErrorKind`，不降级为单栈运行。
+- **兼容性变化**：旧调用传入域名（如 `"localhost:0"`）现在会被拒绝并返回 `InvalidInput`；`connect` 的 IPv4-mapped 目标会被规范化为 IPv4 地址。
+- **限制**：不承诺同一地址族监听多个地址、每监听地址独立配置/路由/限额；不引入 `SO_REUSEPORT`、每监听地址独立统计或回调；不修改线协议，保持与旧版本对端互通。
 
 ## 2. 安全防护与资源回收
 

@@ -17,6 +17,8 @@ categories = ["network-programming", "asynchronous"]
 bytes = "1.12.2"
 # 异步运行时与网络 I/O
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+# 绑定前设置 IPv6 socket 选项（IPV6_V6ONLY）
+socket2 = "0.6.6"
 
 # 开发依赖
 [dev-dependencies]

@@ -123,7 +123,7 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 | :--- | :--- | :--- | :--- | :--- |
 | [#1](https://github.com/cherish-ltt/spate/issues/1) | P1 | 双向完成的流不释放 `max_concurrent_streams` 配额，后续新流被静默丢弃 | `tests/repro_stream_quota_leak.rs`（6 个） | **已修复**：`cargo test --test repro_stream_quota_leak` 6/6 通过 |
 | [#2](https://github.com/cherish-ltt/spate/issues/2) | P3 | `Connection::close` 对超长 reason 返回 `Ok` 但 `ConnectionClose` 未送达对端 | `tests/repro_close_reason.rs`（4 个） | **已修复**：`cargo test --test repro_close_reason` 4/4 通过 |
-| [#7](https://github.com/cherish-ltt/spate/issues/7) | P2 | 单个 `Endpoint` 仅支持单个监听地址，双栈需拆分为多个端点 | `tests/blackbox_dualstack_test.rs`（14 个）+ 单元测试（监听地址校验、端口 0 协调/重试/回滚、`local_addrs` 与 IPv4-mapped 规范化） | **已实现**：单 `Endpoint` 支持 IPv4+IPv6 双栈统一监听，`IPV6_V6ONLY=1`，共享连接表/限额/accept，按 ingress socket 回包并支持跨族迁移；未发版，记录于 `docs/update/unreleased.md` |
+| [#7](https://github.com/cherish-ltt/spate/issues/7) | P2 | 单个 `Endpoint` 仅支持单个监听地址，双栈需拆分为多个端点 | `tests/blackbox_dualstack_test.rs`（14 个）+ 单元测试（监听地址校验、端口 0 协调/重试/回滚、`local_addrs` 与 IPv4-mapped 规范化） | **已实现**：单 `Endpoint` 支持 IPv4+IPv6 双栈统一监听，`IPV6_V6ONLY=1`，共享连接表/限额/accept，按 ingress socket 回包并支持跨族迁移；已随 `v0.2.2026122206` 发布 |
 | [#8](https://github.com/cherish-ltt/spate/issues/8) | P1 | PMTU 探测目标被当作普通合并上限导致超 MTU 大包；默认初始 RTO 过保守；尾部丢包恢复慢；在途上限硬编码 | `tests/blackbox_rtt_test.rs`（PMTU 合并、Tail Loss Probe、11 档 RTT）+ `tests/blackbox_brutal_test.rs`（PMTU 黑洞回退、配置 RTO、连续 TLP、延迟 ACK 旧 PN、极小在途上限）+ `tests/blackbox_functional_test.rs`（`max_inflight_bytes`） | **已修复（Spate 侧）**：PMTU 探测与普通发送严格分离并指数退避；默认 `rto = 70ms`、PTO 计入 `ack_delay`、新增约 `2×RTT` 的 Tail Loss Probe；`max_inflight_bytes` 默认 `2 MiB` 可配置；`lynn_tcp#116` 下游逐帧 flush 不在本仓库修改 |
 | [#11](https://github.com/cherish-ltt/spate/issues/11) | P2 | 双栈连接收到来自另一地址族监听 socket 的非法报文时，在校验前切换 ingress socket，导致后续合法回包超时 | `tests/repro_ingress_socket_hijack.rs`（1 个） | **已修复**：仅在报文通过快速路径结构检查或 `Packet::validate_bytes` 校验后切换 ingress socket，`cargo test --test repro_ingress_socket_hijack` 1/1 通过 |
 
@@ -268,7 +268,7 @@ RTT 黑盒测试 `tests/blackbox_rtt_test.rs` 5/5 通过，所有延迟上限、
 - 当前默认套件：**153 passed, 1 ignored**（63 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 3 doctest）；`tests/blackbox_rtt_test.rs` 5/5 通过，延迟上限、完整性、重传阈值保持不变；`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 行覆盖率 **97.26%**。
 - 新增 `tests/blackbox_budget_brutal_test.rs` 5 个动态预算暴力测试与 `boundary_dynamic_budget_exact_thresholds` 精确阈值测试，覆盖多连接/多流共享池份额重平衡、阻塞写入关闭唤醒、未知 CID 纯 ACK 过滤、连接 abort/drop 释放共享份额与配置边界；连续 10 轮运行 5/5 通过，全量套件通过。
 
-### 6.3.4 预算调度修复与热路径零分配优化（未发布，opt 分支）
+### 6.3.4 预算调度修复与热路径零分配优化（已发布 `v0.2.2026122206`，opt 分支）
 
 测试环境：Apple M1 Pro（8 逻辑核，16 GiB）、macOS 27.2（arm64）、release profile、本地回环；同机系统负载较高（后台 load average 约 6–10），对比均在同一时段使用同一测量工具（`/tmp/spate-bench`，50 MiB 单流 / 10 MiB 丢包 / 128 KiB RTT bulk；配置与默认值完全一致，未调整任何窗口、缓冲区、并发或超时参数）。
 
@@ -330,7 +330,7 @@ RTT 黑盒测试 `tests/blackbox_rtt_test.rs` 5/5 通过，所有延迟上限、
 
 > 说明：Criterion 的 `change` 对比为仓库 `target/criterion` 中上次保存的 `main` 基线；`spate_loss_throughput` 与 `spate_rtt_throughput` 为优化前已存在的基准场景，场景枚举与测试计数未变。
 
-### 6.3.5 高 RTT 首轮 PTO 抑制与热路径零分配优化（未发布，opt/ack-hotpath）
+### 6.3.5 高 RTT 首轮 PTO 抑制与热路径零分配优化（已发布 `v0.2.2026122206`，opt/ack-hotpath）
 
 测试环境：Apple M1 Pro（8 逻辑核，16 GiB）、macOS 27.2（arm64）；release bench profile 与 dev profile 均为同机同配置（未修改任何默认窗口、缓冲、并发或超时参数），背景负载较高（load average 约 4–6）。基线为 `main` 的 `a9bef10`，优化分支 `opt/ack-hotpath` 包含提交 `458cc26`、`c5ee813`、`8da8b88`、`103fe53`。
 

@@ -50,7 +50,7 @@ cargo bench --bench spate_bench
 
 ```toml
 [dependencies]
-spate-udp = "0.1"
+spate-udp = "0.2"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -88,19 +88,19 @@ async fn main() -> std::io::Result<()> {
 
 ## 性能概览（10–700ms RTT 延迟代理实测，Apple M1 Pro macOS）
 
-性能验收与后续更新以带 RTT 的实测结果为主。以下为 `docs/benchmarks.md` 第 6.3.3 节的 release 基准实测（默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD、`64/128` 窗口、`global_buffer_bytes = 1 GiB` 按 `50%` 拆分为发送/接收池并按活跃连接数动态均分、每连接上限 `4 MiB`、保底 `64 KiB`；每档 10 samples，本地 UDP 延迟代理按 `RTT / 2` 双向注入）：
+性能验收与后续更新以带 RTT 的实测结果为主。以下为 `docs/benchmarks.md` 第 6.3.5 节的 release 基准实测（默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD、`64/128` 窗口、`global_buffer_bytes = 1 GiB` 按 `50%` 拆分为发送/接收池并按活跃连接数动态均分、每连接上限 `4 MiB`、保底 `64 KiB`；每档 10 samples，本地 UDP 延迟代理按 `RTT / 2` 双向注入）：
 
 | RTT | `spate_rtt_latency` 中位耗时（3×1KB 回显） | `spate_rtt_throughput` 中位耗时（128 KiB 单向） | `spate_rtt_throughput` 吞吐 |
 | ---: | ---: | ---: | ---: |
-| 10ms | 18.37 ms | 40.49 ms | 3.09 MiB/s |
-| 50ms | 61.46 ms | 142.93 ms | 895.6 KiB/s |
-| 100ms | 107.05 ms | 269.45 ms | 475.0 KiB/s |
-| 200ms | 206.38 ms | 449.43 ms | 284.8 KiB/s |
-| 300ms | 308.64 ms | 668.17 ms | 191.6 KiB/s |
-| 400ms | 406.13 ms | 860.65 ms | 148.7 KiB/s |
-| 500ms | 505.67 ms | 1.1172 s | 114.6 KiB/s |
-| 600ms | 608.17 ms | 1.3399 s | 95.5 KiB/s |
-| 700ms | 707.35 ms | 1.5640 s | 81.8 KiB/s |
+| 10ms | 18.48 ms | 42.50 ms | 2.94 MiB/s |
+| 50ms | 60.35 ms | 153.24 ms | 835.3 KiB/s |
+| 100ms | 107.53 ms | 271.96 ms | 470.6 KiB/s |
+| 200ms | 208.53 ms | 519.48 ms | 246.4 KiB/s |
+| 300ms | 307.20 ms | 712.03 ms | 179.8 KiB/s |
+| 400ms | 410.75 ms | 1.0241 s | 125.0 KiB/s |
+| 500ms | 509.41 ms | 1.2201 s | 104.9 KiB/s |
+| 600ms | 607.65 ms | 1.4623 s | 87.5 KiB/s |
+| 700ms | 709.21 ms | 1.4872 s | 86.1 KiB/s |
 
 > 注：RTT 基准每次迭代包含本地端点创建/关闭与 PMTU 状态推进，不等同于真实公网表现；高 RTT 吞吐档受本地调度与初始重传随机性影响，单次运行间波动可达 10–30%，同状态 A/B 对比见 `docs/benchmarks.md` 第 6.3.3 节。完整方法、10–700ms 黑盒测试延迟与重传数据见 [docs/benchmarks.md](docs/benchmarks.md)。
 
@@ -134,6 +134,7 @@ async fn main() -> std::io::Result<()> {
 <summary>版本更新日志</summary>
 
 - [docs/update/unreleased.md](docs/update/unreleased.md) — 未发布改动记录
+- [docs/update/v0.2.2026122206.md](docs/update/v0.2.2026122206.md) — 版本更新日志与发版说明（`v0.2.2026122206`）
 - [docs/update/v0.1.2026122109.md](docs/update/v0.1.2026122109.md) — 版本更新日志与发版说明（`v0.1.2026122109`）
 - [docs/update/v0.1.2026122000.md](docs/update/v0.1.2026122000.md) — 版本更新日志与发版说明（`v0.1.2026122000`）
 - [docs/update/v0.1.2026121818.md](docs/update/v0.1.2026121818.md) — 版本更新日志与发版说明（`v0.1.2026121818`）

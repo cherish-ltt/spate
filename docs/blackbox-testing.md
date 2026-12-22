@@ -1,4 +1,4 @@
-# 黑盒测试报告（`spate-udp` v0.1.2026122109 基线 + 未发布 issue #14/#15/#19 流控与动态预算）
+# 黑盒测试报告（`spate-udp` v0.2.2026122206 流控与动态预算）
 
 本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次将 `tests/blackbox_flow_control_test.rs` 扩展至 12 个流控/资源上限测试（新增全局发送池/接收池多连接共享与空闲唤醒、发送降级不丢数据、接收池共享与空闲唤醒），并同步适配单流动态升降级、配置校验与接收窗口场景；新增 `tests/blackbox_budget_brutal_test.rs` 5 个动态预算暴力测试与 1 个动态预算精确阈值边界测试。
 
@@ -6,14 +6,14 @@
 
 | 项目 | 值 |
 | :--- | :--- |
-| 被测版本 | `spate-udp` `0.1.2026122109` |
+| 被测版本 | `spate-udp` `0.2.2026122206` |
 | 基线 Commit | `24865e5d88ae09b3a5c5900b5c8ff7e76a8929d8`（`main`） |
 | 测试环境 | Apple M1 Pro（8 逻辑核，16 GiB），macOS 27.2.1（26B131，arm64） |
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`EndpointStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **153/153 通过**（`1 ignored`）；黑盒 72/72 通过（含边界 12/12、流控 12/12、带 RTT 5/5、双栈 14/14、暴力 6/6、动态预算暴力 5/5）；Issue #1/#2/#11 回归 11/11 通过；限时压测 1/1 通过（历史实测，0 错误） |
-| 覆盖率 | `cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过：行覆盖率 **97.26%**（`budget.rs` 100%、`connection.rs` 98.04%、`stream.rs` 96.36%、`protocol.rs` 99.71%、`endpoint.rs` 94.46%） |
+| 结果 | 默认套件 **154/154 通过**（`1 ignored`）；黑盒 72/72 通过（含边界 12/12、流控 12/12、带 RTT 5/5、双栈 14/14、暴力 6/6、动态预算暴力 5/5）；Issue #1/#2/#11 回归 11/11 通过；限时压测 1/1 通过（历史实测，0 错误） |
+| 覆盖率 | `cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过：行覆盖率 **97.65%**（`connection.rs` 98.23%、`endpoint.rs` 95.82%、`stream.rs` 96.79%、`protocol.rs` 99.71%、`budget.rs` 92.86%） |
 
 ## 2. 新增测试文件与运行命令
 
@@ -35,7 +35,7 @@
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：63 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 3 doctest = 153 通过
+# 默认套件：64 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 3 doctest = 154 通过
 cargo test --workspace --all-features
 
 # 新增黑盒测试

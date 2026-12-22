@@ -40,6 +40,20 @@ const PMTU_MAX_PROBE_ATTEMPTS: u8 = 8;
 const PMTU_PROBE_BACKOFF_MAX_SHIFT: u32 = 4;
 
 fn insert_sorted(values: &mut Vec<u64>, value: u64) {
+    if values.last().is_none_or(|&last| last < value) {
+        values.push(value);
+        return;
+    }
+    if let Err(pos) = values.binary_search(&value) {
+        values.insert(pos, value);
+    }
+}
+
+fn insert_sorted_deque(values: &mut VecDeque<u64>, value: u64) {
+    if values.back().is_none_or(|&last| last < value) {
+        values.push_back(value);
+        return;
+    }
     if let Err(pos) = values.binary_search(&value) {
         values.insert(pos, value);
     }
@@ -135,7 +149,7 @@ pub struct ReliabilityState {
     next_pn: u64,
     pub inflight_packets: BTreeMap<u64, (Instant, Vec<Frame>)>,
     pending_acks: Vec<u64>,
-    received_recent: Vec<u64>,
+    received_recent: VecDeque<u64>,
     largest_received_pn: u64,
     largest_acked_pn: u64,
     recovery_end_pn: u64,
@@ -236,10 +250,10 @@ impl ReliabilityState {
             if self.largest_received_pn == 0 { pn > 1 } else { pn != self.largest_received_pn + 1 };
         self.largest_received_pn = self.largest_received_pn.max(pn);
         insert_sorted(&mut self.pending_acks, pn);
-        insert_sorted(&mut self.received_recent, pn);
+        insert_sorted_deque(&mut self.received_recent, pn);
         let cutoff = self.largest_received_pn.saturating_sub(127);
-        while self.received_recent.first().is_some_and(|&old| old < cutoff) {
-            self.received_recent.remove(0);
+        while self.received_recent.front().is_some_and(|&old| old < cutoff) {
+            self.received_recent.pop_front();
         }
         ooo
     }
@@ -278,26 +292,44 @@ impl ReliabilityState {
         if max_pns == 0 || self.pending_acks.is_empty() {
             return None;
         }
+        out.resize(max_pns.min(MAX_ACK_PNS_PER_FRAME), 0);
+        let (largest, count) = self.take_ack_pns_slice(max_pns, redundant, out)?;
+        out.truncate(count);
+        Some(largest)
+    }
+
+    pub(crate) fn take_ack_pns_slice(
+        &mut self,
+        max_pns: usize,
+        redundant: bool,
+        out: &mut [u64],
+    ) -> Option<(u64, usize)> {
+        if max_pns == 0 || self.pending_acks.is_empty() || out.is_empty() {
+            return None;
+        }
         let largest = self.largest_received_pn;
-        for _ in 0..max_pns.min(self.pending_acks.len()) {
+        let mut count = 0;
+        for _ in 0..max_pns.min(self.pending_acks.len()).min(out.len()) {
             if let Some(pn) = self.pending_acks.pop() {
-                out.push(pn);
+                out[count] = pn;
+                count += 1;
             }
         }
-        out.reverse();
-        if redundant && out.len() < max_pns.min(16) && self.pending_acks.is_empty() {
-            let limit = max_pns.min(16);
+        out[..count].reverse();
+        if redundant && count < max_pns.min(16) && self.pending_acks.is_empty() {
+            let limit = max_pns.min(16).min(out.len());
             for &pn in self.received_recent.iter().rev() {
-                if out.len() >= limit {
+                if count >= limit {
                     break;
                 }
-                if !out.contains(&pn) {
-                    out.push(pn);
+                if !out[..count].contains(&pn) {
+                    out[count] = pn;
+                    count += 1;
                 }
             }
-            out.sort_unstable();
+            out[..count].sort_unstable();
         }
-        Some(largest)
+        Some((largest, count))
     }
 
     fn take_ack_frame_inner(&mut self, max_pns: usize, redundant: bool) -> Option<Frame> {
@@ -973,7 +1005,6 @@ pub(crate) fn spawn_connection(
         streams: FxHashMap::default(),
         closed_streams: FxHashSet::default(),
         send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
-        ack_scratch: Vec::with_capacity(MAX_ACK_PNS_PER_FRAME),
         defer_send_metrics: false,
         pending_sent_pkts: 0,
         pending_sent_bytes: 0,
@@ -1077,7 +1108,6 @@ struct ConnectionActor {
     streams: FxHashMap<u64, StreamState>,
     closed_streams: FxHashSet<u64>,
     send_buf: BytesMut,
-    ack_scratch: Vec<u64>,
     defer_send_metrics: bool,
     pending_sent_pkts: u64,
     pending_sent_bytes: u64,
@@ -2514,31 +2544,31 @@ impl ConnectionActor {
     }
 
     async fn flush_pending_acks(&mut self, now: Instant) {
-        let mut scratch = std::mem::take(&mut self.ack_scratch);
-        while let Some(largest_acked) =
-            self.reliability.take_ack_pns(MAX_ACK_PNS_PER_FRAME, true, &mut scratch)
+        let mut scratch = [0u64; MAX_ACK_PNS_PER_FRAME];
+        while let Some((largest_acked, count)) =
+            self.reliability.take_ack_pns_slice(MAX_ACK_PNS_PER_FRAME, true, &mut scratch)
         {
+            let acked_pns = &scratch[..count];
             if self.config.outbound_filter.is_some() {
-                let frame = Frame::Ack { largest_acked, acked_pns: scratch.clone() };
+                let frame = Frame::Ack { largest_acked, acked_pns: acked_pns.to_vec() };
                 let mut frames = self.reliability.frame_vec();
                 frames.push(frame);
                 self.emit_packet(frames, now).await;
             } else {
                 let pn = self.reliability.alloc_pn();
                 self.send_buf.clear();
-                self.send_buf.reserve(PACKET_HEADER_LEN + 11 + scratch.len() * 8);
+                self.send_buf.reserve(PACKET_HEADER_LEN + 11 + acked_pns.len() * 8);
                 self.send_buf.put_u64(self.cid);
                 self.send_buf.put_u64(pn);
                 self.send_buf.put_u8(FRAME_TYPE_ACK);
                 self.send_buf.put_u64(largest_acked);
-                self.send_buf.put_u16(scratch.len() as u16);
-                for &acked in &scratch {
+                self.send_buf.put_u16(acked_pns.len() as u16);
+                for &acked in acked_pns {
                     self.send_buf.put_u64(acked);
                 }
                 self.send_buf_wire(now).await;
             }
         }
-        self.ack_scratch = scratch;
     }
 
     async fn send_raw_packet(&mut self, pkt: &Packet, now: Instant) {
@@ -2893,7 +2923,6 @@ mod tests {
             streams: FxHashMap::default(),
             closed_streams: FxHashSet::default(),
             send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
-            ack_scratch: Vec::with_capacity(MAX_ACK_PNS_PER_FRAME),
             defer_send_metrics: false,
             pending_sent_pkts: 0,
             pending_sent_bytes: 0,

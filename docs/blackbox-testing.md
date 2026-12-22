@@ -12,8 +12,8 @@
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`EndpointStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **154/154 通过**（`1 ignored`）；黑盒 72/72 通过（含边界 12/12、流控 12/12、带 RTT 5/5、双栈 14/14、暴力 6/6、动态预算暴力 5/5）；Issue #1/#2/#11 回归 11/11 通过；限时压测 1/1 通过（历史实测，0 错误） |
-| 覆盖率 | `cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过：行覆盖率 **97.65%**（`connection.rs` 98.23%、`endpoint.rs` 95.82%、`stream.rs` 96.79%、`protocol.rs` 99.71%、`budget.rs` 92.86%） |
+| 结果 | 默认套件 **156/156 通过**（`1 ignored`）；黑盒 72/72 通过（含边界 12/12、流控 12/12、带 RTT 5/5、双栈 14/14、暴力 6/6、动态预算暴力 5/5）；Issue #1/#2/#11/#23 回归 13/13 通过；限时压测 1/1 通过（历史实测，0 错误） |
+| 覆盖率 | `cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过：行覆盖率 **97.66%**（`connection.rs` 98.24%、`endpoint.rs` 95.85%、`stream.rs` 96.79%、`protocol.rs` 99.71%、`budget.rs` 92.86%） |
 
 ## 2. 新增测试文件与运行命令
 
@@ -32,10 +32,11 @@
 | [`tests/repro_stream_quota_leak.rs`](../tests/repro_stream_quota_leak.rs) | 6 | 是 | 缺陷 #1 回归测试（双向 FIN 释放配额、双顺序与超限抑制静默 ACK） |
 | [`tests/repro_close_reason.rs`](../tests/repro_close_reason.rs) | 4 | 是 | 缺陷 #2 回归测试（0/9195 送达；9196/65535/65536/70000 返回 `InvalidInput`） |
 | [`tests/repro_ingress_socket_hijack.rs`](../tests/repro_ingress_socket_hijack.rs) | 1 | 是 | 缺陷 #11 回归：跨地址族非法报文不得劫持 ingress socket，后续合法回包正常送达 |
+| [`tests/repro_recv_error_termination.rs`](../tests/repro_recv_error_termination.rs) | 2 | 是 | 缺陷 #23 回归：服务端 endpoint drop 后周期写入连接在 `idle_timeout` 内关闭并通知读端；静默对端下重传不刷新 `last_activity`，`idle_timeout` 仍触发关闭 |
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：64 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 3 doctest = 154 通过
+# 默认套件：64 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 2 #23 回归 + 3 doctest = 156 通过
 cargo test --workspace --all-features
 
 # 新增黑盒测试
@@ -57,6 +58,9 @@ cargo test --test repro_close_reason
 
 # Issue #11 双栈跨族非法报文回归测试（已默认启用）
 cargo test --test repro_ingress_socket_hijack -- --nocapture --test-threads=1
+
+# Issue #23 接收任务退出终止传播与重传不刷新空闲计时回归测试（已默认启用）
+cargo test --test repro_recv_error_termination -- --nocapture
 
 # 限时阶梯压测（约 100s，硬超时 120s）
 cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1
@@ -82,7 +86,7 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 流控与资源上限 | 12/12 | 真实慢消费者跨主机场景 | PASS |
 | 近期可靠性暴力场景 | 6/6 | 真实公网路径丢包/乱序 | PASS |
 | 动态预算暴力场景 | 5/5 | 真实跨主机并发连接 | PASS |
-| 缺陷回归（已修复） | 11/11（Issue #1 6 + #2 4 + #11 1） | — | PASS |
+| 缺陷回归（已修复） | 13/13（Issue #1 6 + #2 4 + #11 1 + #23 2） | — | PASS |
 | 性能及限时压力 | 1/1（7 阶段，100.12s，历史实测） | 多连接、跨主机 | PASS |
 
 ### 3.2 按功能领域
@@ -91,8 +95,8 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | :--- | :--- | :--- | :--- |
 | Endpoint 与配置校验 | 默认/自定义配置绑定、`local_addr`、`validate` 非法组合矩阵、`AddrInUse`、Endpoint close 幂等并拒绝新工作、双栈监听地址校验/通配/显式端口冲突回滚/反向入参顺序 | 同族多监听地址（设计不支持） | PASS |
 | 双栈监听与跨族路由 | 双栈同端口与通配服务、`local_addrs` 顺序、跨 socket 共享 `max_connections` 与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、IPv4-mapped 规范化与 `AddrNotAvailable`、同 CID 双 socket/16 原始 socket 并发只 accept 一次、跨族 ping-pong 迁移、并发 close/循环重绑/Drop 释放、非法跨族报文不劫持 ingress socket（#11 已修复） | 同族多监听地址（设计不支持） | PASS |
-| 连接建立与状态 | `connect`/`accept`、`Connection::clone` 共享状态、`is_closed`、close 通知并阻断后续操作、重复 connect/close 循环、`max_connections` 上限与关闭后回收 | — | PASS |
-| 空闲超时 | `idle_timeout` 超时关闭、`idle_timeout: None` 保持连接可用 | 超时与迁移组合 | PASS |
+| 连接建立与状态 | `connect`/`accept`、`Connection::clone` 共享状态、`is_closed`、close 通知并阻断后续操作、重复 connect/close 循环、`max_connections` 上限与关闭后回收、接收任务致命错误终止全部路由/连接并通知读端（#23 已修复） | — | PASS |
+| 空闲超时 | `idle_timeout` 超时关闭、`idle_timeout: None` 保持连接可用、对端 endpoint drop 后周期写入连接在 `idle_timeout` 内关闭、静默对端下重传不刷新空闲计时（#23 已修复） | 超时与迁移组合 | PASS |
 | 流生命周期 | `open_stream`/`accept_stream`、服务端发起流、双向半关闭、极端/重复 `stream_id`、同 id 竞争仅 1 成功、完成后配额回收与超限抑制 ACK（#1 已修复） | — | PASS |
 | 流数据传输与流控 | `max_chunk_size` 1/64/1337/9181 + `initial_cwnd=1`、1 MiB 大包、读写 EOF 边界、backpressure；服务端不读时内存有界、丢弃流释放额度、多流独立阻塞、连接级总窗口、发送缓冲预算、单流与多流动态升降级、全局发送/接收池多连接共享与空闲唤醒、发送份额下调不丢数据、配置校验、accept 队列上限、多连接/多流共享池份额重平衡、阻塞写入关闭唤醒、未知 CID 纯 ACK 过滤、Drop 释放共享份额（#14/#15/#19） | 真实跨主机慢消费者 | PASS |
 | 多路复用 | 4 客户端 × 4 流 × 16 KiB 完整性、无队头阻塞、5% 丢包 3 流完整性 | — | PASS |
@@ -111,6 +115,7 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - 超过 100s 的长时间稳定性、超过 128 并发流/单连接的规模压力。
 - `Connection::migrate_socket` 直接调用（`migrate()` 与既有 e2e 迁移已覆盖）。
 - 缺陷 #11 已修复并纳入默认回归套件，未覆盖真实网络下的跨族异常报文组合。
+- 缺陷 #23 已修复并纳入默认回归套件，仅在 macOS 本地回环验证 `ECONNREFUSED` 接收错误，未覆盖 Linux/Windows 的 UDP 错误上报差异与真实公网路径。
 - 覆盖率引导的模糊测试（仅确定性随机用例）。
 
 ## 4. 已确认缺陷
@@ -151,6 +156,18 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - **根因（代码证据）**：`DemuxRouter::dispatch` 对已存在 CID 路由直接投递；`ConnectionActor::handle_pkt_batch` 在 `handle_incoming_datagram` 校验合法性之前就执行 `self.socket = socket; self.is_connected = connected;`，校验失败后 ingress socket 已变为另一协议族，后续 `send_to(self.peer_addr)` 跨族发送失败。
 - **修复**：新增 `ConnectionActor::apply_ingress`，仅在报文通过快速路径结构检查或 `Packet::validate_bytes` 校验后更新 `socket` 与 `is_connected`；非法报文直接返回，不修改 ingress socket、`peer_addr` 或迁移状态。
 - **状态**：已修复，回归测试默认运行并通过。
+
+### 缺陷 #23：接收任务错误退出不终止连接且重传刷新空闲计时（已修复）
+
+- **类型 / 优先级**：Bug / P1
+- **Issue**：https://github.com/cherish-ltt/spate/issues/23
+- **回归**：`tests/repro_recv_error_termination.rs` 的 2 个测试（默认执行，2/2 通过）
+  - `peer_endpoint_drop_closes_connected_client_with_periodic_writes`
+  - `retransmissions_do_not_refresh_idle_timeout_for_silent_peer`
+- **原现象**：服务端 `Endpoint` 被 drop 后，connected client 若保持周期写入，`Connection::is_closed()` 长期为 `false`，`packets_received` 停止增长而 `packets_sent` 因重传持续增长，`idle_timeout` 永不触发，读端也收不到 EOF/错误；无写入时 `idle_timeout` 仍可正常关闭。
+- **根因**：`run_socket_recv` 在 `ECONNREFUSED` 等接收错误时直接退出，`run_demux` 仅停止读包并继续持有 `routes`，既有连接 actor 的 `pkt_rx` 不关闭；同时 `send_buf_wire` 在每次成功发送后刷新 `last_activity`，重传（及 ACK/流控探测）持续重置空闲计时。
+- **修复**：接收任务在致命错误时向 demux 发送 `RecvMsg::Fatal`，`run_demux` 退出并释放全部路由，连接 actor 在 `pkt_rx` 关闭时调用 `terminate_actor()` 并退出，读端得到 EOF/错误；发送路径区分是否刷新活动，仅新应用/控制数据与入站报文刷新 `last_activity`，重传、纯 ACK 与流控探测不再刷新空闲计时。
+- **状态**：已修复，回归测试默认运行并通过（修复前两用例均失败，修复后 2/2 通过）。
 
 ## 5. 限时阶梯压力测试
 
@@ -193,4 +210,4 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - 压测为 dev profile（opt-level 1）单轮观测，不能代表 release 构建或生产网络性能。
 - 未覆盖长时间稳定性（>100s）、大规模连接/流、非 macOS 平台、同族多监听地址（设计不支持）与真实 MTU 探测路径。
 - 带 RTT 黑盒测试通过本地 UDP 延迟代理注入 10–700ms RTT（单向延迟 `RTT / 2`），不等同于真实公网链路；默认 `rto = 70ms` 采用流量换恢复速度的性能优先取向，高 RTT 档出现初始重传属预期（见 [issue #8](https://github.com/cherish-ltt/spate/issues/8)）。
-- 已报告的缺陷 #1、#2 与 #11 均已修复，对应回归测试已移除 `#[ignore]` 并纳入默认测试套件。
+- 已报告的缺陷 #1、#2、#11 与 #23 均已修复，对应回归测试已移除 `#[ignore]` 并纳入默认测试套件。

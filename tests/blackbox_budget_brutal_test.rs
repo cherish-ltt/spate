@@ -181,10 +181,17 @@ impl PeerState {
             .collect();
         streams.sort();
         let pending_stream: usize = self.pending_stream.values().map(Vec::len).sum();
+        let mut pending_keys: Vec<String> = self
+            .pending_stream
+            .iter()
+            .map(|(&(cid, stream_id), pns)| format!("{cid:#x}/{stream_id}:{}", pns.len()))
+            .collect();
+        pending_keys.sort();
         format!(
-            "streams=[{}] pending_control={} pending_stream={pending_stream} auto_ack={:?}",
+            "streams=[{}] pending_control={} pending_stream={pending_stream} pending=[{}] auto_ack={:?}",
             streams.join(", "),
             self.pending_control.values().map(Vec::len).sum::<usize>(),
+            pending_keys.join(", "),
             self.auto_ack
         )
     }
@@ -327,6 +334,43 @@ impl RawBudgetPeer {
         if res.is_err() {
             let st = self.state.lock().expect("peer state");
             panic!("timed out waiting for {what}: {}", st.summary());
+        }
+    }
+
+    async fn wait_state_conn(
+        &self,
+        conn: &Connection,
+        mut cond: impl FnMut(&PeerState) -> bool,
+        what: &str,
+    ) {
+        let res = timeout(Duration::from_secs(10), async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let ready = {
+                    let st = self.state.lock().expect("peer state");
+                    cond(&st)
+                };
+                if ready {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+        if res.is_err() {
+            let st = self.state.lock().expect("peer state");
+            let stats = conn.stats();
+            panic!(
+                "timed out waiting for {what}: send_buffered={} pkts_sent={} pkts_recv={} retx={} cwnd={} {}",
+                stats.send_buffered_bytes,
+                stats.packets_sent,
+                stats.packets_received,
+                stats.packets_retransmitted,
+                stats.cwnd,
+                st.summary()
+            );
         }
     }
 
@@ -491,14 +535,17 @@ async fn budget_brutal_multi_stream_send_shares_rebalance() {
     let raw = UdpSocket::bind("127.0.0.1:0").await.expect("raw bind");
     let raw_addr = raw.local_addr().expect("raw addr");
     let client_cfg = EndpointConfig {
-        global_buffer_bytes: 512 * 1024,
+        global_buffer_bytes: 128 * 1024,
         send_budget_ratio: 50,
-        max_connections: 4,
+        max_connections: 1,
         max_send_buffer_bytes: 4 * 1024 * 1024,
         max_conn_recv_bytes: 4 * 1024 * 1024,
         initial_cwnd: 2048,
+        min_cwnd: 2048,
         max_cwnd: 2048,
+        fast_loss_threshold: None,
         max_inflight_bytes: 16 * 1024 * 1024,
+        ack_delay: Duration::from_millis(500),
         ..quiet_config()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");
@@ -530,23 +577,27 @@ async fn budget_brutal_multi_stream_send_shares_rebalance() {
         }));
     }
 
-    // Four active streams split the 256 KiB connection send budget into 64 KiB each.
+    // Four active streams split the 64 KiB connection send budget into 16 KiB each.
+    let send_budget: usize = 64 * 1024;
+    let send_budget_u64 = send_budget as u64;
+    let first_share = send_budget_u64 / 4;
     peer.wait_state(
-        |p| stream_ids.iter().all(|&sid| p.max_end(cid, sid) >= 64 * 1024),
-        "all streams to reach 64 KiB share",
+        |p| stream_ids.iter().all(|&sid| p.max_end(cid, sid) >= first_share),
+        "all streams to reach 16 KiB share",
     )
     .await;
     for &sid in &stream_ids {
-        assert_eq!(peer.max_end(cid, sid), 64 * 1024);
+        assert_eq!(peer.max_end(cid, sid), first_share);
     }
-    assert!(conn.stats().send_buffered_bytes <= 256 * 1024);
+    assert!(conn.stats().send_buffered_bytes <= send_budget);
 
-    let transitions = [(0usize, 256 * 1024 / 3), (1usize, 256 * 1024 / 2)];
+    let transitions = [(0usize, send_budget_u64 / 3), (1usize, send_budget_u64 / 2)];
     for (idx, share) in transitions {
         let released = stream_ids[idx];
         let watcher = stream_ids[idx + 1];
         peer.enable_auto_ack(cid, released).await;
-        peer.wait_state(
+        peer.wait_state_conn(
+            &conn,
             |p| p.is_complete(cid, released) && p.max_end(cid, watcher) >= share,
             "released stream to complete and peers to expand",
         )
@@ -560,23 +611,24 @@ async fn budget_brutal_multi_stream_send_shares_rebalance() {
             .await;
             assert_eq!(peer.max_end(cid, sid), share);
         }
-        assert!(conn.stats().send_buffered_bytes <= 256 * 1024);
+        assert!(conn.stats().send_buffered_bytes <= send_budget);
     }
 
-    // Release stream 3; stream 4 regains the full 256 KiB connection budget and finishes.
+    // Release stream 3; stream 4 regains the full 64 KiB connection budget and finishes.
     let released = stream_ids[2];
     let last = stream_ids[3];
     peer.enable_auto_ack(cid, released).await;
     peer.wait_state(
-        |p| p.is_complete(cid, released) && p.is_complete(cid, last),
-        "stream 3 completion and stream 4 completion",
+        |p| p.is_complete(cid, released) && p.max_end(cid, last) >= send_budget_u64,
+        "stream 3 completion and stream 4 full budget",
     )
     .await;
     assert!(peer.is_complete(cid, released));
-    assert!(peer.is_complete(cid, last));
-    assert!(conn.stats().send_buffered_bytes <= 256 * 1024);
+    assert_eq!(peer.max_end(cid, last), send_budget_u64);
+    assert!(conn.stats().send_buffered_bytes <= send_budget);
 
     peer.enable_auto_ack(cid, last).await;
+    peer.wait_state(|p| p.is_complete(cid, last), "stream 4 completion").await;
     wait_until(|| conn.stats().send_buffered_bytes == 0, "last stream budget release").await;
     timeout(Duration::from_secs(10), async {
         for task in tasks {

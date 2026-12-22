@@ -1,4 +1,4 @@
-# 黑盒测试报告（`spate-udp` v0.2.2026122207 生命周期、空闲超时与流控预算）
+# 黑盒测试报告（`spate-udp` v0.2.202612220710 生命周期、空闲超时与流控预算）
 
 本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次基于 Issue #23 发版后下游反馈补充 `tests/blackbox_lifecycle_test.rs`（13 个生命周期、迁移、flush、统计与协议契约测试）和 `tests/blackbox_idle_timeout_test.rs`（4 个空闲超时刷新、畸形报文、连接隔离与迁移组合测试），并修复 Issue #25：启用并扩展 `tests/repro_connection_drop_wakes_blocked_writer.rs` 至 3 个回归用例；同时保留此前 `tests/blackbox_flow_control_test.rs` 12 个流控/资源上限测试、`tests/blackbox_budget_brutal_test.rs` 5 个动态预算暴力测试与动态预算精确阈值边界测试。
 
@@ -6,8 +6,8 @@
 
 | 项目 | 值 |
 | :--- | :--- |
-| 被测版本 | `spate-udp` `0.2.2026122207` |
-| 基线 Commit | `558ad75`（`fix/issue-25-connection-drop`） |
+| 被测版本 | `spate-udp` `0.2.202612220710` |
+| 基线 Commit | `36f68a9`（`main`） |
 | 测试环境 | Apple M1 Pro（8 逻辑核，16 GiB），macOS 27.2.1（26B131，arm64） |
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |

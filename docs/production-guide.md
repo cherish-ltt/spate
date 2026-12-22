@@ -12,18 +12,18 @@
 | `ack_batch_threshold` | `8` | 累计待确认包数达到阈值后立即发送 ACK |
 | `initial_cwnd` | `64` | 初始拥塞窗口（包数） |
 | `min_cwnd` | `8` | 拥塞恢复下限窗口（包数） |
-| `max_cwnd` | `128` | 最大在途包窗口（按基础 `1337B` 计 `128 * 1337B ≈ 167 KiB`；开启 DPLPMTUD 后实际在途字节随探测载荷增大，在公网/容器/跨区网络下兼顾吞吐与排队可控） |
+| `max_cwnd` | `256` | 最大在途包窗口（按基础 `1337B` 计 `256 * 1337B ≈ 334 KiB`；DPLPMTUD 升至 `4096B` 时约 `1 MiB`，升至最大分片 `9181B` 时由 `max_inflight_bytes = 2 MiB` 兜底，兼顾吞吐与排队可控） |
 | `max_inflight_bytes` | `2 MiB` | 单连接在途字节上限（必须大于 0）；高延迟大带宽链路可按“带宽 × RTT”调大，结合 `max_connections` 评估内存占用 |
 | `fast_loss_threshold` | `Some(3)` | 包序号跳跃快速重传阈值；设为 `None` 可关闭 |
 | `max_connections` | `1_024` | 单 `Endpoint` 允许的最大活跃连接数（防新 CID 洪泛耗尽内存） |
-| `max_concurrent_streams` | `1_024` | 单连接同时活跃的最大双向流数量 |
-| `global_buffer_bytes` | `1 GiB` | 全局发送 + 接收缓冲预算，按 `send_budget_ratio` 拆分为发送池与接收池；两池分别按活跃连接数均分并受每连接上限约束；校验要求两池各自至少覆盖 `max_connections × 64 KiB` |
+| `max_concurrent_streams` | `256` | 单连接同时活跃的最大双向流数量 |
+| `global_buffer_bytes` | `256 MiB` | 全局发送 + 接收缓冲预算，按 `send_budget_ratio` 拆分为发送池与接收池；两池分别按活跃连接数均分并受每连接上限约束；校验要求两池各自至少覆盖 `max_connections × 64 KiB` |
 | `send_budget_ratio` | `50` | 发送池占 `global_buffer_bytes` 的百分比（`1..=99`），其余为接收池；固定拆分不跨池借用 |
-| `max_conn_recv_bytes` | `4 MiB` | 单连接接收窗口上限（动态份额 clamp 上限，保底 `64 KiB`）；连接内每流窗口按活跃接收流均分（保底 `64 KiB`），超窗帧丢弃且不回 ACK |
-| `max_send_buffer_bytes` | `4 MiB` | 单连接发送缓冲预算上限（动态份额 clamp 上限，保底 `64 KiB`）；连接内每流按活跃发送流均分连接预算（保底 `min(16 KiB, 连接限额)`）；高带宽高延迟大文件场景可显式调大 |
+| `max_conn_recv_bytes` | `2 MiB` | 单连接接收窗口上限（动态份额 clamp 上限，保底 `64 KiB`）；连接内每流窗口按活跃接收流均分（保底 `64 KiB`），超窗帧丢弃且不回 ACK |
+| `max_send_buffer_bytes` | `2 MiB` | 单连接发送缓冲预算上限（动态份额 clamp 上限，保底 `64 KiB`）；连接内每流按活跃发送流均分连接预算（保底 `min(16 KiB, 连接限额)`）；高带宽高延迟大文件场景可显式调大 |
 | `max_accept_backlog` | `1_024` | `accept()` 等待队列容量；队列满时丢弃新连接首包且不创建路由/Actor |
 | `idle_timeout` | `Some(30s)` | 连接空闲超时自动回收；`None` 表示关闭 |
-| `log_migrations` | `true` | 服务端检测到客户端地址迁移时是否在标准输出打印日志 |
+| `log_migrations` | `false` | 服务端检测到客户端地址迁移时是否在标准输出打印日志 |
 | `outbound_filter` | `None` | 发包前拦截钩子，可用于故障/丢包注入测试 |
 
 ### 客户端单播说明
@@ -52,7 +52,7 @@
 - **连接数与 accept 队列限额**：`run_demux` 在创建新连接前先清理已关闭通道的失效路由；若仍达到 `max_connections`，直接丢弃新连接首包。`accept()` 队列为有界通道（容量 `max_accept_backlog`），队列满或 `accept` 端关闭时丢弃新连接首包且不创建路由/Actor，避免无人消费 `accept` 时连接对象无限堆积。
 - **并发流与动态接收窗口防护**：双向 `finish()` 均已完成的流会立即释放 `max_concurrent_streams` 配额（本地 `open_stream` 超限返回错误；对端超出 `max_concurrent_streams` 的新建流帧会被丢弃且不回传 ACK，避免静默确认并允许空位释放后由重传恢复）。接收侧由全局共享预算池（原子活跃连接计数 + `watch` 快照，无独立协调任务）按活跃接收连接（未读字节 > 0）均分接收池，连接窗口 clamp 到 `[64 KiB, max_conn_recv_bytes]`，连接内每流窗口按活跃接收流均分并保底 `64 KiB`；空闲连接立即回落 `64 KiB` 保底，激活时原子更新快照立即生效，失活经 `10ms` 合并重算。超窗 `Stream` 帧（含乱序）按当前窗口严格判定并直接丢弃且不回 ACK，由发送端可靠重传恢复；已缓冲未读数据永不丢弃。应用 `poll_read` 归还额度；仅当对端填满当前通告窗口，或已读字节达到当前窗口 `1/8` 阈值时才发送 `MaxStreamData`/`MaxData` 更新，窗口增长本身不会立即重发控制帧。丢弃 `Stream` 句柄时立即释放未读额度、清空缓存并发送可靠 `StopSending`，对端停止该流发送并释放发送预算。发送端以保守初始额度 `64 KiB`（每流与每连接）起步，与接收侧 `64 KiB` 保底联动，初始信用内数据不会被动态窗口拒绝；零额度流独立阻塞并通过不可靠 `WindowProbe`（自适应 PTO 起步、指数退避上限 `5s`）探测恢复。
 - **动态发送缓冲预算**：连接预算由发送池按活跃发送连接（已用发送预算 > 0）均分并 clamp 到 `[64 KiB, max_send_buffer_bytes]`，每流上限按连接当前限额 / 活跃发送流数均分（保底 `min(16 KiB, conn_limit)`），活跃发送流在预算 0↔已用转换时同步计数；写入块按剩余额度动态裁剪。限额下调不会丢弃已接受数据，仅阻塞新写入直到已用额度降到新上限以下；ACK 按流偏移合并推进连续确认位置后归还预算，重传/副本不重复计账；写入在预算不足时异步等待，收到 `StopSending` 或连接终止时释放剩余预算并让后续写入返回 `BrokenPipe`。发送/接收池按固定比例拆分，单向大流量场景另一半池保持空闲，不跨池借用。
-- **每连接内存估算**：release 探针实测（回环，`PROBE_CONNS` 可调）显示，空闲连接约 `0.05 MiB/连接`；64 连接默认配置下发送侧满载约 `6.6–8.3 MiB/连接`（总增量约 `0.42–0.53 GiB`），接收侧不读约 `4.2–5.5 MiB/连接`（总增量约 `0.27–0.35 GiB`）；1024 连接时每连接份额收缩至 `512 KiB`（发送池 `512 MiB / 1024`），发送侧约 `0.85–0.88 MiB/连接`（总增量约 `0.85–0.88 GiB`），接收侧约 `0.39–0.41 MiB/连接`（总增量约 `0.39–0.41 GiB`）。`global_buffer_bytes` 约束逻辑发送/接收预算（默认各 `512 MiB`），实测 RSS 约为逻辑预算的 `1.5–1.9×`（含每连接开销、重传副本与分配器保留）；固定比例拆分不跨池借用，高并发场景可调小 `global_buffer_bytes`、`max_send_buffer_bytes` 或 `max_conn_recv_bytes` 控制实际占用，高带宽高延迟大文件传输则反向显式调大并同步评估 RSS。
+- **每连接内存估算**：release 探针实测（回环，`PROBE_CONNS` 可调，测试时系统负载偏高）显示，空闲连接约 `0.05 MiB/连接`；64 连接默认配置下发送侧满载约 `3.5–4.7 MiB/连接`（单流约 `3.5 MiB`，4 流含探针自身每流 `256 KiB` 写缓冲约 `4.7 MiB`），接收侧不读约 `2.1 MiB/连接`；1024 连接时每连接份额收缩至 `128 KiB`（发送池 `128 MiB / 1024`），发送侧约 `1.0–1.5 MiB/连接`（总增量约 `1.0–1.6 GiB`），接收侧约 `0.6 MiB/连接`（总增量约 `0.6 GiB`）。上述探针 RSS 含每连接固定开销、探针每流 `256 KiB` 写缓冲、重传副本与分配器保留；去除探针缓冲后的独立交叉测量约 `0.72–0.77 GiB` 发送、`0.54 GiB` 接收（1024 连接）。`global_buffer_bytes` 约束逻辑发送/接收预算（默认各 `128 MiB`），不是进程 RSS 硬上限；固定比例拆分不跨池借用，高并发场景可调小 `global_buffer_bytes`、`max_send_buffer_bytes` 或 `max_conn_recv_bytes` 控制实际占用，高带宽高延迟大文件传输则反向显式调大并同步评估 RSS。
 - **优雅关闭与空闲回收**：调用 `conn.close(error_code, reason)` 会发送 `ConnectionClose`（`0x03`）帧通知对端立即退出；`reason` 上限为 `MAX_CLOSE_REASON_LEN`（`9195` 字节），超限时返回 `InvalidInput` 且保持原连接打开以便重试，底层发送失败时如实返回 `io::Error`，对已关闭连接重复调用则幂等返回 `Ok(())`；超过 `idle_timeout` 无任何收发活动的连接会由惰性动态 `loss_timer` 自动回收，释放任务与通道资源。
 
 ## 3. 实时遥测 (`ConnectionStats`)

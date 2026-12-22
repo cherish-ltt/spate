@@ -1,19 +1,19 @@
-# 黑盒测试报告（`spate-udp` v0.2.202612220710 生命周期、空闲超时与流控预算）
+# 黑盒测试报告（`spate-udp` v0.2.2026122208 默认配置、动态预算与流控）
 
-本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次基于 Issue #23 发版后下游反馈补充 `tests/blackbox_lifecycle_test.rs`（13 个生命周期、迁移、flush、统计与协议契约测试）和 `tests/blackbox_idle_timeout_test.rs`（4 个空闲超时刷新、畸形报文、连接隔离与迁移组合测试），并修复 Issue #25：启用并扩展 `tests/repro_connection_drop_wakes_blocked_writer.rs` 至 3 个回归用例；同时保留此前 `tests/blackbox_flow_control_test.rs` 12 个流控/资源上限测试、`tests/blackbox_budget_brutal_test.rs` 5 个动态预算暴力测试与动态预算精确阈值边界测试。
+本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本版本默认配置调整为均衡内存性能档，同步更新默认流控预算/流配额断言，并将 `tests/blackbox_budget_brutal_test.rs` 的原始 UDP 对端改为后台持续收包、按流选择性 ACK 与事件驱动等待；同时保留 `tests/blackbox_flow_control_test.rs` 12 个流控/资源上限测试、`tests/blackbox_lifecycle_test.rs` 13 个生命周期测试、`tests/blackbox_idle_timeout_test.rs` 4 个空闲超时测试及 Issue #1/#2/#11/#23/#25 回归测试。
 
 ## 1. 测试概况
 
 | 项目 | 值 |
 | :--- | :--- |
-| 被测版本 | `spate-udp` `0.2.202612220710` |
-| 基线 Commit | `36f68a9`（`main`） |
+| 被测版本 | `spate-udp` `0.2.2026122208` |
+| 基线 Commit | `d98e9e7`（`main`） |
 | 测试环境 | Apple M1 Pro（8 逻辑核，16 GiB），macOS 27.2.1（26B131，arm64） |
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`EndpointStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
 | 结果 | 默认套件 **177/177 通过**（`1 ignored`）；黑盒 89/89 通过（含边界 12/12、流控 12/12、带 RTT 5/5、双栈 14/14、暴力 6/6、动态预算暴力 5/5、生命周期 13/13、空闲超时 4/4）；Issue #1/#2/#11/#23/#25 回归 16/16 通过；限时压测 1/1 通过（历史实测，0 错误） |
-| 覆盖率 | `cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过：行覆盖率 **97.71%**（`connection.rs` 98.26%、`endpoint.rs` 96.02%、`stream.rs` 96.79%、`protocol.rs` 99.71%、`budget.rs` 92.86%） |
+| 覆盖率 | `cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过：行覆盖率 **97.70%**（`connection.rs` 98.26%、`endpoint.rs` 96.06%、`stream.rs` 96.64%、`protocol.rs` 99.71%、`budget.rs` 92.86%） |
 
 ## 2. 新增测试文件与运行命令
 
@@ -24,7 +24,7 @@
 | [`tests/blackbox_functional_test.rs`](../tests/blackbox_functional_test.rs) | 10 | 是 | 正常功能与状态流程（含自定义 `max_inflight_bytes` 小/大窗口传输） |
 | [`tests/blackbox_boundary_test.rs`](../tests/blackbox_boundary_test.rs) | 12 | 是 | 边界、畸形输入、协议编解码、乱序缓冲、动态预算精确阈值校验（`max_connections` 与 `send_budget_ratio` 边界） |
 | [`tests/blackbox_concurrency_test.rs`](../tests/blackbox_concurrency_test.rs) | 6 | 是 | 并发竞争、丢包、连接限额 |
-| [`tests/blackbox_flow_control_test.rs`](../tests/blackbox_flow_control_test.rs) | 12 | 是 | Issue #14/#15/#19：服务端不读内存有界并恢复读取完整；丢弃流释放额度并对端停发；多流独立阻塞；连接级总窗口约束全部流；发送缓冲预算 128 KiB 阻塞与 ACK 释放；默认单流发送预算 4 MiB 阻塞与 ACK 释放；默认每连接发送预算 4 MiB 约束多流；单流 1 MiB 与第二流加入回落每流 512 KiB 动态升降级；两连接共享 512 KiB 发送池（各 256 KiB）并在空闲释放后唤醒扩容至 512 KiB；发送份额下调保留已接受数据；两连接共享 512 KiB 接收池（各 256 KiB）并在空闲释放后扩容至 512 KiB；accept 队列满拒绝新连接并恢复 |
+| [`tests/blackbox_flow_control_test.rs`](../tests/blackbox_flow_control_test.rs) | 12 | 是 | Issue #14/#15/#19：服务端不读内存有界并恢复读取完整；丢弃流释放额度并对端停发；多流独立阻塞；连接级总窗口约束全部流；发送缓冲预算 128 KiB 阻塞与 ACK 释放；默认单流发送预算 2 MiB 阻塞与 ACK 释放；默认每连接发送预算 2 MiB 约束多流；单流 1 MiB 与第二流加入回落每流 512 KiB 动态升降级；两连接共享 512 KiB 发送池（各 256 KiB）并在空闲释放后唤醒扩容至 512 KiB；发送份额下调保留已接受数据；两连接共享 512 KiB 接收池（各 256 KiB）并在空闲释放后扩容至 512 KiB；accept 队列满拒绝新连接并恢复 |
 | [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 5 | 是 | 10/50/100/200/270/300/400/500/540/600/700ms RTT 延迟代理下的 3×1KB 回显与 128 KiB 传输延迟/完整性/重传检查；PMTU 预热后合并不超 MTU；200ms RTT 尾部丢包 Tail Loss Probe 恢复；10–700ms RTT 下 256 KiB 流控窗口更新传输 |
 | [`tests/blackbox_dualstack_test.rs`](../tests/blackbox_dualstack_test.rs) | 14 | 是 | Issue #7：IPv4+IPv6 双栈同端口/通配/显式端口/反向入参、跨 socket 共享限额与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、非法监听地址与冲突回滚、IPv4-mapped 规范化与 `AddrNotAvailable`、跨族 ping-pong 迁移 ingress socket、同 CID 双 socket 及 16 原始 socket 并发只 accept 一次、并发 close/循环重绑/Drop 释放 |
 | [`tests/blackbox_brutal_test.rs`](../tests/blackbox_brutal_test.rs) | 6 | 是 | 近期可靠性暴力场景：PMTU 探测全丢回退与普通帧不超 chunk_size；`max_inflight_bytes=1/256`；`rto=250ms` 初始 PTO；100ms RTT 连续 3 轮 Tail Loss Probe；延迟 ACK 旧 PN 回收与 RTT 采样；接收窗口内乱序可重组、超窗丢弃不回 ACK、读后 `MaxStreamData` 更新并恢复 |

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -149,8 +150,8 @@ pub struct ReliabilityState {
     pto_backoff: u32,
     tlp_probe_done: bool,
     loss_ewma: u32,
-    dup_group: HashMap<u64, u64>,
-    retx_aliases: HashMap<u64, (u64, Instant)>,
+    dup_group: FxHashMap<u64, u64>,
+    retx_aliases: FxHashMap<u64, (u64, Instant)>,
     acked_stream_data: Vec<(u64, u64, u64)>,
     frame_pool: Vec<Vec<Frame>>,
     scan_scratch: Vec<u64>,
@@ -969,8 +970,8 @@ pub(crate) fn spawn_connection(
             config.max_cwnd,
             config.fast_loss_threshold,
         ),
-        streams: HashMap::new(),
-        closed_streams: HashSet::new(),
+        streams: FxHashMap::default(),
+        closed_streams: FxHashSet::default(),
         send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
         ack_scratch: Vec::with_capacity(MAX_ACK_PNS_PER_FRAME),
         defer_send_metrics: false,
@@ -997,7 +998,7 @@ pub(crate) fn spawn_connection(
         flow_probe_at: None,
         flow_probe_backoff: Duration::ZERO,
         send_budget_conn: Arc::new(ByteBudget::new(initial_send_limit)),
-        send_budgets: HashMap::new(),
+        send_budgets: FxHashMap::default(),
         send_buffered_bytes: 0,
         send_active: false,
         recv_active: false,
@@ -1015,7 +1016,7 @@ pub(crate) fn spawn_connection(
         flow_scratch: Vec::new(),
         stream_send_limit: stream_send_limit(initial_send_limit, 0),
         orphan_budgets: false,
-        retired_recv_credits: HashMap::new(),
+        retired_recv_credits: FxHashMap::default(),
         credit_notify: Arc::new(Notify::new()),
         config,
         is_server,
@@ -1073,8 +1074,8 @@ struct ConnectionActor {
     write_rx: mpsc::Receiver<StreamWriteCmd>,
     accept_stream_tx: mpsc::UnboundedSender<Stream>,
     reliability: ReliabilityState,
-    streams: HashMap<u64, StreamState>,
-    closed_streams: HashSet<u64>,
+    streams: FxHashMap<u64, StreamState>,
+    closed_streams: FxHashSet<u64>,
     send_buf: BytesMut,
     ack_scratch: Vec<u64>,
     defer_send_metrics: bool,
@@ -1101,7 +1102,7 @@ struct ConnectionActor {
     flow_probe_at: Option<Instant>,
     flow_probe_backoff: Duration,
     send_budget_conn: Arc<ByteBudget>,
-    send_budgets: HashMap<u64, SendBudget>,
+    send_budgets: FxHashMap<u64, SendBudget>,
     send_buffered_bytes: usize,
     send_active: bool,
     recv_active: bool,
@@ -1119,7 +1120,7 @@ struct ConnectionActor {
     flow_scratch: Vec<u64>,
     stream_send_limit: usize,
     orphan_budgets: bool,
-    retired_recv_credits: HashMap<u64, RetiredRecvCredit>,
+    retired_recv_credits: FxHashMap<u64, RetiredRecvCredit>,
     credit_notify: Arc<Notify>,
     config: EndpointConfig,
     is_server: bool,
@@ -1672,6 +1673,7 @@ impl ConnectionActor {
         tokio::pin!(loss_timer);
         let mut armed_loss_deadline: Option<Instant> = None;
         let mut budget_rx = self.budget_rx.clone();
+        let credit_notify = self.credit_notify.clone();
 
         loop {
             while let Ok(batch) = self.pkt_rx.try_recv() {
@@ -1681,7 +1683,8 @@ impl ConnectionActor {
             }
             self.drain_write_cmds();
             if self.process_stream_signals() {
-                self.flush_control_if_needed(Instant::now()).await;
+                let now = Instant::now();
+                self.flush_control_if_needed(now).await;
                 self.sync_flow_metrics();
             }
             if !self.ready_send_streams.is_empty() && self.can_send_more() {
@@ -1689,13 +1692,14 @@ impl ConnectionActor {
                 self.sync_reliability_metrics();
                 self.maybe_notify_flush_waiters();
             }
+            let now = Instant::now();
             self.maybe_sync_budget_activity();
-            self.flush_control_if_needed(Instant::now()).await;
-            self.arm_flow_probe(Instant::now());
+            self.flush_control_if_needed(now).await;
+            self.arm_flow_probe(now);
 
             ack_timer_armed &= self.reliability.has_pending_acks();
             if self.reliability.has_pending_acks() && !ack_timer_armed {
-                ack_timer.as_mut().reset(time::Instant::now() + ack_delay);
+                ack_timer.as_mut().reset(time::Instant::from_std(now + ack_delay));
                 ack_timer_armed = true;
             }
 
@@ -1725,12 +1729,11 @@ impl ConnectionActor {
             {
                 loss_timer
                     .as_mut()
-                    .reset(time::Instant::now() + d.saturating_duration_since(Instant::now()));
+                    .reset(time::Instant::from_std(now + d.saturating_duration_since(now)));
             }
             armed_loss_deadline = next_deadline;
 
-            let notify = self.credit_notify.clone();
-            let notified = notify.notified();
+            let notified = credit_notify.notified();
             tokio::pin!(notified);
 
             tokio::select! {
@@ -2887,8 +2890,8 @@ mod tests {
                 config.max_cwnd,
                 config.fast_loss_threshold,
             ),
-            streams: HashMap::new(),
-            closed_streams: HashSet::new(),
+            streams: FxHashMap::default(),
+            closed_streams: FxHashSet::default(),
             send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
             ack_scratch: Vec::with_capacity(MAX_ACK_PNS_PER_FRAME),
             defer_send_metrics: false,
@@ -2915,7 +2918,7 @@ mod tests {
             flow_probe_at: None,
             flow_probe_backoff: Duration::ZERO,
             send_budget_conn: Arc::new(ByteBudget::new(initial_send_limit)),
-            send_budgets: HashMap::new(),
+            send_budgets: FxHashMap::default(),
             send_buffered_bytes: 0,
             send_active: false,
             recv_active: false,
@@ -2933,7 +2936,7 @@ mod tests {
             flow_scratch: Vec::new(),
             stream_send_limit: stream_send_limit(initial_send_limit, 0),
             orphan_budgets: false,
-            retired_recv_credits: HashMap::new(),
+            retired_recv_credits: FxHashMap::default(),
             credit_notify: Arc::new(Notify::new()),
             config,
             is_server: true,

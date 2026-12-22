@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -7,6 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use rustc_hash::FxHashMap;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -540,7 +540,7 @@ struct DemuxRouter {
     has_accepted_inbound: Vec<bool>,
     accept_tx: mpsc::Sender<Connection>,
     config: EndpointConfig,
-    routes: HashMap<u64, mpsc::Sender<PktBatch>>,
+    routes: FxHashMap<u64, mpsc::Sender<PktBatch>>,
     pending: Option<(u64, mpsc::Sender<PktBatch>, PktBatch)>,
     metrics: Arc<EndpointMetrics>,
     budget: Arc<BudgetPool>,
@@ -560,7 +560,7 @@ impl DemuxRouter {
             has_accepted_inbound,
             accept_tx,
             config,
-            routes: HashMap::new(),
+            routes: FxHashMap::default(),
             pending: None,
             metrics,
             budget,
@@ -897,7 +897,7 @@ mod tests {
         let srv_c1 = server.accept().await.unwrap();
         let srv_c2 = server.accept().await.unwrap();
 
-        let mut received = HashMap::new();
+        let mut received = FxHashMap::default();
         let mut srv_conns = Vec::new();
         for srv_conn in [srv_c1, srv_c2] {
             let mut st = srv_conn.accept_stream().await.unwrap();

@@ -15,6 +15,8 @@ categories = ["network-programming", "asynchronous"]
 [dependencies]
 # 零拷贝字节缓冲区
 bytes = "1.12.2"
+# 热路径非加密哈希（整数键哈希表）
+rustc-hash = "2.1.5"
 # 异步运行时与网络 I/O
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 # 绑定前设置 IPv6 socket 选项（IPV6_V6ONLY）

@@ -121,6 +121,13 @@ impl PmtuState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PtoMode {
+    Rto,
+    Adaptive,
+    InitialProbe,
+}
+
 /// Pure deterministic reliability, congestion-window, and ACK state machine.
 #[derive(Debug, Default)]
 pub struct ReliabilityState {
@@ -496,12 +503,26 @@ impl ReliabilityState {
         vec![Packet { header: PacketHeader { cid, pn: new_pn }, frames: stream_frames }]
     }
 
-    fn collect_expired_retransmissions(
+    /// PTO probe used before any RTT sample is available.
+    ///
+    /// Before the first ACK, PTO fires at `configured_rto`, which can be far below the actual
+    /// path RTT. Retransmitting the whole expired window then only adds spurious traffic and
+    /// inflates `loss_ewma`, so probe with the oldest expired packet instead.
+    pub(crate) fn collect_initial_pto_probe(
         &mut self,
         cid: u64,
         now: Instant,
         timeout: Duration,
-        adaptive_pto: bool,
+    ) -> Vec<Packet> {
+        self.collect_expired_retransmissions_inner(cid, now, timeout, PtoMode::InitialProbe)
+    }
+
+    fn collect_expired_retransmissions_inner(
+        &mut self,
+        cid: u64,
+        now: Instant,
+        timeout: Duration,
+        mode: PtoMode,
     ) -> Vec<Packet> {
         let mut expired = std::mem::take(&mut self.scan_scratch);
         expired.clear();
@@ -515,6 +536,10 @@ impl ReliabilityState {
             self.scan_scratch = expired;
             return Vec::new();
         }
+        if matches!(mode, PtoMode::InitialProbe) && expired.len() > 1 {
+            expired.truncate(1);
+        }
+        let adaptive_pto = matches!(mode, PtoMode::Adaptive | PtoMode::InitialProbe);
         let extra = if adaptive_pto {
             let extra = match (self.is_congested() || expired.len() > 16, self.loss_ewma) {
                 (true, _) => 0,
@@ -544,7 +569,7 @@ impl ReliabilityState {
         now: Instant,
         pto: Duration,
     ) -> Vec<Packet> {
-        self.collect_expired_retransmissions(cid, now, pto, true)
+        self.collect_expired_retransmissions_inner(cid, now, pto, PtoMode::Adaptive)
     }
 
     /// Scans `inflight_packets` for packets older than `rto`, extracts only their `Frame::Stream`s,
@@ -555,7 +580,7 @@ impl ReliabilityState {
         now: Instant,
         rto: Duration,
     ) -> Vec<Packet> {
-        self.collect_expired_retransmissions(cid, now, rto, false)
+        self.collect_expired_retransmissions_inner(cid, now, rto, PtoMode::Rto)
     }
 
     fn retransmit_pns_inner(
@@ -1568,7 +1593,11 @@ impl ConnectionActor {
         if self.reliability.inflight_len() > 0 {
             let ack_delay = self.config.ack_delay;
             let pto = self.reliability.pto_timeout(self.config.rto, ack_delay);
-            let retransmit = self.reliability.collect_pto_retransmissions(self.cid, now, pto);
+            let retransmit = if self.reliability.srtt().is_none() {
+                self.reliability.collect_initial_pto_probe(self.cid, now, pto)
+            } else {
+                self.reliability.collect_pto_retransmissions(self.cid, now, pto)
+            };
             if retransmit.is_empty() {
                 for pkt in self.reliability.collect_tail_probe(self.cid, now, ack_delay) {
                     self.send_retransmission(pkt, now).await;
@@ -2955,6 +2984,43 @@ mod tests {
             rel.pto_timeout(Duration::from_millis(300), Duration::from_millis(5)),
             Duration::from_millis(600)
         );
+    }
+
+    #[test]
+    fn reliability_initial_pto_probes_oldest_packet_only_until_rtt_sample() {
+        let mut rel = ReliabilityState::new(16, 4, 32, None);
+        let t0 = Instant::now();
+        for i in 0..4 {
+            let pn = rel.alloc_pn();
+            rel.on_packet_sent(
+                pn,
+                t0,
+                vec![Frame::Stream {
+                    stream_id: 1,
+                    offset: i * 4,
+                    data: Bytes::from_static(b"data"),
+                }],
+            );
+        }
+        let probe = rel.collect_initial_pto_probe(
+            7,
+            t0 + Duration::from_millis(70),
+            Duration::from_millis(70),
+        );
+        assert_eq!(probe.len(), 1);
+        assert_eq!(probe[0].header.pn, 5);
+        assert_eq!(rel.inflight_len(), 4);
+        assert_eq!(rel.pto_backoff, 1);
+
+        rel.srtt = Some(Duration::from_millis(100));
+        rel.rttvar = Duration::from_millis(10);
+        rel.pto_backoff = 0;
+        let retx = rel.collect_pto_retransmissions(
+            7,
+            t0 + Duration::from_millis(200),
+            Duration::from_millis(70),
+        );
+        assert!(retx.len() >= 3);
     }
 
     #[test]

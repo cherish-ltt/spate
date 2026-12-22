@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "spate-udp"
-version = "0.2.2026122206"
+version = "0.2.2026122207"
 dependencies = [
  "bytes",
  "criterion",

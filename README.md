@@ -134,7 +134,7 @@ async fn main() -> std::io::Result<()> {
 <summary>版本更新日志</summary>
 
 - [docs/update/unreleased.md](docs/update/unreleased.md) — 未发布改动记录
-- [docs/update/v0.2.2026122206.md](docs/update/v0.2.2026122206.md) — 版本更新日志与发版说明（`v0.2.2026122206`）
+- [docs/update/v0.2.2026122207.md](docs/update/v0.2.2026122207.md) — 版本更新日志与发版说明（`v0.2.2026122207`）
 - [docs/update/v0.1.2026122109.md](docs/update/v0.1.2026122109.md) — 版本更新日志与发版说明（`v0.1.2026122109`）
 - [docs/update/v0.1.2026122000.md](docs/update/v0.1.2026122000.md) — 版本更新日志与发版说明（`v0.1.2026122000`）
 - [docs/update/v0.1.2026121818.md](docs/update/v0.1.2026121818.md) — 版本更新日志与发版说明（`v0.1.2026121818`）

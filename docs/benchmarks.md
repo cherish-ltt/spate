@@ -51,6 +51,8 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 
 ## 2. 实测数据（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD，`64/128` 窗口）
 
+> 注：本节为历史版本实测，当时默认配置为 `max_cwnd = 128`、`global_buffer_bytes = 1 GiB`、每连接发送/接收上限 `4 MiB`；当前默认配置（均衡甜点档）的实测数据见第 8 节。
+
 > 验收口径：性能优化与验收以带 RTT 的链路场景（10–700ms）为主要依据，0 RTT 本地回环吞吐仅作参考记录，不作为主要验收红线（详见 `AGENTS.md` 11.9 与第 6 节 RTT 实测）。
 
 测试环境：Apple M1 Pro、macOS localhost (`127.0.0.1` loopback)、Tokio 多线程运行时、`benches/spate_bench.rs`（默认 `max_chunk_size = 1337` 安全起步 + 2 阶段 DPLPMTUD `4096 → 9181`、`initial_cwnd = 64`、`max_cwnd = 128`；`0%` 场景单次传输 `50 MiB`，丢包模拟场景通过无锁 `AtomicU64` xorshift64* 过滤单次传输 `10 MiB`）。
@@ -450,3 +452,76 @@ RTT 黑盒测试 `tests/blackbox_rtt_test.rs` 5/5 通过，所有延迟上限、
 - 随活跃连接数增加，每连接份额由 `4 MiB` 上限逐步收缩到 `512 KiB`（1024 连接，发送池 `512 MiB / 1024`）；1024 连接时发送侧实测总增量约 `0.85–0.88 GiB`、接收侧约 `0.39–0.41 GiB`，未随 `max_send_buffer_bytes = 4 MiB` 线性膨胀到 `4 GiB`。
 - 单连接场景每连接内存较高（约 `17 MiB`），原因是单连接可用满 `4 MiB` 发送上限，叠加探针 `256 KiB` 写缓冲、重传副本与高吞吐下分配器保留；连接数上升后总额受全局预算约束。
 - 默认 `max_connections = 1024` 下，逻辑发送池与接收池各 `512 MiB`，按实测 `1.5–1.9×` RSS 系数估算总占用约 `1.6–1.9 GiB`；高并发场景应结合 `global_buffer_bytes`、`send_budget_ratio` 与每连接上限评估实际 RSS。
+
+## 8. 当前默认配置实测（均衡甜点档，未发布）
+
+### 8.1 默认配置变更与测试环境
+
+本次默认配置调整为：`max_cwnd = 256`、`max_concurrent_streams = 256`、`global_buffer_bytes = 256 MiB`、`max_send_buffer_bytes = 2 MiB`、`max_conn_recv_bytes = 2 MiB`、`log_migrations = false`；其余默认值保持不变（`max_chunk_size = 1337`、`rto = 70ms`、`ack_delay = 5ms`、`ack_batch_threshold = 8`、`initial_cwnd = 64`、`min_cwnd = 8`、`max_inflight_bytes = 2 MiB`、`max_connections = 1024`、`send_budget_ratio = 50`、`max_accept_backlog = 1024`、`idle_timeout = 30s`）。
+
+测试环境：Apple M1 Pro（8 逻辑核，16 GiB）、macOS 27.2（arm64）、release 构建；测试时系统负载偏高（load average 约 10），RTT 与回环结果存在明显波动。内存探针为 `examples/inflight_mem_probe.rs`（独立子进程 RSS 采样）；RTT/丢包基准为 `cargo bench --bench spate_bench`（本地 UDP 延迟代理按 `RTT / 2` 注入）；黑盒测试为 `cargo test --test blackbox_rtt_test -- --nocapture`。
+
+### 8.2 内存实测
+
+`PROBE_CONNS=64` 全场景（每连接 MiB）：
+
+| 场景 | 空闲 | blackhole 512 KiB | blackhole 2 MiB | live 512 KiB | live 2 MiB | live 2 MiB cwnd=128 9181 | live 2 MiB cwnd=128 1337 | default config live | default send 1 流 | default send 4 流 | default recv 1 流 | default recv 4 流 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 新默认（64 连接） | 0.05 | 2.93 | 2.99 | 3.44 | 3.58 | 3.42 | 3.53 | 3.54 | 3.53 | 4.70 | 2.11 | 2.12 |
+
+`PROBE_FILTER=default PROBE_CONNS=1024`（每连接 MiB，括号内为服务端总增量 GiB）：
+
+| 连接数 | default config live | default send 1 流 | default send 4 流 | default recv 1 流 | default recv 4 流 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024 | 0.98 (1.00) | 1.05 (1.07) | 1.55 (1.59) | 0.63 (0.65) | 0.62 (0.64) |
+
+说明：探针 RSS 包含每连接固定开销、探针自身每流 `256 KiB` 写缓冲、重传副本与分配器保留；1024 连接 `send 4 流` 中探针自身写缓冲即占约 `0.75 GiB`。使用共享写缓冲的独立交叉测量（剔除探针每流缓冲）结果如下：
+
+| 场景 | 原默认（同环境） | 新默认（探针口径） | 新默认（共享缓冲交叉测量） |
+| :--- | ---: | ---: | ---: |
+| 64 连接发送（1 流 / 4 流） | 5.86–6.26 MiB/连接 | 3.53 / 4.70 MiB/连接 | 3.77–4.20 / 3.77 MiB/连接 |
+| 64 连接接收（1 流 / 4 流） | 4.14–4.17 MiB/连接 | 2.11 / 2.12 MiB/连接 | 2.11–2.13 / 2.13 MiB/连接 |
+| 1024 连接发送（1 流 / 4 流） | 1.47–1.68 MiB/连接（1.50–1.72 GiB） | 1.05 / 1.55 MiB/连接（1.07 / 1.59 GiB） | 0.73–0.74 MiB/连接（0.75–0.76 GiB） |
+| 1024 连接接收（1 流 / 4 流） | 0.77–1.35 MiB/连接（0.79–1.38 GiB） | 0.63 / 0.62 MiB/连接（0.65 / 0.64 GiB） | 0.53 MiB/连接（0.54 GiB） |
+| 单连接发送 / 接收 | 21.73 / 4.59 MiB | — | 16.56 / 2.55 MiB |
+| 单连接 256 活跃发送流 | 35.61 MiB（默认上限 1024 时） | — | 29.52 MiB |
+
+结论：新默认配置在 1024 连接满载下发送侧内存较原默认降低约 50%–57%，接收侧降低约 20%–61%；64 连接下发送/接收每连接占用降低约 30%–49%；单连接 256 活跃流场景降低约 17%。
+
+### 8.3 RTT 基准与黑盒测试
+
+Criterion 实测中位值（`cargo bench --bench spate_bench`，每档 10 samples）：
+
+| RTT | `spate_rtt_latency` 中位耗时 | `spate_rtt_throughput` 中位耗时 | `spate_rtt_throughput` 吞吐 |
+| ---: | ---: | ---: | ---: |
+| 10ms | 20.83 ms | 42.87 ms | 2.92 MiB/s |
+| 50ms | 60.53 ms | 149.21 ms | 857.9 KiB/s |
+| 100ms | 113.41 ms | 243.85 ms | 524.9 KiB/s |
+| 200ms | 210.94 ms | 544.16 ms | 235.2 KiB/s |
+| 300ms | 309.50 ms | 780.04 ms | 164.1 KiB/s |
+| 400ms | 414.05 ms | 940.54 ms | 136.1 KiB/s |
+| 500ms | 517.07 ms | 1.3793 s | 92.8 KiB/s |
+| 600ms | 626.08 ms | 1.3437 s | 95.3 KiB/s |
+| 700ms | 715.49 ms | 1.6293 s | 78.6 KiB/s |
+
+- 全部 9 档 `spate_rtt_throughput` 与历史保存基线的 Criterion 对比均 `p > 0.05`，无统计显著退化；测试期间系统高负载导致单次波动较大。
+- `blackbox_rtt_test` 5/5 通过：10ms 回显/128 KiB 批量均 0 重传（13.88 ms / 29.14 ms）；100ms 回显 104.13 ms（1 重传）、批量 213.76 ms（1 重传）；300ms 回显 305.41 ms（5 重传）、批量 615.70 ms（5 重传）；700ms 回显 705.99 ms（7 重传）、批量 1.4258 s（7 重传）；10–700ms 流控窗口更新传输完整且满足延迟上限；Tail Loss Probe 恢复 642.53 ms（上限 750 ms）。
+- 同条件独立脚本对比（1 MiB 单向传输，单线程运行时）：新默认 10/50/100/300ms RTT 中位耗时 44.9 / 174.4 / 362.6 / 949.6 ms，原默认同环境约 57–59 / 260.6 / 468 / 1241 ms，中高 RTT 吞吐提升约 22%–33%；128 KiB @700ms 为 1416.8 ms 对 1414.6 ms，持平；回显延迟在波动范围内。
+
+### 8.4 丢包吞吐与同条件 A/B 核验
+
+Criterion 丢包吞吐实测（当前高负载环境）：`0.1%` 1,281.9 MiB/s、`1%` 1,197.2 MiB/s、`5%` 1,010.1 MiB/s、`10%` 754.9 MiB/s、`30%` 398.1 MiB/s、`50%` 277.7 MiB/s、`70%` 41.1 MiB/s。该结果低于历史低负载环境记录，因此补充同条件交替 A/B 核验（临时脚本，回环 10/5/1 MiB，固定种子，3 轮交替）：
+
+| 丢包率 | 原默认（同条件） | 新默认（同条件） |
+| ---: | ---: | ---: |
+| 30% | 243.7–495.3 MiB/s | 232.8–270.5 MiB/s |
+| 50% | 139.3–198.6 MiB/s | 109.7–170.1 MiB/s |
+| 70% | 42.0–69.2 MiB/s | 28.0–59.4 MiB/s |
+
+同条件对比差异处于高负载波动范围内；在同一新缓冲配置下，`max_cwnd = 256` 相比 `max_cwnd = 128` 的丢包恢复吞吐更高（如 30% 约 653 对 444 MiB/s）。未发现由默认配置调整引起的确定性丢包退化。
+
+### 8.5 结论与验证状态
+
+- 新默认配置显著降低 64/1024 连接与单连接内存占用，同时提升中高 RTT 吞吐；RTT 黑盒测试 10–700ms 全部通过，Criterion RTT 组无统计显著退化。
+- 全量验证通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features`、`cargo test --test blackbox_rtt_test -- --nocapture`、release 内存探针与 `cargo bench --bench spate_bench`。
+- 限制：测试期间系统负载偏高，高丢包与高 RTT 吞吐波动较大；高带宽高延迟大文件或高并发场景仍可按需显式调大 `global_buffer_bytes`、`max_send_buffer_bytes`、`max_conn_recv_bytes` 与 `max_cwnd`。

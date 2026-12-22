@@ -42,8 +42,8 @@ cargo test --test repro_ingress_socket_hijack -- --nocapture --test-threads=1
 # Issue #23 接收任务退出终止传播与重传不刷新空闲计时回归测试（已默认启用，2 个测试）
 cargo test --test repro_recv_error_termination -- --nocapture
 
-# Issue #25 复现测试（默认忽略，当前失败）：drop 全部 Connection 后发送预算阻塞写永不唤醒
-cargo test --test repro_connection_drop_wakes_blocked_writer -- --ignored --nocapture --test-threads=1
+# Issue #25 回归测试（已默认启用，3 个测试）：drop Connection 唤醒发送预算阻塞写入
+cargo test --test repro_connection_drop_wakes_blocked_writer -- --nocapture --test-threads=1
 
 # 限时阶梯压力测试（约 100 秒，120 秒硬超时）
 cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1
@@ -88,20 +88,20 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 
 ## 4. 质量与覆盖率
 
-- 单元测试：64/64 通过
+- 单元测试：65/65 通过
 - 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（含接收窗口溢出重传恢复回归测试 `e2e_recv_window_overflow_retransmits_instead_of_truncating`、30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
-- 新增黑盒测试：`tests/smoke_test.rs` 2/2、`tests/blackbox_functional_test.rs` 10/10、`tests/blackbox_boundary_test.rs` 12/12、`tests/blackbox_concurrency_test.rs` 6/6、`tests/blackbox_flow_control_test.rs` 12/12、`tests/blackbox_rtt_test.rs` 5/5、`tests/blackbox_dualstack_test.rs` 14/14、`tests/blackbox_brutal_test.rs` 6/6、`tests/blackbox_budget_brutal_test.rs` 5/5、`tests/blackbox_lifecycle_test.rs` 11/11、`tests/blackbox_idle_timeout_test.rs` 4/4，共 **87/87 通过**
+- 新增黑盒测试：`tests/smoke_test.rs` 2/2、`tests/blackbox_functional_test.rs` 10/10、`tests/blackbox_boundary_test.rs` 12/12、`tests/blackbox_concurrency_test.rs` 6/6、`tests/blackbox_flow_control_test.rs` 12/12、`tests/blackbox_rtt_test.rs` 5/5、`tests/blackbox_dualstack_test.rs` 14/14、`tests/blackbox_brutal_test.rs` 6/6、`tests/blackbox_budget_brutal_test.rs` 5/5、`tests/blackbox_lifecycle_test.rs` 13/13、`tests/blackbox_idle_timeout_test.rs` 4/4，共 **89/89 通过**
 - 既有高 RTT 回归测试：`tests/repro_wan_high_rtt.rs` **1/1 通过**（150ms RTT）
 - Issue #1 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_stream_quota_leak.rs` **6/6 通过**
 - Issue #2 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_close_reason.rs` **4/4 通过**
 - Issue #11 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_ingress_socket_hijack.rs` **1/1 通过**
 - Issue #23 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_recv_error_termination.rs` **2/2 通过**
-- Issue #25 复现测试（`#[ignore]`，当前复现失败）：`tests/repro_connection_drop_wakes_blocked_writer.rs` **0/1 通过**（2s 超时未唤醒，已提交 Issue #25）
+- Issue #25 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_connection_drop_wakes_blocked_writer.rs` **3/3 通过**
 - 限时阶梯压力测试（`#[ignore]`）：`tests/performance_stress_test.rs` 1/1 通过（100.12s，0 错误，历史实测；本次未重跑）
 - 文档测试 (`doctest`)：3/3 通过
-- 代码行覆盖率：实测 **97.69%**（`5900` 行中未覆盖 `136` 行，区域覆盖率 `97.70%`，函数覆盖率 `96.96%`，`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过）
+- 代码行覆盖率：实测 **97.71%**（`5940` 行中未覆盖 `136` 行，区域覆盖率 `97.71%`，函数覆盖率 `96.98%`，`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过）
 
-默认 `cargo test --workspace --all-features`：**171 passed, 2 ignored**（64 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 11 lifecycle + 4 idle_timeout + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 2 Issue #23 回归 + 3 doctest；`performance_stress_test` 与 Issue #25 复现测试 2 个 `#[ignore]`）。
+默认 `cargo test --workspace --all-features`：**177 passed, 1 ignored**（65 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 13 lifecycle + 4 idle_timeout + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 2 Issue #23 回归 + 3 Issue #25 回归 + 3 doctest；仅 `performance_stress_test` 1 个 `#[ignore]`）。
 
 ## 5. 黑盒测试与限时阶梯压测（`v0.1.2026122109`，基线 commit `24865e5`）
 
@@ -120,13 +120,13 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 | `tests/blackbox_dualstack_test.rs` | 14 | 是 | IPv4+IPv6 双栈同端口/通配/显式端口/反向入参绑定与 `local_addrs` 顺序；跨 socket 共享 `max_connections` 及关闭后跨族释放槽位；仅 IPv6 监听拒收 IPv4 且释放 IPv4 端口；非法监听地址 `InvalidInput` 与显式端口冲突回滚；IPv4-mapped `connect` 规范化与缺失地址族 `AddrNotAvailable`；跨地址族来回 ping-pong 迁移更新 `peer_addr` 与 ingress socket；同 CID 双 socket 并发及 16 个原始 UDP socket 并发首包只建一个连接只 accept 一次；8 任务并发 `close` 幂等、循环重绑与 `Drop` 释放监听 socket |
 | `tests/blackbox_brutal_test.rs` | 6 | 是 | PMTU 探测包全丢时回退到基础分片并保持普通帧不超过 `chunk_size`；`max_inflight_bytes=1/256` 极小窗口完整传输；`rto=250ms` 下初始 PTO 不被提前触发；100ms RTT 连续 3 轮尾包丢失 Tail Loss Probe 恢复；延迟 ACK 针对已被淘汰的原始 PN 仍能回收重传组并采样 RTT；接收窗口内乱序可重组、超窗帧丢弃不回 ACK、读后发送 `MaxStreamData` 更新并恢复尾部/FIN |
 | `tests/blackbox_budget_brutal_test.rs` | 5 | 是 | Issue #19 动态预算暴力：4 连接共享发送池逐连接释放份额重平衡；单连接 4 流共享发送池逐流释放份额重平衡；64 KiB 发送预算阻塞写入后关闭连接唤醒返回 `BrokenPipe`；未知 CID 纯 ACK 不创建路由/连接槽且 `Ack+Stream`/纯 Stream 正常建连；两连接共享发送池中 abort/drop 连接释放份额后另一连接扩容并完成数据传输 |
-| `tests/blackbox_lifecycle_test.rs` | 11 | 是 | endpoint close/drop 终止活跃连接并释放端口、致命接收错误终止全部路由（`idle_timeout=None`）、connection drop 后流 EOF/写错误与同 CID 复用、stream finish/零长度读写契约、空闲 flush 与关闭唤醒、`migrate_socket` 直调、迁移失败保持连接可用与关闭后迁移报错、endpoint close 唤醒预算阻塞写、stats 初值与关闭状态、全部协议帧变体往返 |
+| `tests/blackbox_lifecycle_test.rs` | 13 | 是 | endpoint close/drop 终止活跃连接并释放端口、致命接收错误终止全部路由（`idle_timeout=None`）、connection drop 后流 EOF/写错误与同 CID 复用、stream finish/零长度读写契约、空闲 flush 与关闭唤醒、`migrate_socket` 直调、迁移失败保持连接可用与关闭后迁移报错、endpoint close 唤醒预算阻塞写、Connection drop 与 Endpoint drop 唤醒预算阻塞写、stats 初值与关闭状态、全部协议帧变体往返 |
 | `tests/blackbox_idle_timeout_test.rs` | 4 | 是 | 持续往返流量刷新空闲计时（200ms RTT 延迟代理）、畸形报文不刷新空闲计时、连接间空闲超时隔离、迁移后空闲超时关闭 |
 | `tests/repro_stream_quota_leak.rs` | 6 | 是 | Issue #1 回归：双向完成释放配额（双侧 FIN 顺序）、活跃流共存及超限不静默 ACK 重传恢复 |
 | `tests/repro_close_reason.rs` | 4 | 是 | Issue #2 回归：reason 边界 0 / 9195（送达）与 9196 / 65535 / 65536 / 70000（返回 `InvalidInput` 且保持连接可用） |
 | `tests/repro_ingress_socket_hijack.rs` | 1 | 是 | Issue #11 回归：双栈连接收到另一地址族监听 socket 的非法报文后，不切换 `peer_addr`/ingress socket，后续合法回包正常送达 |
 | `tests/repro_recv_error_termination.rs` | 2 | 是 | Issue #23 回归：服务端 endpoint drop 后周期写入的 connected client 在 `idle_timeout` 内关闭且读端得到终止信号；静默对端下重传不刷新 `last_activity`，`idle_timeout` 仍触发关闭 |
-| `tests/repro_connection_drop_wakes_blocked_writer.rs` | 1 | `#[ignore]` | Issue #25 复现（当前失败）：drop 全部 `Connection` 后，发送预算已满而阻塞的流写入 2s 内未被唤醒 |
+| `tests/repro_connection_drop_wakes_blocked_writer.rs` | 3 | 是 | Issue #25 回归：drop 全部 `Connection` 唤醒发送预算阻塞写入、部分 clone drop 不提前终止、多流共享预算同时唤醒 |
 | `tests/performance_stress_test.rs` | 1 | `#[ignore]` | 7 阶段 64B 回显阶梯压测：预热 10s → 基准 20s → 阶梯 4×15s（并发 4/16/64/128）→ 恢复 10s |
 
 ### 5.2 已确认缺陷与回归说明
@@ -139,7 +139,7 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 | [#8](https://github.com/cherish-ltt/spate/issues/8) | P1 | PMTU 探测目标被当作普通合并上限导致超 MTU 大包；默认初始 RTO 过保守；尾部丢包恢复慢；在途上限硬编码 | `tests/blackbox_rtt_test.rs`（PMTU 合并、Tail Loss Probe、11 档 RTT）+ `tests/blackbox_brutal_test.rs`（PMTU 黑洞回退、配置 RTO、连续 TLP、延迟 ACK 旧 PN、极小在途上限）+ `tests/blackbox_functional_test.rs`（`max_inflight_bytes`） | **已修复（Spate 侧）**：PMTU 探测与普通发送严格分离并指数退避；默认 `rto = 70ms`、PTO 计入 `ack_delay`、新增约 `2×RTT` 的 Tail Loss Probe；`max_inflight_bytes` 默认 `2 MiB` 可配置；`lynn_tcp#116` 下游逐帧 flush 不在本仓库修改 |
 | [#11](https://github.com/cherish-ltt/spate/issues/11) | P2 | 双栈连接收到来自另一地址族监听 socket 的非法报文时，在校验前切换 ingress socket，导致后续合法回包超时 | `tests/repro_ingress_socket_hijack.rs`（1 个） | **已修复**：仅在报文通过快速路径结构检查或 `Packet::validate_bytes` 校验后切换 ingress socket，`cargo test --test repro_ingress_socket_hijack` 1/1 通过 |
 | [#23](https://github.com/cherish-ltt/spate/issues/23) | P1 | 接收任务因 `ECONNREFUSED` 等错误退出后 demux 不终止既有连接；重传发送刷新 `last_activity`，对端关闭后周期写入连接永不触发 `idle_timeout` | `tests/repro_recv_error_termination.rs`（2 个） | **已修复**：接收任务发送致命错误信号使 demux 退出并释放全部路由，连接 actor 终止并通知读端；重传、ACK 与流控探测不再刷新 `last_activity`，`cargo test --test repro_recv_error_termination` 2/2 通过 |
-| [#25](https://github.com/cherish-ltt/spate/issues/25) | P2 | drop 全部 `Connection` 句柄后，因发送预算耗尽阻塞的 `Stream` 写入永不唤醒 | `tests/repro_connection_drop_wakes_blocked_writer.rs`（1 个，`#[ignore]`） | **待修复**：`cargo test --test repro_connection_drop_wakes_blocked_writer -- --ignored --nocapture --test-threads=1` 当前 0/1 通过（2s 超时未唤醒） |
+| [#25](https://github.com/cherish-ltt/spate/issues/25) | P2 | drop 全部 `Connection` 句柄后，因发送预算耗尽阻塞的 `Stream` 写入永不唤醒 | `tests/repro_connection_drop_wakes_blocked_writer.rs`（3 个） | **已修复**：`ConnectionActor::drop` 调用 `terminate_actor()` 关闭连接与流发送预算并唤醒等待者，`cargo test --test repro_connection_drop_wakes_blocked_writer` 3/3 通过 |
 
 ### 5.3 限时阶梯压测实测（dev profile，单轮 100.12s，0 错误；历史实测，本次未重跑）
 

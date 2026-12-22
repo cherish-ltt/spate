@@ -1159,6 +1159,7 @@ struct ConnectionActor {
 
 impl Drop for ConnectionActor {
     fn drop(&mut self) {
+        self.terminate_actor();
         self.budget_pool.set_active(
             if self.send_active { -1 } else { 0 },
             if self.recv_active { -1 } else { 0 },
@@ -3987,6 +3988,49 @@ mod tests {
         let pkt = recv_packet(&peer).await;
         assert!(matches!(pkt.frames[0], Frame::Stream { .. }));
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn actor_drop_closes_budgets_and_wakes_blocked_writer() {
+        let mut h = make_actor(EndpointConfig::default()).await;
+        let mut stream = h.actor.add_stream(1);
+        let conn_budget = h.actor.send_budget_conn.clone();
+        let stream_budget = h.actor.send_budgets[&1].stream_budget.clone();
+        let stopped = h.actor.streams[&1].stopped_flag.clone();
+        let metrics = h.actor.metrics.clone();
+        conn_budget.try_reserve(conn_budget.limit()).unwrap();
+        stream_budget.try_reserve(stream_budget.limit()).unwrap();
+
+        let pn = h.actor.reliability.alloc_pn();
+        h.actor.reliability.on_packet_sent(
+            pn,
+            Instant::now(),
+            vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"pending") }],
+        );
+        let (tx, mut rx) = oneshot::channel();
+        h.actor.handle_cmd(ConnCmd::Flush { reply: tx }).await;
+        assert!(rx.try_recv().is_err());
+
+        let writer = tokio::spawn(async move { stream.write_all(b"blocked").await });
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!writer.is_finished(), "writer must block on exhausted budgets");
+
+        let ActorHarness { actor, .. } = h;
+        drop(actor);
+
+        let err = tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("blocked writer must wake when actor drops")
+            .expect("writer task panicked")
+            .expect_err("blocked writer must fail after actor drop");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(rx.await.unwrap().unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert!(conn_budget.is_closed());
+        assert!(stream_budget.is_closed());
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(metrics.closed.load(Ordering::Acquire));
     }
 
     #[tokio::test]

@@ -572,6 +572,82 @@ async fn lifecycle_blocked_writer_wakes_when_endpoint_closes() {
 }
 
 #[tokio::test]
+async fn lifecycle_blocked_writer_wakes_when_connection_drops() {
+    timeout(Duration::from_secs(15), async {
+        let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");
+        let raw_addr = raw.local_addr().expect("raw addr");
+        let cfg = EndpointConfig {
+            global_buffer_bytes: 128 * 1024,
+            send_budget_ratio: 50,
+            max_connections: 1,
+            max_send_buffer_bytes: 64 * 1024,
+            max_conn_recv_bytes: 64 * 1024,
+            ..quiet_config(Some(Duration::from_secs(30)))
+        };
+        let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
+        let conn = client.connect(raw_addr, 0xE10B).await.expect("connect");
+        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let payload = vec![0x5Au8; 256 * 1024];
+        let mut task = tokio::spawn(async move { stream.write_all(&payload).await });
+        wait_until(|| conn.stats().send_buffered_bytes == 64 * 1024, "writer to fill send budget")
+            .await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished(), "writer must block on full budget");
+        drop(conn);
+        let err = timeout(Duration::from_secs(2), &mut task)
+            .await
+            .expect("blocked writer did not wake on connection drop")
+            .expect("writer task panicked")
+            .expect_err("blocked writer must fail after connection drop");
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        client.close().await;
+        drop(raw);
+    })
+    .await
+    .expect("connection drop blocked writer test timed out");
+}
+
+#[tokio::test]
+async fn lifecycle_blocked_writer_wakes_when_endpoint_drops() {
+    timeout(Duration::from_secs(15), async {
+        let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");
+        let raw_addr = raw.local_addr().expect("raw addr");
+        let cfg = EndpointConfig {
+            global_buffer_bytes: 128 * 1024,
+            send_budget_ratio: 50,
+            max_connections: 1,
+            max_send_buffer_bytes: 64 * 1024,
+            max_conn_recv_bytes: 64 * 1024,
+            ..quiet_config(Some(Duration::from_secs(30)))
+        };
+        let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
+        let conn = client.connect(raw_addr, 0xE10C).await.expect("connect");
+        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let payload = vec![0x5Au8; 256 * 1024];
+        let mut task = tokio::spawn(async move { stream.write_all(&payload).await });
+        wait_until(|| conn.stats().send_buffered_bytes == 64 * 1024, "writer to fill send budget")
+            .await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished(), "writer must block on full budget");
+        drop(client);
+        let err = timeout(Duration::from_secs(2), &mut task)
+            .await
+            .expect("blocked writer did not wake on endpoint drop")
+            .expect("writer task panicked")
+            .expect_err("blocked writer must fail after endpoint drop");
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        drop(conn);
+        drop(raw);
+    })
+    .await
+    .expect("endpoint drop blocked writer test timed out");
+}
+
+#[tokio::test]
 async fn lifecycle_stats_initial_transfer_and_closed_state() {
     timeout(common::IO_TIMEOUT, async {
         let cfg = quiet_config(Some(Duration::from_secs(10)));

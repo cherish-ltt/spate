@@ -268,6 +268,68 @@ RTT 黑盒测试 `tests/blackbox_rtt_test.rs` 5/5 通过，所有延迟上限、
 - 当前默认套件：**153 passed, 1 ignored**（63 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 3 doctest）；`tests/blackbox_rtt_test.rs` 5/5 通过，延迟上限、完整性、重传阈值保持不变；`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 行覆盖率 **97.26%**。
 - 新增 `tests/blackbox_budget_brutal_test.rs` 5 个动态预算暴力测试与 `boundary_dynamic_budget_exact_thresholds` 精确阈值测试，覆盖多连接/多流共享池份额重平衡、阻塞写入关闭唤醒、未知 CID 纯 ACK 过滤、连接 abort/drop 释放共享份额与配置边界；连续 10 轮运行 5/5 通过，全量套件通过。
 
+### 6.3.4 预算调度修复与热路径零分配优化（未发布，opt 分支）
+
+测试环境：Apple M1 Pro（8 逻辑核，16 GiB）、macOS 27.2（arm64）、release profile、本地回环；同机系统负载较高（后台 load average 约 6–10），对比均在同一时段使用同一测量工具（`/tmp/spate-bench`，50 MiB 单流 / 10 MiB 丢包 / 128 KiB RTT bulk；配置与默认值完全一致，未调整任何窗口、缓冲区、并发或超时参数）。
+
+#### 0 RTT 本地回环（50 MiB，3 次实测）
+
+| 轮次 | `main`（`3e9bd5e`） | opt（`a180e48`） | 备注 |
+| :--- | :--- | :--- | :--- |
+| 1 | `134.86 ms / 370.8 MiB/s`，retx `0`，allocs `28,707`，RSS `68,928 KiB` | `82.25 ms / 607.9 MiB/s`，retx `37`，allocs `3,335`，RSS `69,120 KiB` | 基线快路径仍受 64 KiB 窗口停滞影响 |
+| 2 | `1720.33 ms / 29.1 MiB/s`，retx `12,024`，allocs `58,788`，RSS `78,512 KiB` | `54.59 ms / 916.0 MiB/s`，retx `88`，allocs `3,980`，RSS `69,680 KiB` | 基线慢路径 cwnd 跌至 15 |
+| 3 | `131.01 ms / 381.6 MiB/s`，retx `0`，allocs `28,990`，RSS `80,752 KiB` | `53.93 ms / 927.1 MiB/s`，retx `105`，allocs `3,833`，RSS `69,840 KiB` | |
+| 中位 | `134.86 ms / 370.8 MiB/s` | `54.59 ms / 916.0 MiB/s` | 耗时 `-59.5%`（`2.47x`），吞吐 `+147%` |
+| 分配/内存 | allocs 中位 `28,990`，RSS 中位 `78,512 KiB` | allocs 中位 `3,833`（`-86.8%`），RSS 中位 `69,680 KiB`（`-11.2%`） | 单次分配字节约 `106.7 MiB`（主要为应用负载与接收 Slab，与基线基本持平） |
+
+> 说明：`main` 的 `Criterion` 历史中位为 `6.90 s / 7.24 MiB/s`（慢路径偶发），修复后稳定在约 `54 ms / 900+ MiB/s`；本轮未提高任何配置参数，收益来自消除 `select!` 分支饥饿、窗口通告单调性与热路径分配/通道跳数。
+
+#### 丢包场景（单次 10 MiB，1 MiB@70%）
+
+| 丢包率 | `main` 耗时 / 吞吐 / retx | opt 耗时 / 吞吐 / retx | 变化 |
+| ---: | :--- | :--- | :--- |
+| 0.1% | `35.05 ms / 285.3 MiB/s / 1` | `15.08 ms / 663.2 MiB/s / 10` | 耗时 `-57%`；低损档 retx 增加来自激进默认尾包/PTO 策略，符合 `AGENTS.md` 11.8 |
+| 1% | `21.11 ms / 473.7 MiB/s / 17` | `12.34 ms / 810.5 MiB/s / 30` | 耗时 `-42%` |
+| 5% | `157.53 ms / 63.5 MiB/s / 2,075` | `19.65 ms / 509.0 MiB/s / 85` | 耗时 `-87.5%`，retx `-95.9%` |
+| 10% | `13.07 ms / 765.3 MiB/s / 153` | `12.61 ms / 793.1 MiB/s / 165` | 持平 |
+| 30% | `12.79 ms / 781.9 MiB/s / 599` | `15.50 ms / 645.2 MiB/s / 701` | 单次波动区间内（同机重复运行 opt 约 `12.2–20.9 ms`） |
+| 50% | `13.56 ms / 368.6 MiB/s / 713` | `8.61 ms / 580.8 MiB/s / 756` | 耗时 `-36%` |
+| 70% | `4.24 ms / 235.9 MiB/s / 806` | `4.53 ms / 220.6 MiB/s / 806` | 持平（波动区间内） |
+
+#### 10–700ms RTT 延迟代理（3×1KB 回显，单次实测）
+
+| RTT | `main` 耗时 | opt 耗时 | 变化 |
+| ---: | ---: | ---: | ---: |
+| 10ms | 12.48 ms | 12.77 ms | +2.3% |
+| 50ms | 53.26 ms | 52.20 ms | -2.0% |
+| 100ms | 103.51 ms | 103.13 ms | -0.4% |
+| 200ms | 204.39 ms | 203.58 ms | -0.4% |
+| 300ms | 305.58 ms | 306.49 ms | +0.3% |
+| 400ms | 405.26 ms | 408.54 ms | +0.8% |
+| 500ms | 503.12 ms | 506.86 ms | +0.7% |
+| 600ms | 604.00 ms | 603.69 ms | -0.1% |
+| 700ms | 707.90 ms | 704.27 ms | -0.5% |
+
+- 128 KiB 单向 `rtt_bulk` 单次运行受本地调度与初始重传随机性影响，同机基线与 opt 均出现 10–30% 波动（opt 各档耗时约 `53–2117 ms`，基线约 `38–1821 ms`）；未调整任何 RTT 阈值，`tests/blackbox_rtt_test.rs` 5/5 通过，默认参数保持 `rto = 70ms`、`max_inflight_bytes = 2 MiB`。
+- 全量 `cargo test --workspace --all-features` **153 passed / 1 ignored**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo llvm-cov --workspace --all-features --no-report -- --test-threads=1` + `cargo llvm-cov report --summary-only --fail-under-lines 80` 行覆盖率 **97.64%**（`connection.rs` 98.15%、`endpoint.rs` 96.08%、`stream.rs` 96.79%、`protocol.rs` 99.71%、`budget.rs` 92.86%）。说明：默认并行 `llvm-cov` 下 `tests/blackbox_budget_brutal_test.rs` 的 `budget_brutal_multi_stream_send_shares_rebalance` 存在既有 10s 超时抖动（`main` 基线同样可复现，单线程或普通 `cargo test` 稳定通过），因此覆盖率采集使用单线程执行，未修改测试阈值。
+
+#### Criterion 仓库基准（`cargo bench --bench spate_bench`，10 样本）
+
+| 场景 | 中位耗时 | 中位吞吐 | 相对上次保存基线（`main`） |
+| :--- | ---: | ---: | :--- |
+| `spate_throughput/single_stream_50mb_loopback` | `46.011 ms` | `1.0612 GiB/s` | 耗时 `-99.356%`，吞吐 `+15420%`（`6.90 s → 46 ms`，`150x`） |
+| `spate_loss_throughput/0.1pct` | `8.7691 ms` | `1.1136 GiB/s` | — |
+| `spate_loss_throughput/1pct` | `7.7178 ms` | `1.2653 GiB/s` | — |
+| `spate_loss_throughput/5pct` | `8.9882 ms` | `1.0865 GiB/s` | — |
+| `spate_loss_throughput/10pct` | `12.292 ms` | `813.56 MiB/s` | — |
+| `spate_loss_throughput/30pct` | `13.821 ms` | `723.55 MiB/s` | — |
+| `spate_loss_throughput/50pct` | `10.339 ms` | `483.63 MiB/s` | — |
+| `spate_loss_throughput/70pct` | `9.7772 ms` | `102.28 MiB/s` | — |
+| `spate_rtt_latency/10ms..700ms` | `17.214 / 57.159 / 109.56 / 209.42 / 308.12 / 408.00 / 506.86 / 607.49 / 707.87 ms` | — | 波动 `-7.0% .. +2.3%`（10ms 与 50ms 改善，其余在统计噪声内） |
+| `spate_rtt_throughput/10ms..700ms` | `45.428 / 134.95 / 227.58 / 457.45 / 742.99 / 945.22 / 1.1704 s / 1.3396 s / 1.4874 s` | `2.75 MiB/s / 948 KiB/s / 562 KiB/s / 280 KiB/s / 172 KiB/s / 135 KiB/s / 109 KiB/s / 95.5 KiB/s / 86.1 KiB/s` | 全部 `p > 0.05`，无显著退化 |
+
+> 说明：Criterion 的 `change` 对比为仓库 `target/criterion` 中上次保存的 `main` 基线；`spate_loss_throughput` 与 `spate_rtt_throughput` 为优化前已存在的基准场景，场景枚举与测试计数未变。
+
 ### 6.4 测试结论
 
 1. **小消息延迟符合预期**：10–700ms RTT（含 270ms/540ms）下 3×1KB 回显耗时基本等于 `1 × RTT + 3–15ms`，未出现此前约 2 秒级延迟放大；PMTU 探测与普通发送已严格分离，预热后 3×1KB 合并发送不产生超过 `chunk_size + 35` 的数据报。

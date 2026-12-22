@@ -34,6 +34,8 @@ pub(crate) struct StreamFlowControl {
     pub(crate) send_activity: Arc<SendActivityTracker>,
     pub(crate) stopped: Arc<AtomicBool>,
     pub(crate) read_credits: Arc<AtomicU64>,
+    pub(crate) credits_dirty: Arc<AtomicBool>,
+    pub(crate) dropped_dirty: Arc<AtomicBool>,
     pub(crate) handle_dropped: Arc<AtomicBool>,
     pub(crate) credit_notify: Arc<Notify>,
 }
@@ -166,8 +168,10 @@ impl ByteBudget {
     }
 
     pub(crate) fn set_limit(&self, limit: usize) {
-        self.limit.store(limit.max(1), Ordering::Release);
-        self.notify.notify_waiters();
+        let limit = limit.max(1);
+        if self.limit.swap(limit, Ordering::AcqRel) != limit {
+            self.notify.notify_waiters();
+        }
     }
 
     pub(crate) fn close(&self) {
@@ -193,7 +197,7 @@ impl ByteBudget {
 ///
 /// The buffer stores transport byte ranges only; application message boundaries are not
 /// preserved and contiguous ranges may be yielded as separate chunks.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct StreamRecvBuffer {
     next_offset: u64,
     ooo_buffer: BTreeMap<u64, Bytes>,
@@ -202,22 +206,10 @@ pub struct StreamRecvBuffer {
     fin_offset: Option<u64>,
 }
 
-impl Default for StreamRecvBuffer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl StreamRecvBuffer {
     /// Creates an empty receive buffer starting at offset 0.
     pub fn new() -> Self {
-        Self {
-            next_offset: 0,
-            ooo_buffer: BTreeMap::new(),
-            ooo_bytes: 0,
-            ready: VecDeque::new(),
-            fin_offset: None,
-        }
+        Self::default()
     }
 
     pub fn ooo_bytes(&self) -> usize {
@@ -410,6 +402,7 @@ pub struct Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.flow.handle_dropped.store(true, Ordering::Release);
+        self.flow.dropped_dirty.store(true, Ordering::Release);
         self.flow.credit_notify.notify_one();
         self.flow.stream_budget.close();
     }
@@ -530,7 +523,9 @@ impl AsyncRead for Stream {
         }
         if copied > 0 {
             self.flow.read_credits.fetch_add(copied as u64, Ordering::Relaxed);
-            self.flow.credit_notify.notify_one();
+            if !self.flow.credits_dirty.swap(true, Ordering::AcqRel) {
+                self.flow.credit_notify.notify_one();
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -597,15 +592,10 @@ impl AsyncWrite for Stream {
                 StreamWriteCmd::Data { stream_id, data: slab.split().freeze() }
             });
             match res {
-                Poll::Ready(Ok(())) => {
+                Poll::Ready(res) => {
                     self.budget_acquired = false;
                     self.budgeted_len = 0;
-                    return Poll::Ready(Ok(chunk_len));
-                },
-                Poll::Ready(Err(err)) => {
-                    self.budget_acquired = false;
-                    self.budgeted_len = 0;
-                    return Poll::Ready(Err(err));
+                    return Poll::Ready(res.map(|()| chunk_len));
                 },
                 Poll::Pending => return Poll::Pending,
             }
@@ -650,6 +640,8 @@ mod tests {
             send_activity: SendActivityTracker::new(),
             stopped: Arc::new(AtomicBool::new(false)),
             read_credits: Arc::new(AtomicU64::new(0)),
+            credits_dirty: Arc::new(AtomicBool::new(false)),
+            dropped_dirty: Arc::new(AtomicBool::new(false)),
             handle_dropped: Arc::new(AtomicBool::new(false)),
             credit_notify: Arc::new(Notify::new()),
         }

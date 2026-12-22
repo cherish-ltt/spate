@@ -164,6 +164,30 @@ impl PeerState {
     fn is_complete(&self, cid: u64, stream_id: u64) -> bool {
         self.streams.get(&(cid, stream_id)).is_some_and(StreamRecord::complete)
     }
+
+    fn summary(&self) -> String {
+        let mut streams: Vec<String> = self
+            .streams
+            .iter()
+            .map(|(&(cid, stream_id), record)| {
+                format!(
+                    "{cid:#x}/{stream_id}: {}/{} max_end={} fin={}",
+                    record.filled,
+                    record.expected.len(),
+                    record.max_end,
+                    record.saw_fin
+                )
+            })
+            .collect();
+        streams.sort();
+        let pending_stream: usize = self.pending_stream.values().map(Vec::len).sum();
+        format!(
+            "streams=[{}] pending_control={} pending_stream={pending_stream} auto_ack={:?}",
+            streams.join(", "),
+            self.pending_control.values().map(Vec::len).sum::<usize>(),
+            self.auto_ack
+        )
+    }
 }
 
 async fn peer_recv_loop(sock: Arc<UdpSocket>, state: Arc<Mutex<PeerState>>, notify: Arc<Notify>) {
@@ -199,6 +223,7 @@ async fn peer_recv_loop(sock: Arc<UdpSocket>, state: Arc<Mutex<PeerState>>, noti
             sock.send_to(&bytes, src).await.expect("raw send");
         }
         notify.notify_waiters();
+        tokio::task::yield_now().await;
     }
 }
 
@@ -300,7 +325,8 @@ impl RawBudgetPeer {
         })
         .await;
         if res.is_err() {
-            panic!("timed out waiting for {what}");
+            let st = self.state.lock().expect("peer state");
+            panic!("timed out waiting for {what}: {}", st.summary());
         }
     }
 

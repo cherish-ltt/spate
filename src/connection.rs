@@ -333,12 +333,12 @@ impl ReliabilityState {
                 if !self.dup_group.is_empty()
                     && let Some(gid) = self.dup_group.remove(&pn)
                 {
-                    self.remove_dup_group(gid, &mut frames);
+                    self.remove_dup_group(gid, &mut frames, false);
                 }
                 (sent_at, frames)
             } else if let Some((gid, orig_sent_at)) = self.retx_aliases.remove(&pn) {
                 let mut frames = self.frame_vec();
-                self.remove_dup_group(gid, &mut frames);
+                self.remove_dup_group(gid, &mut frames, true);
                 (orig_sent_at, frames)
             } else {
                 return None;
@@ -354,14 +354,31 @@ impl ReliabilityState {
         Some(sent_at)
     }
 
-    fn remove_dup_group(&mut self, gid: u64, retired_frames: &mut Vec<Frame>) {
-        while let Some((&sib, _)) = self.dup_group.iter().find(|&(_, &g)| g == gid) {
+    /// Retires all siblings in duplicate group `gid`. Sibling frames are copies of the primary
+    /// frames, so only the alias path (whose primary frames were moved on retransmission) needs to
+    /// collect one sibling's frames for send-budget accounting.
+    fn remove_dup_group(
+        &mut self,
+        gid: u64,
+        retired_frames: &mut Vec<Frame>,
+        collect_frames: bool,
+    ) {
+        let mut siblings = std::mem::take(&mut self.group_scratch);
+        siblings.clear();
+        siblings.extend(self.dup_group.iter().filter(|&(_, &g)| g == gid).map(|(&pn, _)| pn));
+        let mut collected = !collect_frames;
+        for sib in siblings.drain(..) {
             self.dup_group.remove(&sib);
             if let Some((_, mut frames)) = self.inflight_packets.remove(&sib) {
-                retired_frames.append(&mut frames);
+                if !collected {
+                    retired_frames.append(&mut frames);
+                    collected = true;
+                }
                 self.recycle_frame_vec(frames);
             }
         }
+        siblings.clear();
+        self.group_scratch = siblings;
         if !self.retx_aliases.is_empty() {
             self.retx_aliases.retain(|_, (g, _)| *g != gid);
         }
@@ -620,20 +637,24 @@ impl ReliabilityState {
                 self.recycle_frame_vec(frames);
                 continue;
             }
-            for _copy in 0..=extra {
+            for copy in 0..=extra {
                 let new_pn = self.alloc_pn();
-                let mut inflight_frames = self.frame_vec();
-                inflight_frames.extend(frames.iter().cloned());
-                self.inflight_packets.insert(new_pn, (now, inflight_frames));
-                self.dup_group.insert(new_pn, gid);
                 let mut packet_frames = self.frame_vec();
                 packet_frames.extend(frames.iter().cloned());
+                let inflight_frames = if copy == extra {
+                    std::mem::take(&mut frames)
+                } else {
+                    let mut inflight_frames = self.frame_vec();
+                    inflight_frames.extend(frames.iter().cloned());
+                    inflight_frames
+                };
+                self.inflight_packets.insert(new_pn, (now, inflight_frames));
+                self.dup_group.insert(new_pn, gid);
                 packets.push(Packet {
                     header: PacketHeader { cid, pn: new_pn },
                     frames: packet_frames,
                 });
             }
-            self.recycle_frame_vec(frames);
         }
         seen_groups.clear();
         self.group_scratch = seen_groups;
@@ -693,32 +714,36 @@ impl SendBudget {
         let old = self.acked_offset;
         let mut start = offset.max(self.acked_offset);
         let mut finish = end;
-        let keys: Vec<u64> = self
-            .acked_ranges
-            .range(..=finish)
-            .filter(|&(_, &range_end)| range_end >= start)
-            .map(|(&k, _)| k)
-            .collect();
-        for key in keys {
-            if let Some(range_end) = self.acked_ranges.remove(&key) {
-                start = start.min(key);
-                finish = finish.max(range_end);
-            }
+        if start == self.acked_offset {
+            self.acked_offset = finish;
+            self.absorb_acked_ranges();
+            return self.acked_offset - old;
         }
-        if start <= self.acked_offset {
-            self.acked_offset = self.acked_offset.max(finish);
-            while let Some((&key, &range_end)) = self.acked_ranges.first_key_value() {
-                if key <= self.acked_offset {
-                    self.acked_ranges.pop_first();
-                    self.acked_offset = self.acked_offset.max(range_end);
-                } else {
-                    break;
-                }
-            }
-        } else {
-            self.acked_ranges.insert(start, finish);
+        loop {
+            let overlap = self
+                .acked_ranges
+                .range(..=finish)
+                .rev()
+                .find(|&(_, &range_end)| range_end >= start)
+                .map(|(&key, &range_end)| (key, range_end));
+            let Some((key, range_end)) = overlap else { break };
+            self.acked_ranges.remove(&key);
+            start = start.min(key);
+            finish = finish.max(range_end);
         }
+        self.acked_ranges.insert(start, finish);
         self.acked_offset - old
+    }
+
+    fn absorb_acked_ranges(&mut self) {
+        while let Some((&key, &range_end)) = self.acked_ranges.first_key_value() {
+            if key <= self.acked_offset {
+                self.acked_ranges.pop_first();
+                self.acked_offset = self.acked_offset.max(range_end);
+            } else {
+                break;
+            }
+        }
     }
 }
 
@@ -1337,6 +1362,7 @@ impl ConnectionActor {
             self.acked_scratch = acked;
             return;
         }
+        acked.sort_unstable_by_key(|&(stream_id, offset, _)| (stream_id, offset));
         let mut releases = std::mem::take(&mut self.release_scratch);
         releases.clear();
         for &(stream_id, offset, len) in &acked {
@@ -1347,7 +1373,14 @@ impl ConnectionActor {
                 continue;
             }
             let delta = budget.record_ack(offset, len) as usize;
-            if delta > 0 {
+            if delta == 0 {
+                continue;
+            }
+            if let Some(last) = releases.last_mut()
+                && last.0 == stream_id
+            {
+                last.1 += delta;
+            } else {
                 releases.push((stream_id, delta));
             }
         }
@@ -2075,58 +2108,64 @@ impl ConnectionActor {
         let Some(end) = offset.checked_add(data.len() as u64) else {
             return (false, true);
         };
-        let (stream_end, bytes_read, recv_stopped) = {
-            let state = self.streams.get(&stream_id).expect("stream present");
-            (state.recv_end, state.bytes_read, state.recv_stopped)
-        };
-        let stream_unread = stream_end.saturating_sub(bytes_read);
-        let active_streams = if stream_unread == 0 && !recv_stopped {
-            self.active_recv_streams + 1
-        } else {
-            self.active_recv_streams.max(1)
-        };
-        let stream_window = self.recv_stream_window(active_streams);
-        let conn_limit =
-            self.sent_max_data.max(self.conn_bytes_read.saturating_add(self.recv_conn_window));
-        let state = self.streams.get_mut(&stream_id).expect("stream present");
-        if recv_stopped {
+        let (eof, peer_filled_window) = {
+            let state = self.streams.get_mut(&stream_id).expect("stream present");
+            let (stream_end, bytes_read, recv_stopped) =
+                (state.recv_end, state.bytes_read, state.recv_stopped);
+            if recv_stopped {
+                if data.is_empty() {
+                    state.peer_fin_seen = true;
+                }
+                return (state.recv_buf.is_eof() || state.peer_fin_seen, false);
+            }
+            let stream_unread = stream_end.saturating_sub(bytes_read);
+            let active_streams = if stream_unread == 0 {
+                self.active_recv_streams + 1
+            } else {
+                self.active_recv_streams.max(1)
+            };
+            let floor = (RECV_STREAM_FLOOR as u64).min(self.recv_conn_window.max(1));
+            let share = self.recv_conn_window / (active_streams.max(1) as u64);
+            let stream_window = share.max(floor).max(1);
+            let conn_limit =
+                self.sent_max_data.max(self.conn_bytes_read.saturating_add(self.recv_conn_window));
+            let new_bytes = end.saturating_sub(stream_end);
+            let stream_limit =
+                state.sent_max_stream_data.max(bytes_read.saturating_add(stream_window));
+            if end > stream_limit || self.conn_bytes_recvd.saturating_add(new_bytes) > conn_limit {
+                return (false, true);
+            }
+            if new_bytes > 0 {
+                if stream_unread == 0 {
+                    self.active_recv_streams += 1;
+                }
+                state.recv_end = end;
+                self.conn_bytes_recvd = self.conn_bytes_recvd.saturating_add(new_bytes);
+                self.conn_unread_bytes = self.conn_unread_bytes.saturating_add(new_bytes as usize);
+            }
             if data.is_empty() {
                 state.peer_fin_seen = true;
             }
-            return (state.recv_buf.is_eof() || state.peer_fin_seen, false);
-        }
-        let new_bytes = end.saturating_sub(stream_end);
-        let stream_limit = state.sent_max_stream_data.max(bytes_read.saturating_add(stream_window));
-        if end > stream_limit || self.conn_bytes_recvd.saturating_add(new_bytes) > conn_limit {
-            return (false, true);
-        }
-        if new_bytes > 0 {
-            if stream_unread == 0 {
-                self.active_recv_streams += 1;
+            let in_order = if state.recv_buf.try_deliver_in_order(offset, data.len()) {
+                Some(data)
+            } else {
+                state.recv_buf.insert(offset, data);
+                None
+            };
+            for ready in
+                in_order.into_iter().chain(std::iter::from_fn(|| state.recv_buf.pop_ready()))
+            {
+                if state.app_tx.as_ref().is_some_and(|tx| tx.send(ready).is_err()) {
+                    state.app_tx = None;
+                    break;
+                }
             }
-            state.recv_end = end;
-            self.conn_bytes_recvd = self.conn_bytes_recvd.saturating_add(new_bytes);
-            self.conn_unread_bytes = self.conn_unread_bytes.saturating_add(new_bytes as usize);
-        }
-        if data.is_empty() {
-            state.peer_fin_seen = true;
-        }
-        let in_order = if state.recv_buf.try_deliver_in_order(offset, data.len()) {
-            Some(data)
-        } else {
-            state.recv_buf.insert(offset, data);
-            None
+            let eof = state.recv_buf.is_eof();
+            let peer_filled_window =
+                self.conn_bytes_recvd >= self.sent_max_data || end >= state.sent_max_stream_data;
+            (eof, new_bytes > 0 && peer_filled_window)
         };
-        for ready in in_order.into_iter().chain(std::iter::from_fn(|| state.recv_buf.pop_ready())) {
-            if state.app_tx.as_ref().is_some_and(|tx| tx.send(ready).is_err()) {
-                state.app_tx = None;
-                break;
-            }
-        }
-        let eof = state.recv_buf.is_eof();
-        let peer_filled_window =
-            self.conn_bytes_recvd >= self.sent_max_data || end >= state.sent_max_stream_data;
-        if new_bytes > 0 && peer_filled_window {
+        if peer_filled_window {
             self.refresh_recv_advertisements();
         }
         (eof, false)
@@ -2568,11 +2607,12 @@ impl ConnectionActor {
     }
 
     fn maybe_notify_flush_waiters(&mut self) {
-        if self.is_flushed() {
-            self.flush_waiters.drain(..).for_each(|w| {
-                let _ = w.send(Ok(()));
-            });
+        if self.flush_waiters.is_empty() || !self.is_flushed() {
+            return;
         }
+        self.flush_waiters.drain(..).for_each(|w| {
+            let _ = w.send(Ok(()));
+        });
     }
 }
 

@@ -148,7 +148,7 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 - 延迟注入：`tests/common/rtt_proxy.rs` 在本地回环上启动 UDP 延迟代理，按 `RTT / 2` 双向延迟转发报文；测试覆盖 `10ms`、`50ms`、`100ms`、`200ms`、`270ms`、`300ms`、`400ms`、`500ms`、`540ms`、`600ms`、`700ms` RTT 共 11 档（`270ms`/`540ms` 对应 issue #8 现场场景）。
   - 分段依据：10ms 代表同可用区/低延迟内网；50ms、100ms 代表同城或跨可用区；200ms、270ms、300ms 代表跨地域/高延迟云；400–700ms（含 540ms）代表跨洋或极端高延迟链路。150ms 由既有 `tests/repro_wan_high_rtt.rs` 单独覆盖。
 - 黑盒测试：`tests/blackbox_rtt_test.rs`（5 个默认测试），使用默认 `EndpointConfig`（仅关闭 `log_migrations`，默认 `rto = 70ms`、`max_inflight_bytes = 2 MiB`）：
-  - `rtt_small_message_echo_meets_latency_bounds`：连续发送 3 条 1KB 消息并回显，校验数据一致性与回显耗时上限 `RTT + 150ms`；10ms 档要求 0 重传，其余档校验重传数上限（`<= 40`，因新增初始 `MaxData`/`MaxStreamData` 可靠控制帧的 PTO 重传，实测峰值 30）。
+  - `rtt_small_message_echo_meets_latency_bounds`：连续发送 3 条 1KB 消息并回显，校验数据一致性与回显耗时上限 `RTT + 150ms`；10ms 档要求 0 重传，其余档校验重传数上限（`<= 40`，因新增初始 `MaxData`/`MaxStreamData` 可靠控制帧的 PTO 重传，实测峰值 7；阈值保留历史峰值 30 余量）。
   - `rtt_bulk_transfer_completes_within_bounds`：单向传输 128 KiB 并 `finish` + `flush`，校验数据完整性、耗时上限 `2 × RTT + 300ms`；10ms 档要求 0 重传，其余档校验重传数上限（`<= 256`）。
   - `rtt_pmtu_warmup_merge_never_exceeds_chunk_size`：2 次 ACK 预热后连续写 3×1KB 单次 flush，断言非探测 UDP 数据报不超过 `chunk_size + 35 = 1372B`、流帧载荷不超过 `1337B`；随后队列凑满 `4096B` 时触发探测包并升级分片。
   - `rtt_tail_loss_probe_recovers_before_full_pto`：200ms RTT 下先建立 RTT 样本，再丢弃 512B 尾包首次发送，验证 Tail Loss Probe 触发且恢复耗时 `< 3 × RTT + 150ms`（实测约 634ms，完整 PTO 路径约 825ms）。
@@ -159,35 +159,35 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 
 | RTT | 3×1KB 回显耗时 | 回显重传 | 128 KiB 传输耗时 | 传输重传 |
 | ---: | ---: | ---: | ---: | ---: |
-| 10ms | 15.00 ms | 0 | 29.20 ms | 0 |
-| 50ms | 53.20 ms | 0 | 111.75 ms | 0 |
-| 100ms | 105.02 ms | 3 | 214.74 ms | 64 |
-| 200ms | 206.03 ms | 3 | 427.39 ms | 64 |
-| 270ms | 276.12 ms | 9 | 563.39 ms | 64 |
-| 300ms | 306.99 ms | 9 | 618.13 ms | 128 |
-| 400ms | 406.04 ms | 9 | 817.06 ms | 128 |
-| 500ms | 504.44 ms | 15 | 1021.42 ms | 192 |
-| 540ms | 545.11 ms | 15 | 1095.67 ms | 192 |
-| 600ms | 605.35 ms | 15 | 1216.51 ms | 192 |
-| 700ms | 705.33 ms | 15 | 1415.01 ms | 192 |
+| 10ms | 15.04 ms | 0 | 32.07 ms | 0 |
+| 50ms | 56.11 ms | 0 | 118.44 ms | 0 |
+| 100ms | 107.58 ms | 1 | 215.04 ms | 1 |
+| 200ms | 209.65 ms | 3 | 415.46 ms | 3 |
+| 270ms | 275.00 ms | 3 | 555.27 ms | 3 |
+| 300ms | 304.12 ms | 5 | 616.93 ms | 5 |
+| 400ms | 405.87 ms | 5 | 833.19 ms | 5 |
+| 500ms | 503.39 ms | 5 | 1015.06 ms | 5 |
+| 540ms | 546.45 ms | 5 | 1109.94 ms | 7 |
+| 600ms | 614.26 ms | 7 | 1217.71 ms | 7 |
+| 700ms | 707.69 ms | 7 | 1436.30 ms | 7 |
 
-> 注：默认 `rto = 70ms` 采用性能优先取向，RTT 超过初始 70ms 等待时间后会主动重传以换取更快恢复，因此高 RTT 档存在初始重传属于预期行为（重传数随调度与分片合并略有波动）；测试保留 10ms 档 0 重传断言，其余档校验延迟上限、完整性与重传上限。Tail Loss Probe 实测：`200ms` RTT 下丢弃尾包后约 `634ms` 完成恢复（断言上限 `750ms`）。
+> 注：默认 `rto = 70ms` 采用性能优先取向；首轮 PTO 在尚无 RTT 样本时仅探测最旧过期包，高 RTT 档重传由历史 `64–192`（传输）/`3–15`（回显）降至 `1–7`；重传数随调度与分片合并略有波动，测试保留 10ms 档 0 重传断言，其余档校验延迟上限、完整性与重传上限。Tail Loss Probe 实测：`200ms` RTT 下丢弃尾包后约 `645ms` 完成恢复（断言上限 `750ms`）。
 
 流控 RTT 实测（`rtt_flow_control_window_updates_complete_within_bounds`，dev profile，`--nocapture --test-threads=1`）：
 
 | RTT | 256 KiB 流控传输耗时 | 上限 (`4 × RTT + 300ms`) |
 | ---: | ---: | ---: |
-| 10ms | 51.57 ms | 340 ms |
-| 50ms | 171.36 ms | 500 ms |
-| 100ms | 319.84 ms | 700 ms |
-| 200ms | 623.26 ms | 1.10 s |
-| 300ms | 925.77 ms | 1.50 s |
-| 400ms | 1.222 s | 1.90 s |
-| 500ms | 1.529 s | 2.30 s |
+| 10ms | 53.52 ms | 340 ms |
+| 50ms | 175.32 ms | 500 ms |
+| 100ms | 345.06 ms | 700 ms |
+| 200ms | 625.58 ms | 1.10 s |
+| 300ms | 928.72 ms | 1.50 s |
+| 400ms | 1.227 s | 1.90 s |
+| 500ms | 1.526 s | 2.30 s |
 | 600ms | 1.822 s | 2.70 s |
-| 700ms | 2.122 s | 3.10 s |
+| 700ms | 2.125 s | 3.10 s |
 
-> 阈值调整实测依据：新增可靠控制帧后，回显测试重传数由峰值 15 升至实测 30（0/5/15/30），阈值由 `<= 15` 调至 `<= 40`；`tests/repro_wan_high_rtt.rs` 在 150ms RTT 下实测重传数为 3，阈值由 `<= 2` 调至 `<= 6`；流控 RTT 测试采用 `4 × RTT + 300ms` 上限，实测最大耗时 `2.122s`（700ms 档）仍留有约 1s 余量，覆盖多轮窗口更新往返延迟且不掩盖退化。
+> 阈值调整实测依据：新增可靠控制帧后，回显测试重传数由峰值 15 升至实测 30（0/5/15/30），阈值由 `<= 15` 调至 `<= 40`；`tests/repro_wan_high_rtt.rs` 在 150ms RTT 下实测重传数为 3，阈值由 `<= 2` 调至 `<= 6`；流控 RTT 测试采用 `4 × RTT + 300ms` 上限，实测最大耗时 `2.125s`（700ms 档）仍留有约 1s 余量，覆盖多轮窗口更新往返延迟且不掩盖退化。
 
 ### 6.3 RTT 基准实测（Criterion，release bench profile，10 samples）
 
@@ -311,7 +311,7 @@ RTT 黑盒测试 `tests/blackbox_rtt_test.rs` 5/5 通过，所有延迟上限、
 | 700ms | 707.90 ms | 704.27 ms | -0.5% |
 
 - 128 KiB 单向 `rtt_bulk` 单次运行受本地调度与初始重传随机性影响，同机基线与 opt 均出现 10–30% 波动（opt 各档耗时约 `53–2117 ms`，基线约 `38–1821 ms`）；未调整任何 RTT 阈值，`tests/blackbox_rtt_test.rs` 5/5 通过，默认参数保持 `rto = 70ms`、`max_inflight_bytes = 2 MiB`。
-- 全量 `cargo test --workspace --all-features` **153 passed / 1 ignored**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo llvm-cov --workspace --all-features --no-report -- --test-threads=1` + `cargo llvm-cov report --summary-only --fail-under-lines 80` 行覆盖率 **97.64%**（`connection.rs` 98.15%、`endpoint.rs` 96.08%、`stream.rs` 96.79%、`protocol.rs` 99.71%、`budget.rs` 92.86%）。说明：默认并行 `llvm-cov` 下 `tests/blackbox_budget_brutal_test.rs` 的 `budget_brutal_multi_stream_send_shares_rebalance` 存在既有 10s 超时抖动（`main` 基线同样可复现，单线程或普通 `cargo test` 稳定通过），因此覆盖率采集使用单线程执行，未修改测试阈值。
+- 全量 `cargo test --workspace --all-features` **153 passed / 1 ignored**；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo llvm-cov --workspace --all-features --no-report -- --test-threads=1` + `cargo llvm-cov report --summary-only --fail-under-lines 80` 行覆盖率 **97.64%**（`connection.rs` 98.15%、`endpoint.rs` 96.08%、`stream.rs` 96.79%、`protocol.rs` 99.71%、`budget.rs` 92.86%）。说明：默认并行 `llvm-cov` 下 `tests/blackbox_budget_brutal_test.rs` 的 `budget_brutal_multi_stream_send_shares_rebalance` 存在既有 10s 超时抖动（`main` 基线同样可复现，单线程或普通 `cargo test` 稳定通过），因此覆盖率采集使用单线程执行，未修改测试阈值；该抖动已在 commit `4732895` 中修复（原始对端刻意不 ACK 非释放流，高负载下超过 `rto` 后激进 PTO 副本占满测试端 `512` 包 `cwnd` 并阻塞最后流 1 字节与 FIN；测试端调整为 `initial_cwnd = max_cwnd = 2048`、`max_inflight_bytes = 16 MiB` 以隔离 PTO 副本，对端行为与全部断言保持不变，高负载 8 核竞争循环 300 次通过）。
 
 #### Criterion 仓库基准（`cargo bench --bench spate_bench`，10 样本）
 
@@ -329,6 +329,54 @@ RTT 黑盒测试 `tests/blackbox_rtt_test.rs` 5/5 通过，所有延迟上限、
 | `spate_rtt_throughput/10ms..700ms` | `45.428 / 134.95 / 227.58 / 457.45 / 742.99 / 945.22 / 1.1704 s / 1.3396 s / 1.4874 s` | `2.75 MiB/s / 948 KiB/s / 562 KiB/s / 280 KiB/s / 172 KiB/s / 135 KiB/s / 109 KiB/s / 95.5 KiB/s / 86.1 KiB/s` | 全部 `p > 0.05`，无显著退化 |
 
 > 说明：Criterion 的 `change` 对比为仓库 `target/criterion` 中上次保存的 `main` 基线；`spate_loss_throughput` 与 `spate_rtt_throughput` 为优化前已存在的基准场景，场景枚举与测试计数未变。
+
+### 6.3.5 高 RTT 首轮 PTO 抑制与热路径零分配优化（未发布，opt/ack-hotpath）
+
+测试环境：Apple M1 Pro（8 逻辑核，16 GiB）、macOS 27.2（arm64）；release bench profile 与 dev profile 均为同机同配置（未修改任何默认窗口、缓冲、并发或超时参数），背景负载较高（load average 约 4–6）。基线为 `main` 的 `a9bef10`，优化分支 `opt/ack-hotpath` 包含提交 `458cc26`、`c5ee813`、`8da8b88`、`103fe53`。
+
+#### 10–700ms RTT 黑盒测试对比（`tests/blackbox_rtt_test.rs`，5/5 通过，阈值未放宽）
+
+| RTT | 128 KiB 传输重传（基线 → 优化后） | 3×1KB 回显重传（基线 → 优化后） | 传输耗时（基线 → 优化后） |
+| ---: | ---: | ---: | ---: |
+| 10ms | 0 → 0 | 0 → 0 | 29.20 ms → 32.07 ms |
+| 50ms | 0 → 0 | 0 → 0 | 111.75 ms → 118.44 ms |
+| 100ms | 64 → 1 | 3 → 1 | 214.74 ms → 215.04 ms |
+| 200ms | 64 → 3 | 3 → 3 | 427.39 ms → 415.46 ms |
+| 270ms | 64 → 3 | 9 → 3 | 563.39 ms → 555.27 ms |
+| 300ms | 128 → 5 | 9 → 5 | 618.13 ms → 616.93 ms |
+| 400ms | 128 → 5 | 9 → 5 | 817.06 ms → 833.19 ms |
+| 500ms | 192 → 5 | 15 → 5 | 1021.42 ms → 1015.06 ms |
+| 540ms | 192 → 7 | 15 → 5 | 1095.67 ms → 1109.94 ms |
+| 600ms | 192 → 7 | 15 → 7 | 1216.51 ms → 1217.71 ms |
+| 700ms | 192 → 7 | 15 → 7 | 1415.01 ms → 1436.30 ms |
+
+> 注：基线重传列取自 6.2 历史实测表；10ms/50ms 传输耗时与 400ms/540ms/700ms 传输耗时差异处于本地延迟代理与背景负载波动范围内（同一测试重复运行自身波动约 5–15%），延迟上限、完整性断言与 10ms 零重传断言保持不变。256 KiB 流控传输 9 档耗时 `53.52/175.32/345.06/625.58/928.72/1.227/1.526/1.822/2.125 s`，全部低于 `4 × RTT + 300ms` 上限。
+
+#### 0 RTT 50 MiB 单流回环分配与内存（临时计数分配器压测工具，交替运行）
+
+| 轮次 | 基线 `a9bef10`（中位耗时 / 分配次数 / 峰值存活） | 优化后 `opt/ack-hotpath` | 变化 |
+| :--- | :--- | :--- | :--- |
+| 1 | `45.05 ms / 4,344 / 58.82 MiB` | `48.45 ms / 3,401 / 58.90 MiB` | 分配 `-21.7%`，耗时在噪声区间 |
+| 2 | `45.28 ms / 4,875 / 59.05 MiB` | `47.43 ms / 3,320 / 58.97 MiB` | 分配 `-31.9%`，耗时在噪声区间 |
+| 另一时段 | `5,189–6,078` 次分配 | `3,251–3,397` 次分配 | 分配约 `-35%..-44%` |
+
+> 说明：回环耗时受同机高背景负载影响显著（同一二进制多次运行中位波动可达 10–20%），未观察到稳定的回环耗时提升或退化；分配次数下降来自 ACK 预算零分配合并、重复组线性回收、`FxHashMap` 替换与每连接 `1 KiB` `ack_scratch` 移除（改为栈上暂存），峰值存活内存持平（`ack_scratch` 释放的 `1 KiB/连接` 小于测量噪声）。
+
+#### Criterion RTT 基准（`cargo bench --bench spate_bench -- "spate_rtt"`，10 样本）
+
+| RTT | `spate_rtt_latency` 中位耗时 | `spate_rtt_throughput` 中位耗时 | 吞吐相对上次保存基线变化（`p` 值） |
+| ---: | ---: | ---: | ---: |
+| 10ms | 18.48 ms | 42.50 ms | `-9.89%`（`p = 0.10`） |
+| 50ms | 60.35 ms | 153.24 ms | `+11.16%`（`p = 0.22`） |
+| 100ms | 107.53 ms | 271.96 ms | `+14.34%`（`p = 0.16`） |
+| 200ms | 208.53 ms | 519.48 ms | `+13.44%`（`p = 0.19`） |
+| 300ms | 307.20 ms | 712.03 ms | `+4.14%`（`p = 0.74`） |
+| 400ms | 410.75 ms | 1.0241 s | `+8.53%`（`p = 0.42`） |
+| 500ms | 509.41 ms | 1.2201 s | `+13.70%`（`p = 0.17`） |
+| 600ms | 607.65 ms | 1.4623 s | `-3.89%`（`p = 0.81`） |
+| 700ms | 709.21 ms | 1.4872 s | `-8.99%`（`p = 0.23`） |
+
+> 说明：`spate_rtt_latency` 9 档中位耗时与基线表（6.3）基本一致（差异在统计噪声内）；`spate_rtt_throughput` 全部 `p > 0.05`，区间与基线重叠，无统计显著退化。全量 `cargo test --workspace --all-features` **154 passed / 1 ignored**（单元 64 + 集成/黑盒 + doctest 3），`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 行覆盖率 **97.65%**（`connection.rs` 98.23%、`endpoint.rs` 95.82%、`stream.rs` 96.79%、`protocol.rs` 99.71%、`budget.rs` 92.86%）。
 
 ### 6.4 测试结论
 

@@ -441,8 +441,9 @@ async fn budget_brutal_multi_stream_send_shares_rebalance() {
         max_connections: 4,
         max_send_buffer_bytes: 4 * 1024 * 1024,
         max_conn_recv_bytes: 4 * 1024 * 1024,
-        initial_cwnd: 512,
-        max_cwnd: 512,
+        initial_cwnd: 2048,
+        max_cwnd: 2048,
+        max_inflight_bytes: 16 * 1024 * 1024,
         ..quiet_config()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");

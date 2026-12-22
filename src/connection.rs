@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -39,6 +40,20 @@ const PMTU_MAX_PROBE_ATTEMPTS: u8 = 8;
 const PMTU_PROBE_BACKOFF_MAX_SHIFT: u32 = 4;
 
 fn insert_sorted(values: &mut Vec<u64>, value: u64) {
+    if values.last().is_none_or(|&last| last < value) {
+        values.push(value);
+        return;
+    }
+    if let Err(pos) = values.binary_search(&value) {
+        values.insert(pos, value);
+    }
+}
+
+fn insert_sorted_deque(values: &mut VecDeque<u64>, value: u64) {
+    if values.back().is_none_or(|&last| last < value) {
+        values.push_back(value);
+        return;
+    }
     if let Err(pos) = values.binary_search(&value) {
         values.insert(pos, value);
     }
@@ -121,13 +136,20 @@ impl PmtuState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PtoMode {
+    Rto,
+    Adaptive,
+    InitialProbe,
+}
+
 /// Pure deterministic reliability, congestion-window, and ACK state machine.
 #[derive(Debug, Default)]
 pub struct ReliabilityState {
     next_pn: u64,
     pub inflight_packets: BTreeMap<u64, (Instant, Vec<Frame>)>,
     pending_acks: Vec<u64>,
-    received_recent: Vec<u64>,
+    received_recent: VecDeque<u64>,
     largest_received_pn: u64,
     largest_acked_pn: u64,
     recovery_end_pn: u64,
@@ -142,8 +164,8 @@ pub struct ReliabilityState {
     pto_backoff: u32,
     tlp_probe_done: bool,
     loss_ewma: u32,
-    dup_group: HashMap<u64, u64>,
-    retx_aliases: HashMap<u64, (u64, Instant)>,
+    dup_group: FxHashMap<u64, u64>,
+    retx_aliases: FxHashMap<u64, (u64, Instant)>,
     acked_stream_data: Vec<(u64, u64, u64)>,
     frame_pool: Vec<Vec<Frame>>,
     scan_scratch: Vec<u64>,
@@ -228,10 +250,10 @@ impl ReliabilityState {
             if self.largest_received_pn == 0 { pn > 1 } else { pn != self.largest_received_pn + 1 };
         self.largest_received_pn = self.largest_received_pn.max(pn);
         insert_sorted(&mut self.pending_acks, pn);
-        insert_sorted(&mut self.received_recent, pn);
+        insert_sorted_deque(&mut self.received_recent, pn);
         let cutoff = self.largest_received_pn.saturating_sub(127);
-        while self.received_recent.first().is_some_and(|&old| old < cutoff) {
-            self.received_recent.remove(0);
+        while self.received_recent.front().is_some_and(|&old| old < cutoff) {
+            self.received_recent.pop_front();
         }
         ooo
     }
@@ -270,26 +292,44 @@ impl ReliabilityState {
         if max_pns == 0 || self.pending_acks.is_empty() {
             return None;
         }
+        out.resize(max_pns.min(MAX_ACK_PNS_PER_FRAME), 0);
+        let (largest, count) = self.take_ack_pns_slice(max_pns, redundant, out)?;
+        out.truncate(count);
+        Some(largest)
+    }
+
+    pub(crate) fn take_ack_pns_slice(
+        &mut self,
+        max_pns: usize,
+        redundant: bool,
+        out: &mut [u64],
+    ) -> Option<(u64, usize)> {
+        if max_pns == 0 || self.pending_acks.is_empty() || out.is_empty() {
+            return None;
+        }
         let largest = self.largest_received_pn;
-        for _ in 0..max_pns.min(self.pending_acks.len()) {
+        let mut count = 0;
+        for _ in 0..max_pns.min(self.pending_acks.len()).min(out.len()) {
             if let Some(pn) = self.pending_acks.pop() {
-                out.push(pn);
+                out[count] = pn;
+                count += 1;
             }
         }
-        out.reverse();
-        if redundant && out.len() < max_pns.min(16) && self.pending_acks.is_empty() {
-            let limit = max_pns.min(16);
+        out[..count].reverse();
+        if redundant && count < max_pns.min(16) && self.pending_acks.is_empty() {
+            let limit = max_pns.min(16).min(out.len());
             for &pn in self.received_recent.iter().rev() {
-                if out.len() >= limit {
+                if count >= limit {
                     break;
                 }
-                if !out.contains(&pn) {
-                    out.push(pn);
+                if !out[..count].contains(&pn) {
+                    out[count] = pn;
+                    count += 1;
                 }
             }
-            out.sort_unstable();
+            out[..count].sort_unstable();
         }
-        Some(largest)
+        Some((largest, count))
     }
 
     fn take_ack_frame_inner(&mut self, max_pns: usize, redundant: bool) -> Option<Frame> {
@@ -326,12 +366,12 @@ impl ReliabilityState {
                 if !self.dup_group.is_empty()
                     && let Some(gid) = self.dup_group.remove(&pn)
                 {
-                    self.remove_dup_group(gid, &mut frames);
+                    self.remove_dup_group(gid, &mut frames, false);
                 }
                 (sent_at, frames)
             } else if let Some((gid, orig_sent_at)) = self.retx_aliases.remove(&pn) {
                 let mut frames = self.frame_vec();
-                self.remove_dup_group(gid, &mut frames);
+                self.remove_dup_group(gid, &mut frames, true);
                 (orig_sent_at, frames)
             } else {
                 return None;
@@ -347,14 +387,31 @@ impl ReliabilityState {
         Some(sent_at)
     }
 
-    fn remove_dup_group(&mut self, gid: u64, retired_frames: &mut Vec<Frame>) {
-        while let Some((&sib, _)) = self.dup_group.iter().find(|&(_, &g)| g == gid) {
+    /// Retires all siblings in duplicate group `gid`. Sibling frames are copies of the primary
+    /// frames, so only the alias path (whose primary frames were moved on retransmission) needs to
+    /// collect one sibling's frames for send-budget accounting.
+    fn remove_dup_group(
+        &mut self,
+        gid: u64,
+        retired_frames: &mut Vec<Frame>,
+        collect_frames: bool,
+    ) {
+        let mut siblings = std::mem::take(&mut self.group_scratch);
+        siblings.clear();
+        siblings.extend(self.dup_group.iter().filter(|&(_, &g)| g == gid).map(|(&pn, _)| pn));
+        let mut collected = !collect_frames;
+        for sib in siblings.drain(..) {
             self.dup_group.remove(&sib);
             if let Some((_, mut frames)) = self.inflight_packets.remove(&sib) {
-                retired_frames.append(&mut frames);
+                if !collected {
+                    retired_frames.append(&mut frames);
+                    collected = true;
+                }
                 self.recycle_frame_vec(frames);
             }
         }
+        siblings.clear();
+        self.group_scratch = siblings;
         if !self.retx_aliases.is_empty() {
             self.retx_aliases.retain(|_, (g, _)| *g != gid);
         }
@@ -496,12 +553,26 @@ impl ReliabilityState {
         vec![Packet { header: PacketHeader { cid, pn: new_pn }, frames: stream_frames }]
     }
 
-    fn collect_expired_retransmissions(
+    /// PTO probe used before any RTT sample is available.
+    ///
+    /// Before the first ACK, PTO fires at `configured_rto`, which can be far below the actual
+    /// path RTT. Retransmitting the whole expired window then only adds spurious traffic and
+    /// inflates `loss_ewma`, so probe with the oldest expired packet instead.
+    pub(crate) fn collect_initial_pto_probe(
         &mut self,
         cid: u64,
         now: Instant,
         timeout: Duration,
-        adaptive_pto: bool,
+    ) -> Vec<Packet> {
+        self.collect_expired_retransmissions_inner(cid, now, timeout, PtoMode::InitialProbe)
+    }
+
+    fn collect_expired_retransmissions_inner(
+        &mut self,
+        cid: u64,
+        now: Instant,
+        timeout: Duration,
+        mode: PtoMode,
     ) -> Vec<Packet> {
         let mut expired = std::mem::take(&mut self.scan_scratch);
         expired.clear();
@@ -515,6 +586,10 @@ impl ReliabilityState {
             self.scan_scratch = expired;
             return Vec::new();
         }
+        if matches!(mode, PtoMode::InitialProbe) && expired.len() > 1 {
+            expired.truncate(1);
+        }
+        let adaptive_pto = matches!(mode, PtoMode::Adaptive | PtoMode::InitialProbe);
         let extra = if adaptive_pto {
             let extra = match (self.is_congested() || expired.len() > 16, self.loss_ewma) {
                 (true, _) => 0,
@@ -544,7 +619,7 @@ impl ReliabilityState {
         now: Instant,
         pto: Duration,
     ) -> Vec<Packet> {
-        self.collect_expired_retransmissions(cid, now, pto, true)
+        self.collect_expired_retransmissions_inner(cid, now, pto, PtoMode::Adaptive)
     }
 
     /// Scans `inflight_packets` for packets older than `rto`, extracts only their `Frame::Stream`s,
@@ -555,7 +630,7 @@ impl ReliabilityState {
         now: Instant,
         rto: Duration,
     ) -> Vec<Packet> {
-        self.collect_expired_retransmissions(cid, now, rto, false)
+        self.collect_expired_retransmissions_inner(cid, now, rto, PtoMode::Rto)
     }
 
     fn retransmit_pns_inner(
@@ -595,20 +670,24 @@ impl ReliabilityState {
                 self.recycle_frame_vec(frames);
                 continue;
             }
-            for _copy in 0..=extra {
+            for copy in 0..=extra {
                 let new_pn = self.alloc_pn();
-                let mut inflight_frames = self.frame_vec();
-                inflight_frames.extend(frames.iter().cloned());
-                self.inflight_packets.insert(new_pn, (now, inflight_frames));
-                self.dup_group.insert(new_pn, gid);
                 let mut packet_frames = self.frame_vec();
                 packet_frames.extend(frames.iter().cloned());
+                let inflight_frames = if copy == extra {
+                    std::mem::take(&mut frames)
+                } else {
+                    let mut inflight_frames = self.frame_vec();
+                    inflight_frames.extend(frames.iter().cloned());
+                    inflight_frames
+                };
+                self.inflight_packets.insert(new_pn, (now, inflight_frames));
+                self.dup_group.insert(new_pn, gid);
                 packets.push(Packet {
                     header: PacketHeader { cid, pn: new_pn },
                     frames: packet_frames,
                 });
             }
-            self.recycle_frame_vec(frames);
         }
         seen_groups.clear();
         self.group_scratch = seen_groups;
@@ -668,32 +747,36 @@ impl SendBudget {
         let old = self.acked_offset;
         let mut start = offset.max(self.acked_offset);
         let mut finish = end;
-        let keys: Vec<u64> = self
-            .acked_ranges
-            .range(..=finish)
-            .filter(|&(_, &range_end)| range_end >= start)
-            .map(|(&k, _)| k)
-            .collect();
-        for key in keys {
-            if let Some(range_end) = self.acked_ranges.remove(&key) {
-                start = start.min(key);
-                finish = finish.max(range_end);
-            }
+        if start == self.acked_offset {
+            self.acked_offset = finish;
+            self.absorb_acked_ranges();
+            return self.acked_offset - old;
         }
-        if start <= self.acked_offset {
-            self.acked_offset = self.acked_offset.max(finish);
-            while let Some((&key, &range_end)) = self.acked_ranges.first_key_value() {
-                if key <= self.acked_offset {
-                    self.acked_ranges.pop_first();
-                    self.acked_offset = self.acked_offset.max(range_end);
-                } else {
-                    break;
-                }
-            }
-        } else {
-            self.acked_ranges.insert(start, finish);
+        loop {
+            let overlap = self
+                .acked_ranges
+                .range(..=finish)
+                .rev()
+                .find(|&(_, &range_end)| range_end >= start)
+                .map(|(&key, &range_end)| (key, range_end));
+            let Some((key, range_end)) = overlap else { break };
+            self.acked_ranges.remove(&key);
+            start = start.min(key);
+            finish = finish.max(range_end);
         }
+        self.acked_ranges.insert(start, finish);
         self.acked_offset - old
+    }
+
+    fn absorb_acked_ranges(&mut self) {
+        while let Some((&key, &range_end)) = self.acked_ranges.first_key_value() {
+            if key <= self.acked_offset {
+                self.acked_ranges.pop_first();
+                self.acked_offset = self.acked_offset.max(range_end);
+            } else {
+                break;
+            }
+        }
     }
 }
 
@@ -919,10 +1002,9 @@ pub(crate) fn spawn_connection(
             config.max_cwnd,
             config.fast_loss_threshold,
         ),
-        streams: HashMap::new(),
-        closed_streams: HashSet::new(),
+        streams: FxHashMap::default(),
+        closed_streams: FxHashSet::default(),
         send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
-        ack_scratch: Vec::with_capacity(MAX_ACK_PNS_PER_FRAME),
         defer_send_metrics: false,
         pending_sent_pkts: 0,
         pending_sent_bytes: 0,
@@ -947,7 +1029,7 @@ pub(crate) fn spawn_connection(
         flow_probe_at: None,
         flow_probe_backoff: Duration::ZERO,
         send_budget_conn: Arc::new(ByteBudget::new(initial_send_limit)),
-        send_budgets: HashMap::new(),
+        send_budgets: FxHashMap::default(),
         send_buffered_bytes: 0,
         send_active: false,
         recv_active: false,
@@ -965,7 +1047,7 @@ pub(crate) fn spawn_connection(
         flow_scratch: Vec::new(),
         stream_send_limit: stream_send_limit(initial_send_limit, 0),
         orphan_budgets: false,
-        retired_recv_credits: HashMap::new(),
+        retired_recv_credits: FxHashMap::default(),
         credit_notify: Arc::new(Notify::new()),
         config,
         is_server,
@@ -1023,10 +1105,9 @@ struct ConnectionActor {
     write_rx: mpsc::Receiver<StreamWriteCmd>,
     accept_stream_tx: mpsc::UnboundedSender<Stream>,
     reliability: ReliabilityState,
-    streams: HashMap<u64, StreamState>,
-    closed_streams: HashSet<u64>,
+    streams: FxHashMap<u64, StreamState>,
+    closed_streams: FxHashSet<u64>,
     send_buf: BytesMut,
-    ack_scratch: Vec<u64>,
     defer_send_metrics: bool,
     pending_sent_pkts: u64,
     pending_sent_bytes: u64,
@@ -1051,7 +1132,7 @@ struct ConnectionActor {
     flow_probe_at: Option<Instant>,
     flow_probe_backoff: Duration,
     send_budget_conn: Arc<ByteBudget>,
-    send_budgets: HashMap<u64, SendBudget>,
+    send_budgets: FxHashMap<u64, SendBudget>,
     send_buffered_bytes: usize,
     send_active: bool,
     recv_active: bool,
@@ -1069,7 +1150,7 @@ struct ConnectionActor {
     flow_scratch: Vec<u64>,
     stream_send_limit: usize,
     orphan_budgets: bool,
-    retired_recv_credits: HashMap<u64, RetiredRecvCredit>,
+    retired_recv_credits: FxHashMap<u64, RetiredRecvCredit>,
     credit_notify: Arc<Notify>,
     config: EndpointConfig,
     is_server: bool,
@@ -1312,6 +1393,7 @@ impl ConnectionActor {
             self.acked_scratch = acked;
             return;
         }
+        acked.sort_unstable_by_key(|&(stream_id, offset, _)| (stream_id, offset));
         let mut releases = std::mem::take(&mut self.release_scratch);
         releases.clear();
         for &(stream_id, offset, len) in &acked {
@@ -1322,7 +1404,14 @@ impl ConnectionActor {
                 continue;
             }
             let delta = budget.record_ack(offset, len) as usize;
-            if delta > 0 {
+            if delta == 0 {
+                continue;
+            }
+            if let Some(last) = releases.last_mut()
+                && last.0 == stream_id
+            {
+                last.1 += delta;
+            } else {
                 releases.push((stream_id, delta));
             }
         }
@@ -1568,7 +1657,11 @@ impl ConnectionActor {
         if self.reliability.inflight_len() > 0 {
             let ack_delay = self.config.ack_delay;
             let pto = self.reliability.pto_timeout(self.config.rto, ack_delay);
-            let retransmit = self.reliability.collect_pto_retransmissions(self.cid, now, pto);
+            let retransmit = if self.reliability.srtt().is_none() {
+                self.reliability.collect_initial_pto_probe(self.cid, now, pto)
+            } else {
+                self.reliability.collect_pto_retransmissions(self.cid, now, pto)
+            };
             if retransmit.is_empty() {
                 for pkt in self.reliability.collect_tail_probe(self.cid, now, ack_delay) {
                     self.send_retransmission(pkt, now).await;
@@ -1610,6 +1703,7 @@ impl ConnectionActor {
         tokio::pin!(loss_timer);
         let mut armed_loss_deadline: Option<Instant> = None;
         let mut budget_rx = self.budget_rx.clone();
+        let credit_notify = self.credit_notify.clone();
 
         loop {
             while let Ok(batch) = self.pkt_rx.try_recv() {
@@ -1619,7 +1713,8 @@ impl ConnectionActor {
             }
             self.drain_write_cmds();
             if self.process_stream_signals() {
-                self.flush_control_if_needed(Instant::now()).await;
+                let now = Instant::now();
+                self.flush_control_if_needed(now).await;
                 self.sync_flow_metrics();
             }
             if !self.ready_send_streams.is_empty() && self.can_send_more() {
@@ -1627,13 +1722,14 @@ impl ConnectionActor {
                 self.sync_reliability_metrics();
                 self.maybe_notify_flush_waiters();
             }
+            let now = Instant::now();
             self.maybe_sync_budget_activity();
-            self.flush_control_if_needed(Instant::now()).await;
-            self.arm_flow_probe(Instant::now());
+            self.flush_control_if_needed(now).await;
+            self.arm_flow_probe(now);
 
             ack_timer_armed &= self.reliability.has_pending_acks();
             if self.reliability.has_pending_acks() && !ack_timer_armed {
-                ack_timer.as_mut().reset(time::Instant::now() + ack_delay);
+                ack_timer.as_mut().reset(time::Instant::from_std(now + ack_delay));
                 ack_timer_armed = true;
             }
 
@@ -1663,12 +1759,11 @@ impl ConnectionActor {
             {
                 loss_timer
                     .as_mut()
-                    .reset(time::Instant::now() + d.saturating_duration_since(Instant::now()));
+                    .reset(time::Instant::from_std(now + d.saturating_duration_since(now)));
             }
             armed_loss_deadline = next_deadline;
 
-            let notify = self.credit_notify.clone();
-            let notified = notify.notified();
+            let notified = credit_notify.notified();
             tokio::pin!(notified);
 
             tokio::select! {
@@ -2046,58 +2141,64 @@ impl ConnectionActor {
         let Some(end) = offset.checked_add(data.len() as u64) else {
             return (false, true);
         };
-        let (stream_end, bytes_read, recv_stopped) = {
-            let state = self.streams.get(&stream_id).expect("stream present");
-            (state.recv_end, state.bytes_read, state.recv_stopped)
-        };
-        let stream_unread = stream_end.saturating_sub(bytes_read);
-        let active_streams = if stream_unread == 0 && !recv_stopped {
-            self.active_recv_streams + 1
-        } else {
-            self.active_recv_streams.max(1)
-        };
-        let stream_window = self.recv_stream_window(active_streams);
-        let conn_limit =
-            self.sent_max_data.max(self.conn_bytes_read.saturating_add(self.recv_conn_window));
-        let state = self.streams.get_mut(&stream_id).expect("stream present");
-        if recv_stopped {
+        let (eof, peer_filled_window) = {
+            let state = self.streams.get_mut(&stream_id).expect("stream present");
+            let (stream_end, bytes_read, recv_stopped) =
+                (state.recv_end, state.bytes_read, state.recv_stopped);
+            if recv_stopped {
+                if data.is_empty() {
+                    state.peer_fin_seen = true;
+                }
+                return (state.recv_buf.is_eof() || state.peer_fin_seen, false);
+            }
+            let stream_unread = stream_end.saturating_sub(bytes_read);
+            let active_streams = if stream_unread == 0 {
+                self.active_recv_streams + 1
+            } else {
+                self.active_recv_streams.max(1)
+            };
+            let floor = (RECV_STREAM_FLOOR as u64).min(self.recv_conn_window.max(1));
+            let share = self.recv_conn_window / (active_streams.max(1) as u64);
+            let stream_window = share.max(floor).max(1);
+            let conn_limit =
+                self.sent_max_data.max(self.conn_bytes_read.saturating_add(self.recv_conn_window));
+            let new_bytes = end.saturating_sub(stream_end);
+            let stream_limit =
+                state.sent_max_stream_data.max(bytes_read.saturating_add(stream_window));
+            if end > stream_limit || self.conn_bytes_recvd.saturating_add(new_bytes) > conn_limit {
+                return (false, true);
+            }
+            if new_bytes > 0 {
+                if stream_unread == 0 {
+                    self.active_recv_streams += 1;
+                }
+                state.recv_end = end;
+                self.conn_bytes_recvd = self.conn_bytes_recvd.saturating_add(new_bytes);
+                self.conn_unread_bytes = self.conn_unread_bytes.saturating_add(new_bytes as usize);
+            }
             if data.is_empty() {
                 state.peer_fin_seen = true;
             }
-            return (state.recv_buf.is_eof() || state.peer_fin_seen, false);
-        }
-        let new_bytes = end.saturating_sub(stream_end);
-        let stream_limit = state.sent_max_stream_data.max(bytes_read.saturating_add(stream_window));
-        if end > stream_limit || self.conn_bytes_recvd.saturating_add(new_bytes) > conn_limit {
-            return (false, true);
-        }
-        if new_bytes > 0 {
-            if stream_unread == 0 {
-                self.active_recv_streams += 1;
+            let in_order = if state.recv_buf.try_deliver_in_order(offset, data.len()) {
+                Some(data)
+            } else {
+                state.recv_buf.insert(offset, data);
+                None
+            };
+            for ready in
+                in_order.into_iter().chain(std::iter::from_fn(|| state.recv_buf.pop_ready()))
+            {
+                if state.app_tx.as_ref().is_some_and(|tx| tx.send(ready).is_err()) {
+                    state.app_tx = None;
+                    break;
+                }
             }
-            state.recv_end = end;
-            self.conn_bytes_recvd = self.conn_bytes_recvd.saturating_add(new_bytes);
-            self.conn_unread_bytes = self.conn_unread_bytes.saturating_add(new_bytes as usize);
-        }
-        if data.is_empty() {
-            state.peer_fin_seen = true;
-        }
-        let in_order = if state.recv_buf.try_deliver_in_order(offset, data.len()) {
-            Some(data)
-        } else {
-            state.recv_buf.insert(offset, data);
-            None
+            let eof = state.recv_buf.is_eof();
+            let peer_filled_window =
+                self.conn_bytes_recvd >= self.sent_max_data || end >= state.sent_max_stream_data;
+            (eof, new_bytes > 0 && peer_filled_window)
         };
-        for ready in in_order.into_iter().chain(std::iter::from_fn(|| state.recv_buf.pop_ready())) {
-            if state.app_tx.as_ref().is_some_and(|tx| tx.send(ready).is_err()) {
-                state.app_tx = None;
-                break;
-            }
-        }
-        let eof = state.recv_buf.is_eof();
-        let peer_filled_window =
-            self.conn_bytes_recvd >= self.sent_max_data || end >= state.sent_max_stream_data;
-        if new_bytes > 0 && peer_filled_window {
+        if peer_filled_window {
             self.refresh_recv_advertisements();
         }
         (eof, false)
@@ -2443,31 +2544,31 @@ impl ConnectionActor {
     }
 
     async fn flush_pending_acks(&mut self, now: Instant) {
-        let mut scratch = std::mem::take(&mut self.ack_scratch);
-        while let Some(largest_acked) =
-            self.reliability.take_ack_pns(MAX_ACK_PNS_PER_FRAME, true, &mut scratch)
+        let mut scratch = [0u64; MAX_ACK_PNS_PER_FRAME];
+        while let Some((largest_acked, count)) =
+            self.reliability.take_ack_pns_slice(MAX_ACK_PNS_PER_FRAME, true, &mut scratch)
         {
+            let acked_pns = &scratch[..count];
             if self.config.outbound_filter.is_some() {
-                let frame = Frame::Ack { largest_acked, acked_pns: scratch.clone() };
+                let frame = Frame::Ack { largest_acked, acked_pns: acked_pns.to_vec() };
                 let mut frames = self.reliability.frame_vec();
                 frames.push(frame);
                 self.emit_packet(frames, now).await;
             } else {
                 let pn = self.reliability.alloc_pn();
                 self.send_buf.clear();
-                self.send_buf.reserve(PACKET_HEADER_LEN + 11 + scratch.len() * 8);
+                self.send_buf.reserve(PACKET_HEADER_LEN + 11 + acked_pns.len() * 8);
                 self.send_buf.put_u64(self.cid);
                 self.send_buf.put_u64(pn);
                 self.send_buf.put_u8(FRAME_TYPE_ACK);
                 self.send_buf.put_u64(largest_acked);
-                self.send_buf.put_u16(scratch.len() as u16);
-                for &acked in &scratch {
+                self.send_buf.put_u16(acked_pns.len() as u16);
+                for &acked in acked_pns {
                     self.send_buf.put_u64(acked);
                 }
                 self.send_buf_wire(now).await;
             }
         }
-        self.ack_scratch = scratch;
     }
 
     async fn send_raw_packet(&mut self, pkt: &Packet, now: Instant) {
@@ -2539,11 +2640,12 @@ impl ConnectionActor {
     }
 
     fn maybe_notify_flush_waiters(&mut self) {
-        if self.is_flushed() {
-            self.flush_waiters.drain(..).for_each(|w| {
-                let _ = w.send(Ok(()));
-            });
+        if self.flush_waiters.is_empty() || !self.is_flushed() {
+            return;
         }
+        self.flush_waiters.drain(..).for_each(|w| {
+            let _ = w.send(Ok(()));
+        });
     }
 }
 
@@ -2818,10 +2920,9 @@ mod tests {
                 config.max_cwnd,
                 config.fast_loss_threshold,
             ),
-            streams: HashMap::new(),
-            closed_streams: HashSet::new(),
+            streams: FxHashMap::default(),
+            closed_streams: FxHashSet::default(),
             send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
-            ack_scratch: Vec::with_capacity(MAX_ACK_PNS_PER_FRAME),
             defer_send_metrics: false,
             pending_sent_pkts: 0,
             pending_sent_bytes: 0,
@@ -2846,7 +2947,7 @@ mod tests {
             flow_probe_at: None,
             flow_probe_backoff: Duration::ZERO,
             send_budget_conn: Arc::new(ByteBudget::new(initial_send_limit)),
-            send_budgets: HashMap::new(),
+            send_budgets: FxHashMap::default(),
             send_buffered_bytes: 0,
             send_active: false,
             recv_active: false,
@@ -2864,7 +2965,7 @@ mod tests {
             flow_scratch: Vec::new(),
             stream_send_limit: stream_send_limit(initial_send_limit, 0),
             orphan_budgets: false,
-            retired_recv_credits: HashMap::new(),
+            retired_recv_credits: FxHashMap::default(),
             credit_notify: Arc::new(Notify::new()),
             config,
             is_server: true,
@@ -2955,6 +3056,43 @@ mod tests {
             rel.pto_timeout(Duration::from_millis(300), Duration::from_millis(5)),
             Duration::from_millis(600)
         );
+    }
+
+    #[test]
+    fn reliability_initial_pto_probes_oldest_packet_only_until_rtt_sample() {
+        let mut rel = ReliabilityState::new(16, 4, 32, None);
+        let t0 = Instant::now();
+        for i in 0..4 {
+            let pn = rel.alloc_pn();
+            rel.on_packet_sent(
+                pn,
+                t0,
+                vec![Frame::Stream {
+                    stream_id: 1,
+                    offset: i * 4,
+                    data: Bytes::from_static(b"data"),
+                }],
+            );
+        }
+        let probe = rel.collect_initial_pto_probe(
+            7,
+            t0 + Duration::from_millis(70),
+            Duration::from_millis(70),
+        );
+        assert_eq!(probe.len(), 1);
+        assert_eq!(probe[0].header.pn, 5);
+        assert_eq!(rel.inflight_len(), 4);
+        assert_eq!(rel.pto_backoff, 1);
+
+        rel.srtt = Some(Duration::from_millis(100));
+        rel.rttvar = Duration::from_millis(10);
+        rel.pto_backoff = 0;
+        let retx = rel.collect_pto_retransmissions(
+            7,
+            t0 + Duration::from_millis(200),
+            Duration::from_millis(70),
+        );
+        assert!(retx.len() >= 3);
     }
 
     #[test]

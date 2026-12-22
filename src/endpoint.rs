@@ -535,6 +535,11 @@ struct DemuxPacket {
     datagram: Bytes,
 }
 
+enum RecvMsg {
+    Batch(Vec<DemuxPacket>),
+    Fatal,
+}
+
 struct DemuxRouter {
     sockets: Vec<ListenSocket>,
     has_accepted_inbound: Vec<bool>,
@@ -730,21 +735,22 @@ async fn run_socket_recv(
     socket: Arc<UdpSocket>,
     socket_idx: usize,
     connected_peer: Arc<RwLock<Option<SocketAddr>>>,
-    pkt_tx: mpsc::Sender<Vec<DemuxPacket>>,
+    pkt_tx: mpsc::Sender<RecvMsg>,
 ) {
     let mut slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
     let mut burst = Vec::with_capacity(DEMUX_PKT_BATCH_SIZE);
     loop {
         let connected = *connected_peer.read().unwrap_or_else(|e| e.into_inner());
         let Ok(src_addr) = recv_datagram_into_slab(&socket, &mut slab, connected).await else {
-            break;
+            let _ = pkt_tx.send(RecvMsg::Fatal).await;
+            return;
         };
         burst.clear();
         drain_slab_burst(&socket, &mut slab, connected, src_addr, |addr, dg| {
             burst.push(DemuxPacket { socket_idx, src_addr: addr, datagram: dg });
         });
         let batch = std::mem::replace(&mut burst, Vec::with_capacity(DEMUX_PKT_BATCH_SIZE));
-        if pkt_tx.send(batch).await.is_err() {
+        if pkt_tx.send(RecvMsg::Batch(batch)).await.is_err() {
             return;
         }
     }
@@ -803,33 +809,42 @@ pub(crate) fn drain_slab_burst(
 async fn run_demux(
     mut router: DemuxRouter,
     mut cmd_rx: mpsc::Receiver<DemuxCmd>,
-    mut pkt_rx: mpsc::Receiver<Vec<DemuxPacket>>,
+    mut pkt_rx: mpsc::Receiver<RecvMsg>,
     metrics: Arc<EndpointMetrics>,
 ) {
-    let mut pkt_closed = false;
     let mut shutdown_reply = None;
 
     loop {
         tokio::select! {
-            maybe_pkt = pkt_rx.recv(), if !pkt_closed => {
-                let Some(batch) = maybe_pkt else {
-                    pkt_closed = true;
-                    continue;
+            maybe_msg = pkt_rx.recv() => {
+                let Some(msg) = maybe_msg else { break; };
+                let mut fatal = match msg {
+                    RecvMsg::Fatal => true,
+                    RecvMsg::Batch(batch) => {
+                        for pkt in batch {
+                            router.handle_packet(pkt);
+                        }
+                        router.flush();
+                        false
+                    },
                 };
-                for pkt in batch {
-                    router.handle_packet(pkt);
-                }
-                router.flush();
                 for _ in 0..15 {
+                    if fatal {
+                        break;
+                    }
                     match pkt_rx.try_recv() {
-                        Ok(batch) => {
+                        Ok(RecvMsg::Batch(batch)) => {
                             for pkt in batch {
                                 router.handle_packet(pkt);
                             }
                             router.flush();
                         },
+                        Ok(RecvMsg::Fatal) => fatal = true,
                         Err(_) => break,
                     }
+                }
+                if fatal {
+                    break;
                 }
             }
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {

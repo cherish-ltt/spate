@@ -1587,7 +1587,7 @@ impl ConnectionActor {
         };
         let mut frames = self.reliability.frame_vec();
         frames.push(Frame::WindowProbe { stream_id });
-        self.emit_packet(frames, now).await;
+        self.emit_packet_with_activity(frames, now, false).await;
         let next = self
             .flow_probe_backoff
             .saturating_mul(2)
@@ -1770,7 +1770,10 @@ impl ConnectionActor {
                 biased;
 
                 maybe_batch = self.pkt_rx.recv() => {
-                    let Some(batch) = maybe_batch else { break; };
+                    let Some(batch) = maybe_batch else {
+                        self.terminate_actor();
+                        break;
+                    };
                     if self.handle_pkt_batch(batch, &mut ack_timer_armed).await { break; }
                 }
                 recv_res = recv_datagram_into_slab(
@@ -2469,7 +2472,7 @@ impl ConnectionActor {
             .any(|f| matches!(f, Frame::Stream { data, .. } if data.len() > base))
         {
             self.metrics.retx.fetch_add(1, Ordering::Relaxed);
-            self.send_raw_packet(&retransmit, now).await;
+            self.send_raw_packet_with_activity(&retransmit, now, false).await;
             self.reliability.recycle_frame_vec(retransmit.frames);
             return;
         }
@@ -2489,23 +2492,32 @@ impl ConnectionActor {
                         };
                         let mut frames = self.reliability.frame_vec();
                         frames.push(f);
-                        self.emit_packet(frames, now).await;
+                        self.emit_packet_with_activity(frames, now, false).await;
                     }
                 },
                 other => {
                     self.metrics.retx.fetch_add(1, Ordering::Relaxed);
                     let mut frames = self.reliability.frame_vec();
                     frames.push(other);
-                    self.emit_packet(frames, now).await;
+                    self.emit_packet_with_activity(frames, now, false).await;
                 },
             }
         }
     }
 
     async fn emit_packet(&mut self, frames: Vec<Frame>, now: Instant) -> u64 {
+        self.emit_packet_with_activity(frames, now, true).await
+    }
+
+    async fn emit_packet_with_activity(
+        &mut self,
+        frames: Vec<Frame>,
+        now: Instant,
+        refresh_activity: bool,
+    ) -> u64 {
         let pn = self.reliability.alloc_pn();
         let pkt = Packet { header: PacketHeader { cid: self.cid, pn }, frames };
-        self.send_raw_packet(&pkt, now).await;
+        self.send_raw_packet_with_activity(&pkt, now, refresh_activity).await;
         self.reliability.on_packet_sent(pn, now, pkt.frames);
         pn
     }
@@ -2553,7 +2565,7 @@ impl ConnectionActor {
                 let frame = Frame::Ack { largest_acked, acked_pns: acked_pns.to_vec() };
                 let mut frames = self.reliability.frame_vec();
                 frames.push(frame);
-                self.emit_packet(frames, now).await;
+                self.emit_packet_with_activity(frames, now, false).await;
             } else {
                 let pn = self.reliability.alloc_pn();
                 self.send_buf.clear();
@@ -2566,12 +2578,17 @@ impl ConnectionActor {
                 for &acked in acked_pns {
                     self.send_buf.put_u64(acked);
                 }
-                self.send_buf_wire(now).await;
+                self.send_buf_wire(now, false).await;
             }
         }
     }
 
-    async fn send_raw_packet(&mut self, pkt: &Packet, now: Instant) {
+    async fn send_raw_packet_with_activity(
+        &mut self,
+        pkt: &Packet,
+        now: Instant,
+        refresh_activity: bool,
+    ) {
         self.send_buf.clear();
         if pkt.encode(&mut self.send_buf).is_err() {
             return;
@@ -2581,10 +2598,10 @@ impl ConnectionActor {
         {
             return;
         }
-        self.send_buf_wire(now).await;
+        self.send_buf_wire(now, refresh_activity).await;
     }
 
-    async fn send_buf_wire(&mut self, now: Instant) {
+    async fn send_buf_wire(&mut self, now: Instant, refresh_activity: bool) {
         let ok = if self.is_connected {
             self.socket.try_send(&self.send_buf).is_ok()
                 || self.socket.send(&self.send_buf).await.is_ok()
@@ -2593,7 +2610,9 @@ impl ConnectionActor {
                 || self.socket.send_to(&self.send_buf, self.peer_addr).await.is_ok()
         };
         if ok {
-            self.last_activity = now;
+            if refresh_activity {
+                self.last_activity = now;
+            }
             if self.defer_send_metrics {
                 self.pending_sent_pkts += 1;
                 self.pending_sent_bytes += self.send_buf.len() as u64;
@@ -3852,14 +3871,15 @@ mod tests {
                 data: Bytes::from(vec![0u8; u16::MAX as usize + 1]),
             }],
         };
-        h.actor.send_raw_packet(&huge, now).await;
+        h.actor.send_raw_packet_with_activity(&huge, now, true).await;
 
         h.actor.socket.connect(h.actor.peer_addr).await.unwrap();
         h.actor.is_connected = true;
         h.actor
-            .send_raw_packet(
+            .send_raw_packet_with_activity(
                 &Packet { header: PacketHeader { cid: 7, pn: 4 }, frames: vec![] },
                 now,
+                true,
             )
             .await;
         assert_eq!(recv_packet(&h.peer).await.header.pn, 4);

@@ -178,18 +178,18 @@ impl Default for EndpointConfig {
             ack_batch_threshold: 8,
             initial_cwnd: 64,
             min_cwnd: 8,
-            max_cwnd: 128,
+            max_cwnd: 256,
             max_inflight_bytes: 2 * 1024 * 1024,
             fast_loss_threshold: Some(3),
             max_connections: 1_024,
-            max_concurrent_streams: 1_024,
-            global_buffer_bytes: 1024 * 1024 * 1024,
+            max_concurrent_streams: 256,
+            global_buffer_bytes: 256 * 1024 * 1024,
             send_budget_ratio: 50,
-            max_conn_recv_bytes: 4 * 1024 * 1024,
-            max_send_buffer_bytes: 4 * 1024 * 1024,
+            max_conn_recv_bytes: 2 * 1024 * 1024,
+            max_send_buffer_bytes: 2 * 1024 * 1024,
             max_accept_backlog: 1_024,
             idle_timeout: Some(Duration::from_secs(30)),
-            log_migrations: true,
+            log_migrations: false,
             outbound_filter: None,
         }
     }
@@ -965,14 +965,25 @@ mod tests {
     #[tokio::test]
     async fn config_validation_and_max_connections_limit() {
         let defaults = EndpointConfig::default();
+        assert_eq!(defaults.max_chunk_size, 1337);
         assert_eq!(defaults.rto, Duration::from_millis(70));
+        assert_eq!(defaults.ack_delay, Duration::from_millis(5));
+        assert_eq!(defaults.ack_batch_threshold, 8);
+        assert_eq!(defaults.initial_cwnd, 64);
+        assert_eq!(defaults.min_cwnd, 8);
+        assert_eq!(defaults.max_cwnd, 256);
         assert_eq!(defaults.max_inflight_bytes, 2 * 1024 * 1024);
+        assert_eq!(defaults.fast_loss_threshold, Some(3));
         assert_eq!(defaults.max_connections, 1_024);
-        assert_eq!(defaults.global_buffer_bytes, 1024 * 1024 * 1024);
+        assert_eq!(defaults.max_concurrent_streams, 256);
+        assert_eq!(defaults.global_buffer_bytes, 256 * 1024 * 1024);
         assert_eq!(defaults.send_budget_ratio, 50);
-        assert_eq!(defaults.max_conn_recv_bytes, 4 * 1024 * 1024);
-        assert_eq!(defaults.max_send_buffer_bytes, 4 * 1024 * 1024);
+        assert_eq!(defaults.max_conn_recv_bytes, 2 * 1024 * 1024);
+        assert_eq!(defaults.max_send_buffer_bytes, 2 * 1024 * 1024);
         assert_eq!(defaults.max_accept_backlog, 1_024);
+        assert_eq!(defaults.idle_timeout, Some(Duration::from_secs(30)));
+        assert!(!defaults.log_migrations);
+        assert!(defaults.outbound_filter.is_none());
         let invalid_cases = [
             EndpointConfig { max_chunk_size: 0, ..EndpointConfig::default() },
             EndpointConfig { min_cwnd: 0, ..EndpointConfig::default() },

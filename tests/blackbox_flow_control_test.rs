@@ -481,11 +481,11 @@ async fn flow_control_default_send_budget_blocks_and_releases_on_ack() {
     }
 
     wait_until(
-        || obs.stats().send_buffered_bytes >= 4 * 1024 * 1024,
+        || obs.stats().send_buffered_bytes >= 2 * 1024 * 1024,
         "default single-stream send budget to fill",
     )
     .await;
-    assert_eq!(obs.stats().send_buffered_bytes, 4 * 1024 * 1024);
+    assert_eq!(obs.stats().send_buffered_bytes, 2 * 1024 * 1024);
     assert!(!write_task.is_finished(), "write must block while stream send budget is exhausted");
 
     loop {
@@ -543,7 +543,7 @@ async fn flow_control_default_conn_budget_bounds_multiple_streams() {
         }));
     }
     wait_until(
-        || obs.stats().send_buffered_bytes >= 4 * 1024 * 1024 - 4096,
+        || obs.stats().send_buffered_bytes >= 2 * 1024 * 1024 - 4096,
         "default connection send budget to fill",
     )
     .await;
@@ -552,8 +552,8 @@ async fn flow_control_default_conn_budget_bounds_multiple_streams() {
     }
     let buffered = obs.stats().send_buffered_bytes;
     assert!(
-        (4 * 1024 * 1024 - 4096..=4 * 1024 * 1024).contains(&buffered),
-        "buffered {buffered} should fill the 4 MiB default connection send budget"
+        (2 * 1024 * 1024 - 4096..=2 * 1024 * 1024).contains(&buffered),
+        "buffered {buffered} should fill the 2 MiB default connection send budget"
     );
     for task in &tasks {
         assert!(!task.is_finished(), "writes must block while connection send budget is exhausted");

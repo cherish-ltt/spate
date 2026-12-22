@@ -4483,7 +4483,7 @@ mod tests {
             data: Bytes::from(vec![b'x'; 10]),
         });
         h.actor.maybe_sync_budget_activity();
-        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 4 * 1024 * 1024);
+        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 2 * 1024 * 1024);
 
         h.actor.send_budget_conn.try_reserve(10).unwrap();
         h.actor.send_budgets[&2].stream_budget.try_reserve(10).unwrap();
@@ -4491,11 +4491,11 @@ mod tests {
             stream_id: 2,
             data: Bytes::from(vec![b'y'; 10]),
         });
-        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 2 * 1024 * 1024);
-        assert_eq!(h.actor.send_budgets[&2].stream_budget.limit(), 2 * 1024 * 1024);
+        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 1024 * 1024);
+        assert_eq!(h.actor.send_budgets[&2].stream_budget.limit(), 1024 * 1024);
 
         h.actor.handle_stop_sending(2);
-        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 4 * 1024 * 1024);
+        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 2 * 1024 * 1024);
     }
 
     #[tokio::test]

@@ -86,7 +86,7 @@ async fn completed_stream_should_release_server_side_open_stream_quota() {
 async fn default_limit_sequential_streams_exhaust_quota() {
     timeout(Duration::from_secs(30), async {
         let cfg = EndpointConfig { log_migrations: false, ..EndpointConfig::default() };
-        assert_eq!(cfg.max_concurrent_streams, 1024);
+        assert_eq!(cfg.max_concurrent_streams, 256);
         let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
         let conn = client.connect(addr, 0xDE03).await.expect("client connect");
         let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
@@ -103,7 +103,7 @@ async fn default_limit_sequential_streams_exhaust_quota() {
             }
         });
 
-        for id in 1..=1024u64 {
+        for id in 1..=256u64 {
             let mut stream = conn.open_stream(id).await.expect("client open sequential stream");
             stream.write_all(b"x").await.expect("write x");
             stream.finish().await.expect("finish sequential stream");
@@ -115,21 +115,21 @@ async fn default_limit_sequential_streams_exhaust_quota() {
             assert_eq!(accepted_id, id);
         }
 
-        let mut extra = conn.open_stream(1025).await.expect("client open stream 1025");
-        extra.write_all(b"x").await.expect("write 1025");
-        extra.finish().await.expect("finish 1025");
+        let mut extra = conn.open_stream(257).await.expect("client open stream 257");
+        extra.write_all(b"x").await.expect("write 257");
+        extra.finish().await.expect("finish 257");
         timeout(Duration::from_secs(2), conn.flush())
             .await
-            .expect("flush stream 1025 should not hang")
-            .expect("flush stream 1025 should succeed");
+            .expect("flush stream 257 should not hang")
+            .expect("flush stream 257 should succeed");
 
         let accepted = timeout(Duration::from_secs(1), accepted_rx.recv()).await;
         server_task.abort();
         let _ = server_task.await;
         assert_eq!(
             accepted
-                .expect("server did not accept stream 1025 within 1s after 1024 completed streams"),
-            Some(1025)
+                .expect("server did not accept stream 257 within 1s after 256 completed streams"),
+            Some(257)
         );
     })
     .await

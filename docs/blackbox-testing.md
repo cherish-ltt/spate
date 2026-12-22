@@ -1,19 +1,19 @@
-# 黑盒测试报告（`spate-udp` v0.2.2026122207 流控与动态预算）
+# 黑盒测试报告（`spate-udp` v0.2.2026122207 生命周期、空闲超时与流控预算）
 
-本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次将 `tests/blackbox_flow_control_test.rs` 扩展至 12 个流控/资源上限测试（新增全局发送池/接收池多连接共享与空闲唤醒、发送降级不丢数据、接收池共享与空闲唤醒），并同步适配单流动态升降级、配置校验与接收窗口场景；新增 `tests/blackbox_budget_brutal_test.rs` 5 个动态预算暴力测试与 1 个动态预算精确阈值边界测试。
+本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本次基于 Issue #23 发版后下游反馈补充 `tests/blackbox_lifecycle_test.rs`（11 个生命周期、迁移、flush、统计与协议契约测试）和 `tests/blackbox_idle_timeout_test.rs`（4 个空闲超时刷新、畸形报文、连接隔离与迁移组合测试），并新增 Issue #25 复现测试 `tests/repro_connection_drop_wakes_blocked_writer.rs`；同时保留此前 `tests/blackbox_flow_control_test.rs` 12 个流控/资源上限测试、`tests/blackbox_budget_brutal_test.rs` 5 个动态预算暴力测试与动态预算精确阈值边界测试。
 
 ## 1. 测试概况
 
 | 项目 | 值 |
 | :--- | :--- |
 | 被测版本 | `spate-udp` `0.2.2026122207` |
-| 基线 Commit | `24865e5d88ae09b3a5c5900b5c8ff7e76a8929d8`（`main`） |
+| 基线 Commit | `6fd56cdc38bac83451aa34f7dd46d415a44bf61e`（`main`） |
 | 测试环境 | Apple M1 Pro（8 逻辑核，16 GiB），macOS 27.2.1（26B131，arm64） |
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`EndpointStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **156/156 通过**（`1 ignored`）；黑盒 72/72 通过（含边界 12/12、流控 12/12、带 RTT 5/5、双栈 14/14、暴力 6/6、动态预算暴力 5/5）；Issue #1/#2/#11/#23 回归 13/13 通过；限时压测 1/1 通过（历史实测，0 错误） |
-| 覆盖率 | `cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过：行覆盖率 **97.66%**（`connection.rs` 98.24%、`endpoint.rs` 95.85%、`stream.rs` 96.79%、`protocol.rs` 99.71%、`budget.rs` 92.86%） |
+| 结果 | 默认套件 **171/171 通过**（`2 ignored`）；黑盒 87/87 通过（含边界 12/12、流控 12/12、带 RTT 5/5、双栈 14/14、暴力 6/6、动态预算暴力 5/5、生命周期 11/11、空闲超时 4/4）；Issue #1/#2/#11/#23 回归 13/13 通过；Issue #25 复现 0/1 通过（已提交 Issue，默认忽略）；限时压测 1/1 通过（历史实测，0 错误） |
+| 覆盖率 | `cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过：行覆盖率 **97.69%**（`connection.rs` 98.24%、`endpoint.rs` 96.02%、`stream.rs` 96.79%、`protocol.rs` 99.71%、`budget.rs` 92.86%） |
 
 ## 2. 新增测试文件与运行命令
 
@@ -29,14 +29,17 @@
 | [`tests/blackbox_dualstack_test.rs`](../tests/blackbox_dualstack_test.rs) | 14 | 是 | Issue #7：IPv4+IPv6 双栈同端口/通配/显式端口/反向入参、跨 socket 共享限额与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、非法监听地址与冲突回滚、IPv4-mapped 规范化与 `AddrNotAvailable`、跨族 ping-pong 迁移 ingress socket、同 CID 双 socket 及 16 原始 socket 并发只 accept 一次、并发 close/循环重绑/Drop 释放 |
 | [`tests/blackbox_brutal_test.rs`](../tests/blackbox_brutal_test.rs) | 6 | 是 | 近期可靠性暴力场景：PMTU 探测全丢回退与普通帧不超 chunk_size；`max_inflight_bytes=1/256`；`rto=250ms` 初始 PTO；100ms RTT 连续 3 轮 Tail Loss Probe；延迟 ACK 旧 PN 回收与 RTT 采样；接收窗口内乱序可重组、超窗丢弃不回 ACK、读后 `MaxStreamData` 更新并恢复 |
 | [`tests/blackbox_budget_brutal_test.rs`](../tests/blackbox_budget_brutal_test.rs) | 5 | 是 | Issue #19 动态预算暴力场景：4 连接共享发送池逐连接释放份额重平衡；单连接 4 流共享发送池逐流释放份额重平衡；64 KiB 发送预算阻塞写入后关闭连接唤醒返回 `BrokenPipe`；未知 CID 纯 ACK 不创建路由/连接槽，`Ack+Stream` 与纯 Stream 正常建连；两连接共享发送池中 abort/drop 连接释放份额后另一连接扩容并完成数据传输 |
+| [`tests/blackbox_lifecycle_test.rs`](../tests/blackbox_lifecycle_test.rs) | 11 | 是 | endpoint close/drop 终止活跃连接并释放端口；致命接收错误终止全部路由（`idle_timeout=None`）；connection drop 后流 EOF/写错误与同 CID 复用；stream finish 幂等、零长度读写与写后报错；空闲 flush 与关闭唤醒；`migrate_socket` 直调；迁移失败保持连接可用与关闭后迁移报错；endpoint close 唤醒预算阻塞写；stats 初值与关闭状态；全部协议帧变体往返 |
+| [`tests/blackbox_idle_timeout_test.rs`](../tests/blackbox_idle_timeout_test.rs) | 4 | 是 | 持续往返流量刷新空闲计时（200ms RTT 延迟代理）；畸形报文不刷新空闲计时；连接间空闲超时隔离；迁移后空闲超时关闭 |
 | [`tests/repro_stream_quota_leak.rs`](../tests/repro_stream_quota_leak.rs) | 6 | 是 | 缺陷 #1 回归测试（双向 FIN 释放配额、双顺序与超限抑制静默 ACK） |
 | [`tests/repro_close_reason.rs`](../tests/repro_close_reason.rs) | 4 | 是 | 缺陷 #2 回归测试（0/9195 送达；9196/65535/65536/70000 返回 `InvalidInput`） |
 | [`tests/repro_ingress_socket_hijack.rs`](../tests/repro_ingress_socket_hijack.rs) | 1 | 是 | 缺陷 #11 回归：跨地址族非法报文不得劫持 ingress socket，后续合法回包正常送达 |
 | [`tests/repro_recv_error_termination.rs`](../tests/repro_recv_error_termination.rs) | 2 | 是 | 缺陷 #23 回归：服务端 endpoint drop 后周期写入连接在 `idle_timeout` 内关闭并通知读端；静默对端下重传不刷新 `last_activity`，`idle_timeout` 仍触发关闭 |
+| [`tests/repro_connection_drop_wakes_blocked_writer.rs`](../tests/repro_connection_drop_wakes_blocked_writer.rs) | 1 | `#[ignore]` | 缺陷 #25 复现（当前失败）：drop 全部 `Connection` 后，发送预算已满而阻塞的流写入 2s 内未被唤醒 |
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：64 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 2 #23 回归 + 3 doctest = 156 通过
+# 默认套件：64 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 11 lifecycle + 4 idle_timeout + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 2 #23 回归 + 3 doctest = 171 通过
 cargo test --workspace --all-features
 
 # 新增黑盒测试
@@ -49,6 +52,8 @@ cargo test --test blackbox_rtt_test -- --nocapture
 cargo test --test blackbox_dualstack_test
 cargo test --test blackbox_brutal_test -- --nocapture --test-threads=1
 cargo test --test blackbox_budget_brutal_test -- --nocapture --test-threads=1
+cargo test --test blackbox_lifecycle_test -- --test-threads=1
+cargo test --test blackbox_idle_timeout_test -- --test-threads=1
 
 # Issue #1 并发流配额回归测试（已默认启用）
 cargo test --test repro_stream_quota_leak
@@ -61,6 +66,9 @@ cargo test --test repro_ingress_socket_hijack -- --nocapture --test-threads=1
 
 # Issue #23 接收任务退出终止传播与重传不刷新空闲计时回归测试（已默认启用）
 cargo test --test repro_recv_error_termination -- --nocapture
+
+# Issue #25 复现测试（默认忽略，当前失败）
+cargo test --test repro_connection_drop_wakes_blocked_writer -- --ignored --nocapture --test-threads=1
 
 # 限时阶梯压测（约 100s，硬超时 120s）
 cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1
@@ -81,28 +89,31 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 正常功能 | 10/10 | 无 | PASS |
 | 异常及边界 | 12/12 | 无 | PASS |
 | 业务流程 | 双向半关闭、服务端发起流、close 通知、idle_timeout、迁移 + 统计 | — | PASS |
+| 生命周期与迁移 | 11/11（endpoint close/drop、connection drop、CID 复用、stream 契约、flush、migrate_socket、失败恢复、阻塞写唤醒、stats、协议帧） | — | PASS |
+| 空闲超时语义 | 4/4（持续流量刷新、畸形报文不刷新、连接隔离、迁移后超时） | — | PASS |
 | 并发及稳定性 | 6/6（另有双栈并发与多源同 CID 竞争 14/14） | 长时间稳定性（>100s） | PASS |
 | 双栈监听与跨族路由 | 14/14 | 同族多监听地址（设计不支持） | PASS |
 | 流控与资源上限 | 12/12 | 真实慢消费者跨主机场景 | PASS |
 | 近期可靠性暴力场景 | 6/6 | 真实公网路径丢包/乱序 | PASS |
 | 动态预算暴力场景 | 5/5 | 真实跨主机并发连接 | PASS |
 | 缺陷回归（已修复） | 13/13（Issue #1 6 + #2 4 + #11 1 + #23 2） | — | PASS |
+| 待修复缺陷复现 | Issue #25：1 个 `#[ignore]` 复现测试当前失败（drop Connection 后预算阻塞写未唤醒） | — | FAIL |
 | 性能及限时压力 | 1/1（7 阶段，100.12s，历史实测） | 多连接、跨主机 | PASS |
 
 ### 3.2 按功能领域
 
 | 功能领域 | 已覆盖场景 | 未覆盖 / 备注 | 结果 |
 | :--- | :--- | :--- | :--- |
-| Endpoint 与配置校验 | 默认/自定义配置绑定、`local_addr`、`validate` 非法组合矩阵、`AddrInUse`、Endpoint close 幂等并拒绝新工作、双栈监听地址校验/通配/显式端口冲突回滚/反向入参顺序 | 同族多监听地址（设计不支持） | PASS |
+| Endpoint 与配置校验 | 默认/自定义配置绑定、`local_addr`、`validate` 非法组合矩阵、`AddrInUse`、Endpoint close 幂等并拒绝新工作、Endpoint close/drop 终止活跃连接与释放端口、关闭后 `local_addr` 报错/`local_addrs` 为空、双栈监听地址校验/通配/显式端口冲突回滚/反向入参顺序 | 同族多监听地址（设计不支持） | PASS |
 | 双栈监听与跨族路由 | 双栈同端口与通配服务、`local_addrs` 顺序、跨 socket 共享 `max_connections` 与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、IPv4-mapped 规范化与 `AddrNotAvailable`、同 CID 双 socket/16 原始 socket 并发只 accept 一次、跨族 ping-pong 迁移、并发 close/循环重绑/Drop 释放、非法跨族报文不劫持 ingress socket（#11 已修复） | 同族多监听地址（设计不支持） | PASS |
-| 连接建立与状态 | `connect`/`accept`、`Connection::clone` 共享状态、`is_closed`、close 通知并阻断后续操作、重复 connect/close 循环、`max_connections` 上限与关闭后回收、接收任务致命错误终止全部路由/连接并通知读端（#23 已修复） | — | PASS |
-| 空闲超时 | `idle_timeout` 超时关闭、`idle_timeout: None` 保持连接可用、对端 endpoint drop 后周期写入连接在 `idle_timeout` 内关闭、静默对端下重传不刷新空闲计时（#23 已修复） | 超时与迁移组合 | PASS |
-| 流生命周期 | `open_stream`/`accept_stream`、服务端发起流、双向半关闭、极端/重复 `stream_id`、同 id 竞争仅 1 成功、完成后配额回收与超限抑制 ACK（#1 已修复） | — | PASS |
-| 流数据传输与流控 | `max_chunk_size` 1/64/1337/9181 + `initial_cwnd=1`、1 MiB 大包、读写 EOF 边界、backpressure；服务端不读时内存有界、丢弃流释放额度、多流独立阻塞、连接级总窗口、发送缓冲预算、单流与多流动态升降级、全局发送/接收池多连接共享与空闲唤醒、发送份额下调不丢数据、配置校验、accept 队列上限、多连接/多流共享池份额重平衡、阻塞写入关闭唤醒、未知 CID 纯 ACK 过滤、Drop 释放共享份额（#14/#15/#19） | 真实跨主机慢消费者 | PASS |
+| 连接建立与状态 | `connect`/`accept`、`Connection::clone` 共享状态、`is_closed`、close 通知并阻断后续操作、重复 connect/close 循环、重复 CID 返回 `AlreadyExists`、`max_connections` 上限与关闭后回收、接收任务致命错误终止全部路由/连接并通知读端（#23 已修复；多路由与 `idle_timeout=None` 场景已覆盖）、connection drop 后流 EOF/写错误与同 CID 复用 | `Connection` drop 时发送预算阻塞写未唤醒（Issue #25 待修复） | FAIL（#25） |
+| 空闲超时 | `idle_timeout` 超时关闭、`idle_timeout: None` 保持连接可用、对端 endpoint drop 后周期写入连接在 `idle_timeout` 内关闭、静默对端下重传不刷新空闲计时（#23 已修复）、持续往返流量刷新空闲计时、畸形报文不刷新空闲计时、连接间空闲超时隔离、迁移后空闲超时关闭 | 超时与迁移组合已覆盖 | PASS |
+| 流生命周期 | `open_stream`/`accept_stream`、服务端发起流、双向半关闭、极端/重复 `stream_id`、同 id 竞争仅 1 成功、完成后配额回收与超限抑制 ACK（#1 已修复）、`finish` 幂等、零长度读写、写后 `finish` 返回 `BrokenPipe` | — | PASS |
+| 流数据传输与流控 | `max_chunk_size` 1/64/1337/9181 + `initial_cwnd=1`、1 MiB 大包、读写 EOF 边界、backpressure；服务端不读时内存有界、丢弃流释放额度、多流独立阻塞、连接级总窗口、发送缓冲预算、单流与多流动态升降级、全局发送/接收池多连接共享与空闲唤醒、发送份额下调不丢数据、配置校验、accept 队列上限、多连接/多流共享池份额重平衡、阻塞写入关闭/endpoint close 唤醒、未知 CID 纯 ACK 过滤、Drop 释放共享份额（#14/#15/#19） | 真实跨主机慢消费者；Connection drop 唤醒见 Issue #25 | PASS |
 | 多路复用 | 4 客户端 × 4 流 × 16 KiB 完整性、无队头阻塞、5% 丢包 3 流完整性 | — | PASS |
 | 丢包与可靠性 | 5% 丢包完整性；30%/50%/70% 丢包与接收窗口溢出重传（既有 e2e）；PMTU 探测包全丢回退、`max_inflight_bytes=1/256`、`rto=250ms` 初始 PTO、连续 3 轮 TLP、延迟 ACK 旧 PN 回收、超窗丢弃不回 ACK 与读后窗口更新恢复 | 真实跨网络丢包/乱序 | PASS |
-| 连接迁移与统计 | `stats()`、`migrate()` 后数据连续、`peer_addr`/`migrations` 更新；e2e 迁移（既有）；跨族 v4↔v6 多次迁移与回包源地址验证；非法跨族报文不改变 `peer_addr`/ingress（#11 已修复） | `migrate_socket` 直接调用 | PASS |
-| 协议编解码 | `Frame`/`Packet` 极端字段 roundtrip、截断/超长帧拒绝、2000 + 500 次确定性 fuzz | 覆盖率引导 fuzz | PASS |
+| 连接迁移与统计 | `stats()` 初值与关闭状态、`migrate()` 后数据连续、`peer_addr`/`migrations` 更新；e2e 迁移（既有）；`migrate_socket` 直接调用；迁移失败保持连接可用；关闭后迁移返回 `BrokenPipe`；跨族 v4↔v6 多次迁移与回包源地址验证；非法跨族报文不改变 `peer_addr`/ingress（#11 已修复） | — | PASS |
+| 协议编解码 | `Frame`/`Packet` 极端字段 roundtrip、全部帧变体 roundtrip、截断/超长帧拒绝、2000 + 500 次确定性 fuzz | 覆盖率引导 fuzz | PASS |
 | 乱序重组 | `StreamRecvBuffer` 重叠插入模型 fuzz（2000 轮）、EOF 边界；真实 UDP 窗口内乱序重组、超窗丢弃不 ACK、读后窗口更新与恢复 | — | PASS |
 | 并发竞争 | 同 stream id 竞争、并发 flush、connect/close 循环、多客户端多流、双栈 8 任务并发 close | 超大规模并发 | PASS |
 | 限时压力 | 7 阶段 64B 回显阶梯压测（并发 1 → 4 → 16 → 64 → 128 → 1，历史实测） | 多连接、跨主机、长时间稳定 | PASS |
@@ -113,9 +124,9 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - 跨主机/公网路径、真实网络丢包/乱序、路径 MTU 变化与 DPLPMTUD 真实探测（已通过本地延迟代理覆盖 10–700ms RTT，但不等同于真实公网）。
 - 非 macOS 平台（Linux/Windows）；同族多监听地址（设计不支持）。
 - 超过 100s 的长时间稳定性、超过 128 并发流/单连接的规模压力。
-- `Connection::migrate_socket` 直接调用（`migrate()` 与既有 e2e 迁移已覆盖）。
 - 缺陷 #11 已修复并纳入默认回归套件，未覆盖真实网络下的跨族异常报文组合。
 - 缺陷 #23 已修复并纳入默认回归套件，仅在 macOS 本地回环验证 `ECONNREFUSED` 接收错误，未覆盖 Linux/Windows 的 UDP 错误上报差异与真实公网路径。
+- 缺陷 #25（drop `Connection` 后预算阻塞写未唤醒）已提交复现测试，当前失败并标记 `#[ignore]`，尚未修复。
 - 覆盖率引导的模糊测试（仅确定性随机用例）。
 
 ## 4. 已确认缺陷
@@ -169,6 +180,17 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - **修复**：接收任务在致命错误时向 demux 发送 `RecvMsg::Fatal`，`run_demux` 退出并释放全部路由，连接 actor 在 `pkt_rx` 关闭时调用 `terminate_actor()` 并退出，读端得到 EOF/错误；发送路径区分是否刷新活动，仅新应用/控制数据与入站报文刷新 `last_activity`，重传、纯 ACK 与流控探测不再刷新空闲计时。
 - **状态**：已修复，回归测试默认运行并通过（修复前两用例均失败，修复后 2/2 通过）。
 
+### 缺陷 #25：drop Connection 后发送预算阻塞写永不唤醒（待修复）
+
+- **类型 / 优先级**：Bug / P2
+- **Issue**：https://github.com/cherish-ltt/spate/issues/25
+- **复现**：`tests/repro_connection_drop_wakes_blocked_writer.rs` 的 1 个测试（`#[ignore]`，当前失败）
+  - `dropping_connection_wakes_writer_blocked_on_send_budget`
+- **原现象**：配置 `max_send_buffer_bytes = 64 KiB`，流写入 256 KiB 数据并在发送预算耗尽后阻塞；此时 drop 全部 `Connection` 句柄，阻塞写入任务在 2 秒（乃至长期）内不会被唤醒，`timeout` 返回 `Elapsed`，而不是返回连接终止错误。对照 `Connection::close()` 与 `Endpoint::close()` 均可唤醒阻塞写并返回 `BrokenPipe`。
+- **预期行为**：drop 最后一个 `Connection` 句柄后，连接 actor 终止，关联 `Stream` 的阻塞写入应尽快被唤醒并返回错误（如 `BrokenPipe`）。
+- **根因（代码证据）**：`ConnectionInner::drop` 仅 `abort` actor；`ConnectionActor::drop` 只递减 `budget_pool` 活跃计数，未关闭 `send_budget_conn` 与各流 `send_budgets` 的 `ByteBudget`；`StreamFlowControl` 持有 `Arc<ByteBudget>`，预算对象保持 `closed == false`；`src/stream.rs` 的 `wait_for_budget` 仅等待预算 `Notify`，不监听连接/写通道终止。
+- **状态**：待修复；复现测试已提交并标记 `#[ignore]` 以免阻塞默认测试套件，修复后移除 `#[ignore]` 纳入默认回归。
+
 ## 5. 限时阶梯压力测试
 
 ### 5.1 方法
@@ -210,4 +232,4 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - 压测为 dev profile（opt-level 1）单轮观测，不能代表 release 构建或生产网络性能。
 - 未覆盖长时间稳定性（>100s）、大规模连接/流、非 macOS 平台、同族多监听地址（设计不支持）与真实 MTU 探测路径。
 - 带 RTT 黑盒测试通过本地 UDP 延迟代理注入 10–700ms RTT（单向延迟 `RTT / 2`），不等同于真实公网链路；默认 `rto = 70ms` 采用流量换恢复速度的性能优先取向，高 RTT 档出现初始重传属预期（见 [issue #8](https://github.com/cherish-ltt/spate/issues/8)）。
-- 已报告的缺陷 #1、#2、#11 与 #23 均已修复，对应回归测试已移除 `#[ignore]` 并纳入默认测试套件。
+- 已报告的缺陷 #1、#2、#11 与 #23 均已修复，对应回归测试已移除 `#[ignore]` 并纳入默认测试套件；缺陷 #25 已提交复现测试，当前待修复。

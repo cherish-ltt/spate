@@ -24,7 +24,7 @@ async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
 }
 
 #[tokio::test]
-#[ignore = "repro for issue: dropping Connection leaves a budget-blocked stream writer hung"]
+#[ignore = "repro for issue #25: dropping Connection leaves a budget-blocked stream writer hung"]
 async fn dropping_connection_wakes_writer_blocked_on_send_budget() {
     timeout(Duration::from_secs(10), async {
         let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");

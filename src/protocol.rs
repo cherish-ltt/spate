@@ -184,17 +184,18 @@ impl Packet {
                     buf.put_u64(*stream_id);
                     buf.put_u64(*max_offset);
                 },
-                Frame::MaxData { max_offset } => {
+                Frame::MaxData { max_offset: v } => {
                     buf.put_u8(FRAME_TYPE_MAX_DATA);
-                    buf.put_u64(*max_offset);
+                    buf.put_u64(*v);
                 },
-                Frame::StopSending { stream_id } => {
-                    buf.put_u8(FRAME_TYPE_STOP_SENDING);
-                    buf.put_u64(*stream_id);
-                },
-                Frame::WindowProbe { stream_id } => {
-                    buf.put_u8(FRAME_TYPE_WINDOW_PROBE);
-                    buf.put_u64(*stream_id);
+                Frame::StopSending { stream_id: v } | Frame::WindowProbe { stream_id: v } => {
+                    let ty = if matches!(frame, Frame::StopSending { .. }) {
+                        FRAME_TYPE_STOP_SENDING
+                    } else {
+                        FRAME_TYPE_WINDOW_PROBE
+                    };
+                    buf.put_u8(ty);
+                    buf.put_u64(*v);
                 },
             }
         }
@@ -236,31 +237,37 @@ impl Packet {
         Ok(Packet { header: PacketHeader { cid, pn }, frames })
     }
 
-    /// Validates wire framing bounds without heap allocation.
-    pub(crate) fn validate_bytes(mut buf: &[u8]) -> Result<(), ProtocolError> {
+    /// Validates wire framing bounds without heap allocation and reports if non-empty ACK-only.
+    pub(crate) fn validate_scan(mut buf: &[u8]) -> Result<bool, ProtocolError> {
         if buf.len() < PACKET_HEADER_LEN {
             return Err(ProtocolError::TruncatedHeader);
         }
         buf = &buf[PACKET_HEADER_LEN..];
+        let mut ack_only = !buf.is_empty();
         let u16_at = |b: &[u8], i: usize| -> Result<usize, ProtocolError> {
             b.get(i..i + 2)
                 .map(|s| u16::from_be_bytes([s[0], s[1]]) as usize)
                 .ok_or(ProtocolError::TruncatedFrame)
         };
         while let Some((&ty, rest)) = buf.split_first() {
+            ack_only &= ty == FRAME_TYPE_ACK;
             let skip = match ty {
                 FRAME_TYPE_STREAM => 18 + u16_at(rest, 16)?,
                 FRAME_TYPE_ACK => 10 + u16_at(rest, 8)? * 8,
                 FRAME_TYPE_CONNECTION_CLOSE => 4 + u16_at(rest, 2)?,
                 FRAME_TYPE_MAX_STREAM_DATA => 16,
-                FRAME_TYPE_MAX_DATA => 8,
-                FRAME_TYPE_STOP_SENDING => 8,
-                FRAME_TYPE_WINDOW_PROBE => 8,
+                FRAME_TYPE_MAX_DATA | FRAME_TYPE_STOP_SENDING | FRAME_TYPE_WINDOW_PROBE => 8,
                 other => return Err(ProtocolError::UnknownFrameType(other)),
             };
             buf = rest.get(skip..).ok_or(ProtocolError::TruncatedFrame)?;
         }
-        Ok(())
+        Ok(ack_only)
+    }
+
+    /// Validates wire framing bounds without heap allocation.
+    #[inline]
+    pub(crate) fn validate_bytes(buf: &[u8]) -> Result<(), ProtocolError> {
+        Self::validate_scan(buf).map(|_| ())
     }
 
     /// Decodes a packet from a byte slice without panicking on malformed input.

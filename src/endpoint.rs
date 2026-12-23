@@ -2,7 +2,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -12,26 +12,49 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::budget::{BudgetPool, RECV_CONN_FLOOR, SEND_CONN_FLOOR, pool_split};
-use crate::connection::{Connection, spawn_connection};
-use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
+use crate::budget::{BudgetPool, RECV_CONN_FLOOR, SEND_CONN_FLOOR, broken_pipe, pool_split};
+use crate::connection::{Connection, ConnectionIngress, spawn_connection};
+use crate::protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 128;
-const DEMUX_PKT_CHANNEL_CAP: usize = 1024;
-const DEMUX_PKT_BATCH_SIZE: usize = 64;
-const DEMUX_SLAB_CAP: usize = 1024 * 1024;
+const DEMUX_SLAB_INIT: usize = 64 * 1024;
+const DEMUX_SLAB_MAX: usize = 256 * 1024;
+const BATCH_POOL_CAP: usize = 64;
 const PACKET_OVERHEAD_BYTES: usize = 16 + 1 + 8 + 8 + 2; // PacketHeader(16) + StreamFrameHdr(19)
 const DUAL_STACK_ZERO_PORT_ATTEMPTS: usize = 5;
+pub(crate) const OWN_SOCKET_IDX: u8 = u8::MAX;
 
-/// One inbound datagram paired with the endpoint listen socket that received it.
+/// One inbound datagram paired with the listen-socket slot index that received it.
 pub(crate) struct InboundDatagram {
     pub(crate) src_addr: SocketAddr,
-    pub(crate) socket: Arc<UdpSocket>,
+    pub(crate) socket_idx: u8,
     pub(crate) connected: bool,
     pub(crate) datagram: Bytes,
 }
 
 pub(crate) type PktBatch = Vec<InboundDatagram>;
+pub(crate) type BatchPool = Arc<StdMutex<Vec<PktBatch>>>;
+
+#[inline]
+pub(crate) fn new_batch_pool() -> BatchPool {
+    Arc::new(StdMutex::new(Vec::with_capacity(BATCH_POOL_CAP)))
+}
+
+#[inline]
+pub(crate) fn take_pkt_batch(pool: &BatchPool) -> PktBatch {
+    pool.try_lock().ok().and_then(|mut g| g.pop()).unwrap_or_else(|| Vec::with_capacity(8))
+}
+
+#[inline]
+pub(crate) fn recycle_pkt_batch(pool: &BatchPool, mut batch: PktBatch) {
+    batch.clear();
+    if batch.capacity() <= 128
+        && let Ok(mut g) = pool.try_lock()
+        && g.len() < BATCH_POOL_CAP
+    {
+        g.push(batch);
+    }
+}
 
 /// Conversion trait for listen addresses accepted by [`Endpoint::bind`] and
 /// [`Endpoint::bind_with_config`].
@@ -41,14 +64,12 @@ pub trait IntoBindAddrs {
 
 macro_rules! bind_addrs_via {
     ($($ty:ty),+ => |$x:ident| $body:expr) => {
-        $(
-            impl IntoBindAddrs for $ty {
-                fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-                    let $x = self;
-                    $body
-                }
+        $(impl IntoBindAddrs for $ty {
+            fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
+                let $x = self;
+                $body
             }
-        )+
+        })+
     };
 }
 
@@ -56,47 +77,29 @@ bind_addrs_via!(SocketAddr => |a| Ok(vec![a]));
 bind_addrs_via!(SocketAddrV4, SocketAddrV6 => |a| Ok(vec![SocketAddr::from(a)]));
 bind_addrs_via!((IpAddr, u16) => |a| Ok(vec![SocketAddr::new(a.0, a.1)]));
 bind_addrs_via!((Ipv4Addr, u16), (Ipv6Addr, u16) => |a| Ok(vec![SocketAddr::new(a.0.into(), a.1)]));
-impl IntoBindAddrs for (&str, u16) {
-    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        let ip = self.0.parse::<IpAddr>().map_err(|_| invalid_listen_addr(self.0))?;
-        Ok(vec![SocketAddr::new(ip, self.1)])
-    }
-}
+bind_addrs_via!((&str, u16) => |a| a.0.parse::<IpAddr>().map(|ip| vec![SocketAddr::new(ip, a.1)]).map_err(|_| invalid_listen_addr(a.0)));
+bind_addrs_via!((String, u16) => |a| (a.0.as_str(), a.1).into_bind_addrs());
+bind_addrs_via!(&str => |s| s.parse::<SocketAddr>().map(|a| vec![a]).map_err(|_| invalid_listen_addr(s)));
+bind_addrs_via!(String => |s| s.as_str().into_bind_addrs());
 
-impl IntoBindAddrs for (String, u16) {
-    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        (self.0.as_str(), self.1).into_bind_addrs()
-    }
-}
-impl IntoBindAddrs for &str {
-    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        self.parse::<SocketAddr>().map(|addr| vec![addr]).map_err(|_| invalid_listen_addr(self))
-    }
-}
-
-impl IntoBindAddrs for String {
-    fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        self.as_str().into_bind_addrs()
-    }
+fn collect_bind_addrs<T: IntoBindAddrs>(
+    iter: impl IntoIterator<Item = T>,
+) -> io::Result<Vec<SocketAddr>> {
+    iter.into_iter().try_fold(Vec::new(), |mut acc, item| {
+        acc.extend(item.into_bind_addrs()?);
+        Ok(acc)
+    })
 }
 
 impl<T: IntoBindAddrs> IntoBindAddrs for Vec<T> {
     fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        let mut addrs = Vec::new();
-        for item in self {
-            addrs.extend(item.into_bind_addrs()?);
-        }
-        Ok(addrs)
+        collect_bind_addrs(self)
     }
 }
 
 impl<T: IntoBindAddrs + Clone> IntoBindAddrs for &[T] {
     fn into_bind_addrs(self) -> io::Result<Vec<SocketAddr>> {
-        let mut addrs = Vec::new();
-        for item in self {
-            addrs.extend((*item).clone().into_bind_addrs()?);
-        }
-        Ok(addrs)
+        collect_bind_addrs(self.iter().cloned())
     }
 }
 
@@ -199,12 +202,8 @@ impl EndpointConfig {
     /// Validates configuration invariants before binding a socket.
     pub fn validate(&self) -> io::Result<()> {
         let max_payload = MAX_DATAGRAM_SIZE - PACKET_OVERHEAD_BYTES;
-        let err = |msg: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
         if !(1..=max_payload).contains(&self.max_chunk_size) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("max_chunk_size must be in 1..={max_payload}"),
-            ));
+            return Err(invalid_input(format!("max_chunk_size must be in 1..={max_payload}")));
         }
         if self.min_cwnd == 0
             || self.max_cwnd < self.min_cwnd
@@ -220,19 +219,20 @@ impl EndpointConfig {
             || self.max_accept_backlog == 0
             || self.idle_timeout.is_some_and(|d| d.is_zero())
         {
-            return err("invalid endpoint configuration limit");
+            return Err(invalid_input("invalid endpoint configuration limit"));
         }
         if self.max_send_buffer_bytes < SEND_CONN_FLOOR
             || self.max_conn_recv_bytes < RECV_CONN_FLOOR
         {
-            return err("per-connection send/receive cap must be at least 64 KiB");
+            return Err(invalid_input("per-connection send/receive cap must be at least 64 KiB"));
         }
         let (send_pool, recv_pool) = pool_split(self);
-        let floor_total = self.max_connections.saturating_mul(SEND_CONN_FLOOR);
-        if send_pool < floor_total
+        if send_pool < self.max_connections.saturating_mul(SEND_CONN_FLOOR)
             || recv_pool < self.max_connections.saturating_mul(RECV_CONN_FLOOR)
         {
-            return err("global_buffer_bytes split must cover max_connections * 64 KiB per side");
+            return Err(invalid_input(
+                "global_buffer_bytes split must cover max_connections * 64 KiB per side",
+            ));
         }
         Ok(())
     }
@@ -247,13 +247,6 @@ enum DemuxCmd {
     Shutdown {
         reply: oneshot::Sender<()>,
     },
-}
-
-#[derive(Clone)]
-struct ListenSocket {
-    socket: Arc<UdpSocket>,
-    is_v6: bool,
-    connected_peer: Arc<RwLock<Option<SocketAddr>>>,
 }
 
 /// Snapshot of endpoint-level telemetry counters.
@@ -281,39 +274,31 @@ impl EndpointMetrics {
 /// UDP endpoint owning one IPv4 and/or one IPv6 listen socket and multiplexing
 /// connections by `CID`.
 pub struct Endpoint {
-    sockets: StdMutex<Vec<ListenSocket>>,
+    sockets: StdMutex<Vec<(Arc<UdpSocket>, bool)>>,
     cmd_tx: mpsc::Sender<DemuxCmd>,
     accept_rx: Mutex<mpsc::Receiver<Connection>>,
     metrics: Arc<EndpointMetrics>,
     demux_handle: JoinHandle<()>,
-    recv_handles: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.demux_handle.abort();
-        let handles =
-            std::mem::take(&mut *self.recv_handles.lock().unwrap_or_else(|e| e.into_inner()));
-        for handle in handles {
-            handle.abort();
-        }
     }
 }
 
 impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let addrs: Vec<SocketAddr> = self
-            .sockets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter_map(|slot| slot.socket.local_addr().ok())
-            .collect();
+        let addrs: Vec<SocketAddr> =
+            self.lock_sockets().iter().filter_map(|(sock, _)| sock.local_addr().ok()).collect();
         f.debug_struct("Endpoint").field("local_addrs", &addrs).finish()
     }
 }
 
 impl Endpoint {
+    fn lock_sockets(&self) -> std::sync::MutexGuard<'_, Vec<(Arc<UdpSocket>, bool)>> {
+        self.sockets.lock().unwrap_or_else(|e| e.into_inner())
+    }
     /// Binds a new endpoint to one or more listen addresses with the default
     /// [`EndpointConfig`].
     pub async fn bind(addrs: impl IntoBindAddrs) -> io::Result<Self> {
@@ -328,59 +313,31 @@ impl Endpoint {
     ) -> io::Result<Self> {
         config.validate()?;
         let (v4, v6) = validate_listen_addrs(addrs.into_bind_addrs()?)?;
-        let bound = bind_listen_sockets(v4, v6)?;
-        let slots: Vec<ListenSocket> = bound
-            .into_iter()
-            .map(|(socket, is_v6)| ListenSocket {
-                socket,
-                is_v6,
-                connected_peer: Arc::new(RwLock::new(None)),
-            })
-            .collect();
+        let slots = bind_listen_sockets_with(v4, v6, bind_udp_socket)?;
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (accept_tx, accept_rx) = mpsc::channel(config.max_accept_backlog);
         let metrics = Arc::new(EndpointMetrics::default());
-        let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_PKT_CHANNEL_CAP / DEMUX_PKT_BATCH_SIZE);
-        let recv_handles = slots
-            .iter()
-            .enumerate()
-            .map(|(idx, slot)| {
-                tokio::spawn(run_socket_recv(
-                    slot.socket.clone(),
-                    idx,
-                    slot.connected_peer.clone(),
-                    pkt_tx.clone(),
-                ))
-            })
-            .collect();
-        drop(pkt_tx);
         let budget = BudgetPool::new(&config);
         let router = DemuxRouter::new(slots.clone(), accept_tx, config, metrics.clone(), budget);
-        let demux_handle = tokio::spawn(run_demux(router, cmd_rx, pkt_rx, metrics.clone()));
+        let demux_handle = tokio::spawn(run_demux(router, cmd_rx, metrics.clone()));
         Ok(Self {
             sockets: StdMutex::new(slots),
             cmd_tx,
             accept_rx: Mutex::new(accept_rx),
             metrics,
             demux_handle,
-            recv_handles: StdMutex::new(recv_handles),
         })
     }
 
     /// Returns a single local listen address: the IPv4 address when present,
     /// otherwise the IPv6 address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        let guard = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = guard
-            .first()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "endpoint closed"))?;
-        slot.socket.local_addr()
+        self.lock_sockets().first().ok_or_else(|| broken_pipe("endpoint closed"))?.0.local_addr()
     }
 
     /// Returns all actual local listen addresses, IPv4 first and IPv6 second.
     pub fn local_addrs(&self) -> io::Result<Vec<SocketAddr>> {
-        let guard = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
-        guard.iter().map(|slot| slot.socket.local_addr()).collect()
+        self.lock_sockets().iter().map(|(sock, _)| sock.local_addr()).collect()
     }
 
     /// Creates an outbound [`Connection`] associated with `cid` targeting `addr`.
@@ -389,8 +346,8 @@ impl Endpoint {
         self.cmd_tx
             .send(DemuxCmd::RegisterClient { cid, peer_addr: addr, reply })
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "endpoint closed"))?;
-        rx.await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "demux task stopped"))?
+            .map_err(|_| broken_pipe("endpoint closed"))?;
+        rx.await.map_err(|_| broken_pipe("demux task stopped"))?
     }
 
     /// Accepts the next inbound [`Connection`] discovered by the demultiplexer.
@@ -413,13 +370,7 @@ impl Endpoint {
         if self.cmd_tx.send(DemuxCmd::Shutdown { reply }).await.is_ok() {
             let _ = rx.await;
         }
-        let handles =
-            std::mem::take(&mut *self.recv_handles.lock().unwrap_or_else(|e| e.into_inner()));
-        for handle in handles {
-            handle.abort();
-            let _ = handle.await;
-        }
-        self.sockets.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.lock_sockets().clear();
     }
 }
 
@@ -460,15 +411,7 @@ fn bind_udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
     }
     socket.bind(&SockAddr::from(addr))?;
     socket.set_nonblocking(true)?;
-    let std_socket: std::net::UdpSocket = socket.into();
-    UdpSocket::from_std(std_socket)
-}
-
-fn bind_listen_sockets(
-    v4: Option<SocketAddr>,
-    v6: Option<SocketAddr>,
-) -> io::Result<Vec<(Arc<UdpSocket>, bool)>> {
-    bind_listen_sockets_with(v4, v6, bind_udp_socket)
+    UdpSocket::from_std(socket.into())
 }
 
 fn bind_listen_sockets_with<F>(
@@ -479,111 +422,83 @@ fn bind_listen_sockets_with<F>(
 where
     F: FnMut(SocketAddr) -> io::Result<UdpSocket>,
 {
-    let (v4_addr, v6_addr) = match (v4, v6) {
+    let (mut a4, mut a6) = match (v4, v6) {
         (None, None) => return Err(invalid_input("at least one listen address is required")),
         (Some(a), None) => return Ok(vec![(Arc::new(bind(a)?), false)]),
         (None, Some(a)) => return Ok(vec![(Arc::new(bind(a)?), true)]),
         (Some(a4), Some(a6)) => (a4, a6),
     };
-    let (v4_zero, v6_zero) = (v4_addr.port() == 0, v6_addr.port() == 0);
-    if v4_zero && v6_zero {
+    if a4.port() == 0 && a6.port() == 0 {
         let mut last_err = None;
         for _ in 0..DUAL_STACK_ZERO_PORT_ATTEMPTS {
-            let s4 = bind(v4_addr)?;
-            let mut addr6 = v6_addr;
-            addr6.set_port(s4.local_addr()?.port());
-            match bind(addr6) {
+            let s4 = bind(a4)?;
+            a6.set_port(s4.local_addr()?.port());
+            match bind(a6) {
                 Ok(s6) => return Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)]),
-                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-                    drop(s4);
-                    last_err = Some(e);
-                },
-                Err(e) => {
-                    drop(s4);
-                    return Err(e);
-                },
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => last_err = Some(e),
+                Err(e) => return Err(e),
             }
         }
         return Err(last_err.expect("at least one bind attempt"));
     }
-    let (s4, s6) = if v4_zero {
-        let s6 = bind(v6_addr)?;
-        let mut addr4 = v4_addr;
-        addr4.set_port(s6.local_addr()?.port());
-        (bind(addr4)?, s6)
-    } else if v6_zero {
-        let s4 = bind(v4_addr)?;
-        let mut addr6 = v6_addr;
-        addr6.set_port(s4.local_addr()?.port());
-        (s4, bind(addr6)?)
+    let (s4, s6) = if a4.port() == 0 && a6.port() != 0 {
+        let s6 = bind(a6)?;
+        a4.set_port(s6.local_addr()?.port());
+        (bind(a4)?, s6)
     } else {
-        let s4 = bind(v4_addr)?;
-        match bind(v6_addr) {
-            Ok(s6) => (s4, s6),
-            Err(e) => {
-                drop(s4);
-                return Err(e);
-            },
+        let s4 = bind(a4)?;
+        if a6.port() == 0 {
+            a6.set_port(s4.local_addr()?.port());
         }
+        (s4, bind(a6)?)
     };
     Ok(vec![(Arc::new(s4), false), (Arc::new(s6), true)])
 }
 
-struct DemuxPacket {
-    socket_idx: usize,
-    src_addr: SocketAddr,
-    datagram: Bytes,
-}
-
-enum RecvMsg {
-    Batch(Vec<DemuxPacket>),
-    Fatal,
-}
-
 struct DemuxRouter {
-    sockets: Vec<ListenSocket>,
-    has_accepted_inbound: Vec<bool>,
+    sockets: Vec<(Arc<UdpSocket>, bool)>,
+    connected_peers: [Option<SocketAddr>; 2],
+    has_accepted_inbound: [bool; 2],
     accept_tx: mpsc::Sender<Connection>,
     config: EndpointConfig,
     routes: FxHashMap<u64, mpsc::Sender<PktBatch>>,
     pending: Option<(u64, mpsc::Sender<PktBatch>, PktBatch)>,
+    batch_pool: BatchPool,
     metrics: Arc<EndpointMetrics>,
     budget: Arc<BudgetPool>,
 }
 
 impl DemuxRouter {
     fn new(
-        sockets: Vec<ListenSocket>,
+        sockets: Vec<(Arc<UdpSocket>, bool)>,
         accept_tx: mpsc::Sender<Connection>,
         config: EndpointConfig,
         metrics: Arc<EndpointMetrics>,
         budget: Arc<BudgetPool>,
     ) -> Self {
-        let has_accepted_inbound = vec![false; sockets.len()];
         Self {
             sockets,
-            has_accepted_inbound,
+            connected_peers: [None, None],
+            has_accepted_inbound: [false, false],
             accept_tx,
             config,
             routes: FxHashMap::default(),
             pending: None,
+            batch_pool: new_batch_pool(),
             metrics,
             budget,
         }
+    }
+
+    fn listen_pair(&self) -> [Option<Arc<UdpSocket>>; 2] {
+        [self.sockets.first().map(|s| s.0.clone()), self.sockets.get(1).map(|s| s.0.clone())]
     }
 
     fn sync_active_connections(&self) {
         self.metrics.active_connections.store(self.routes.len(), Ordering::Relaxed);
     }
 
-    fn connected_peer(&self, socket_idx: usize) -> Option<SocketAddr> {
-        *self.sockets[socket_idx].connected_peer.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn set_connected_peer(&self, socket_idx: usize, peer: Option<SocketAddr>) {
-        *self.sockets[socket_idx].connected_peer.write().unwrap_or_else(|e| e.into_inner()) = peer;
-    }
-
+    #[inline]
     fn inbound_datagram(
         &self,
         socket_idx: usize,
@@ -592,18 +507,24 @@ impl DemuxRouter {
     ) -> InboundDatagram {
         InboundDatagram {
             src_addr,
-            socket: self.sockets[socket_idx].socket.clone(),
-            connected: self.connected_peer(socket_idx) == Some(src_addr),
+            socket_idx: socket_idx as u8,
+            connected: self.connected_peers[socket_idx] == Some(src_addr),
             datagram,
         }
     }
 
     fn flush(&mut self) {
         if let Some((cid, tx, batch)) = self.pending.take()
-            && let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(batch)
+            && let Err(err) = tx.try_send(batch)
         {
-            self.routes.remove(&cid);
-            self.sync_active_connections();
+            match err {
+                mpsc::error::TrySendError::Closed(b) => {
+                    self.routes.remove(&cid);
+                    self.sync_active_connections();
+                    recycle_pkt_batch(&self.batch_pool, b);
+                },
+                mpsc::error::TrySendError::Full(b) => recycle_pkt_batch(&self.batch_pool, b),
+            }
         }
     }
 
@@ -615,9 +536,16 @@ impl DemuxRouter {
         role: (bool, bool),
     ) -> (mpsc::Sender<PktBatch>, Connection) {
         let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
+        let ingress = ConnectionIngress {
+            socket: self.sockets[socket_idx].0.clone(),
+            listen_sockets: self.listen_pair(),
+            cur_socket_idx: socket_idx as u8,
+            pkt_rx,
+            batch_pool: self.batch_pool.clone(),
+        };
         let conn = spawn_connection(
             (cid, peer_addr),
-            (self.sockets[socket_idx].socket.clone(), pkt_rx),
+            ingress,
             self.config.clone(),
             role,
             self.budget.clone(),
@@ -643,23 +571,16 @@ impl DemuxRouter {
             if !tx.is_closed() {
                 let tx = tx.clone();
                 self.flush();
-                let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
-                self.pending = Some((cid, tx, vec![entry]));
+                let mut batch = take_pkt_batch(&self.batch_pool);
+                batch.push(self.inbound_datagram(socket_idx, src_addr, datagram));
+                self.pending = Some((cid, tx, batch));
                 return false;
             }
             self.routes.remove(&cid);
         }
-        if Packet::validate_bytes(&datagram).is_err() {
-            return false;
-        }
-        let Ok(packet) = Packet::decode(&datagram) else {
+        let Ok(false) = Packet::validate_scan(&datagram) else {
             return false;
         };
-        if !packet.frames.is_empty()
-            && packet.frames.iter().all(|frame| matches!(frame, Frame::Ack { .. }))
-        {
-            return false;
-        }
         if self.routes.len() >= self.config.max_connections {
             self.routes.retain(|_, tx| !tx.is_closed());
             self.sync_active_connections();
@@ -670,10 +591,11 @@ impl DemuxRouter {
         if self.accept_tx.is_closed() || self.accept_tx.capacity() == 0 {
             return false;
         }
-        let connected = self.connected_peer(socket_idx) == Some(src_addr);
+        let connected = self.connected_peers[socket_idx] == Some(src_addr);
         let (pkt_tx, conn) = self.open_route(cid, src_addr, socket_idx, (true, connected));
-        let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
-        let _ = pkt_tx.try_send(vec![entry]);
+        let mut batch = take_pkt_batch(&self.batch_pool);
+        batch.push(self.inbound_datagram(socket_idx, src_addr, datagram));
+        let _ = pkt_tx.try_send(batch);
         self.metrics.accept_backlog.fetch_add(1, Ordering::Relaxed);
         if self.accept_tx.try_send(conn).is_err() {
             self.metrics.accept_backlog.fetch_sub(1, Ordering::Relaxed);
@@ -685,15 +607,6 @@ impl DemuxRouter {
         true
     }
 
-    fn handle_packet(&mut self, packet: DemuxPacket) {
-        self.dispatch(packet.socket_idx, packet.src_addr, packet.datagram);
-    }
-
-    fn select_socket(&self, peer_addr: SocketAddr) -> Option<usize> {
-        let want_v6 = peer_addr.is_ipv6();
-        self.sockets.iter().position(|slot| slot.is_v6 == want_v6)
-    }
-
     async fn register_client(&mut self, cid: u64, peer_addr: SocketAddr) -> io::Result<Connection> {
         if self.routes.get(&cid).is_some_and(|tx| !tx.is_closed()) {
             return Err(io::Error::new(
@@ -702,8 +615,9 @@ impl DemuxRouter {
             ));
         }
         let peer_addr = normalize_peer_addr(peer_addr);
-        let Some(socket_idx) = self.select_socket(peer_addr) else {
-            let family = if peer_addr.is_ipv4() { "IPv4" } else { "IPv6" };
+        let want_v6 = peer_addr.is_ipv6();
+        let Some(socket_idx) = self.sockets.iter().position(|(_, is_v6)| *is_v6 == want_v6) else {
+            let family = if want_v6 { "IPv6" } else { "IPv4" };
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 format!("endpoint has no {family} listen socket for {peer_addr}"),
@@ -711,55 +625,38 @@ impl DemuxRouter {
         };
         if !self.has_accepted_inbound[socket_idx]
             && self.routes.is_empty()
-            && self.sockets[socket_idx].socket.connect(peer_addr).await.is_ok()
+            && self.sockets[socket_idx].0.connect(peer_addr).await.is_ok()
         {
-            self.set_connected_peer(socket_idx, Some(peer_addr));
+            self.connected_peers[socket_idx] = Some(peer_addr);
         }
-        let is_connected = self.connected_peer(socket_idx) == Some(peer_addr);
+        let is_connected = self.connected_peers[socket_idx] == Some(peer_addr);
         let (_, conn) = self.open_route(cid, peer_addr, socket_idx, (false, is_connected));
         Ok(conn)
+    }
+
+    fn drain_slot(&mut self, idx: usize, sock: &UdpSocket, slab: &mut BytesMut, src: SocketAddr) {
+        drain_slab_burst(sock, slab, self.connected_peers[idx], src, |addr, dg| {
+            self.dispatch(idx, addr, dg);
+        });
+        self.flush();
     }
 }
 
 fn normalize_peer_addr(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(ip) => SocketAddr::new(IpAddr::V4(ip), v6.port()),
-            None => addr,
-        },
-        SocketAddr::V4(_) => addr,
-    }
-}
-
-async fn run_socket_recv(
-    socket: Arc<UdpSocket>,
-    socket_idx: usize,
-    connected_peer: Arc<RwLock<Option<SocketAddr>>>,
-    pkt_tx: mpsc::Sender<RecvMsg>,
-) {
-    let mut slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
-    let mut burst = Vec::with_capacity(DEMUX_PKT_BATCH_SIZE);
-    loop {
-        let connected = *connected_peer.read().unwrap_or_else(|e| e.into_inner());
-        let Ok(src_addr) = recv_datagram_into_slab(&socket, &mut slab, connected).await else {
-            let _ = pkt_tx.send(RecvMsg::Fatal).await;
-            return;
-        };
-        burst.clear();
-        drain_slab_burst(&socket, &mut slab, connected, src_addr, |addr, dg| {
-            burst.push(DemuxPacket { socket_idx, src_addr: addr, datagram: dg });
-        });
-        let batch = std::mem::replace(&mut burst, Vec::with_capacity(DEMUX_PKT_BATCH_SIZE));
-        if pkt_tx.send(RecvMsg::Batch(batch)).await.is_err() {
-            return;
-        }
+    if let SocketAddr::V6(v6) = addr
+        && let Some(ip) = v6.ip().to_ipv4_mapped()
+    {
+        SocketAddr::new(IpAddr::V4(ip), v6.port())
+    } else {
+        addr
     }
 }
 
 #[inline]
 fn ensure_slab(slab: &mut BytesMut) {
     if slab.capacity() < MAX_DATAGRAM_SIZE {
-        *slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
+        let cap = if slab.capacity() == 0 { DEMUX_SLAB_INIT } else { DEMUX_SLAB_MAX };
+        *slab = BytesMut::with_capacity(cap);
     }
 }
 
@@ -806,45 +703,39 @@ pub(crate) fn drain_slab_burst(
     }
 }
 
+async fn recv_slot(
+    slot: Option<&Arc<UdpSocket>>,
+    slab: &mut BytesMut,
+    connected: Option<SocketAddr>,
+) -> io::Result<SocketAddr> {
+    match slot {
+        Some(sock) => recv_datagram_into_slab(sock, slab, connected).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_demux(
     mut router: DemuxRouter,
     mut cmd_rx: mpsc::Receiver<DemuxCmd>,
-    mut pkt_rx: mpsc::Receiver<RecvMsg>,
     metrics: Arc<EndpointMetrics>,
 ) {
     let mut shutdown_reply = None;
+    let [s0, s1] = router.listen_pair();
+    let (mut slab0, mut slab1) = (BytesMut::new(), BytesMut::new());
 
     loop {
+        let [c0, c1] = router.connected_peers;
         tokio::select! {
-            maybe_msg = pkt_rx.recv() => {
-                let Some(msg) = maybe_msg else { break; };
-                let mut fatal = match msg {
-                    RecvMsg::Fatal => true,
-                    RecvMsg::Batch(batch) => {
-                        for pkt in batch {
-                            router.handle_packet(pkt);
-                        }
-                        router.flush();
-                        false
-                    },
-                };
-                for _ in 0..15 {
-                    if fatal {
-                        break;
-                    }
-                    match pkt_rx.try_recv() {
-                        Ok(RecvMsg::Batch(batch)) => {
-                            for pkt in batch {
-                                router.handle_packet(pkt);
-                            }
-                            router.flush();
-                        },
-                        Ok(RecvMsg::Fatal) => fatal = true,
-                        Err(_) => break,
-                    }
+            res0 = recv_slot(s0.as_ref(), &mut slab0, c0), if s0.is_some() => {
+                let Ok(src) = res0 else { break; };
+                if let Some(sock) = s0.as_ref() {
+                    router.drain_slot(0, sock, &mut slab0, src);
                 }
-                if fatal {
-                    break;
+            }
+            res1 = recv_slot(s1.as_ref(), &mut slab1, c1), if s1.is_some() => {
+                let Ok(src) = res1 else { break; };
+                if let Some(sock) = s1.as_ref() {
+                    router.drain_slot(1, sock, &mut slab1, src);
                 }
             }
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
@@ -861,7 +752,7 @@ async fn run_demux(
             }
         }
     }
-    drop(router);
+    drop((s0, s1, router));
     metrics.active_connections.store(0, Ordering::Relaxed);
     if let Some(reply) = shutdown_reply {
         let _ = reply.send(());
@@ -872,6 +763,13 @@ async fn run_demux(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn bind_listen_sockets(
+        v4: Option<SocketAddr>,
+        v6: Option<SocketAddr>,
+    ) -> io::Result<Vec<(Arc<UdpSocket>, bool)>> {
+        bind_listen_sockets_with(v4, v6, bind_udp_socket)
+    }
 
     #[tokio::test]
     async fn endpoint_routes_multiple_cids_and_ignores_corrupted_datagrams() {
@@ -1058,11 +956,7 @@ mod tests {
         let config = EndpointConfig { max_connections: 1, ..EndpointConfig::default() };
         let metrics = Arc::new(EndpointMetrics::default());
         let mut router = DemuxRouter::new(
-            vec![ListenSocket {
-                socket: socket.clone(),
-                is_v6: false,
-                connected_peer: Arc::new(RwLock::new(None)),
-            }],
+            vec![(socket.clone(), false)],
             accept_tx,
             config.clone(),
             metrics,
@@ -1108,7 +1002,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         tx.try_send(vec![InboundDatagram {
             src_addr: src,
-            socket: socket.clone(),
+            socket_idx: 0,
             connected: false,
             datagram: datagram.clone(),
         }])
@@ -1486,11 +1380,7 @@ mod tests {
             EndpointConfig { max_connections: 4, max_accept_backlog: 1, ..Default::default() };
         let metrics = Arc::new(EndpointMetrics::default());
         let mut router = DemuxRouter::new(
-            vec![ListenSocket {
-                socket: socket.clone(),
-                is_v6: false,
-                connected_peer: Arc::new(RwLock::new(None)),
-            }],
+            vec![(socket.clone(), false)],
             accept_tx,
             config.clone(),
             metrics.clone(),

@@ -90,7 +90,7 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 
 ## 4. 质量与覆盖率
 
-- 单元测试：65/65 通过
+- 单元测试：66/66 通过（含孤儿流延迟 ACK 预算释放回归单测 `actor_orphan_budget_releases_on_late_ack`）
 - 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（含接收窗口溢出重传恢复回归测试 `e2e_recv_window_overflow_retransmits_instead_of_truncating`、30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
 - 新增黑盒测试：`tests/smoke_test.rs` 2/2、`tests/blackbox_functional_test.rs` 10/10、`tests/blackbox_boundary_test.rs` 12/12、`tests/blackbox_concurrency_test.rs` 6/6、`tests/blackbox_flow_control_test.rs` 12/12、`tests/blackbox_rtt_test.rs` 5/5、`tests/blackbox_dualstack_test.rs` 14/14、`tests/blackbox_brutal_test.rs` 6/6、`tests/blackbox_budget_brutal_test.rs` 5/5、`tests/blackbox_lifecycle_test.rs` 13/13、`tests/blackbox_idle_timeout_test.rs` 4/4，共 **89/89 通过**
 - 既有高 RTT 回归测试：`tests/repro_wan_high_rtt.rs` **1/1 通过**（150ms RTT）
@@ -101,9 +101,9 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 - Issue #25 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_connection_drop_wakes_blocked_writer.rs` **3/3 通过**
 - 限时阶梯压力测试（`#[ignore]`）：`tests/performance_stress_test.rs` 1/1 通过（100.12s，0 错误，历史实测；本次未重跑）
 - 文档测试 (`doctest`)：3/3 通过
-- 代码行覆盖率：实测 **97.71%**（`5940` 行中未覆盖 `136` 行，区域覆盖率 `97.71%`，函数覆盖率 `96.98%`，`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过）
+- 代码行覆盖率：实测 **98.21%**（`5975` 行中未覆盖 `107` 行，区域覆盖率 `97.97%`，函数覆盖率 `98.83%`，`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过）
 
-默认 `cargo test --workspace --all-features`：**177 passed, 1 ignored**（65 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 13 lifecycle + 4 idle_timeout + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 2 Issue #23 回归 + 3 Issue #25 回归 + 3 doctest；仅 `performance_stress_test` 1 个 `#[ignore]`）。
+默认 `cargo test --workspace --all-features`：**178 passed, 1 ignored**（66 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 13 lifecycle + 4 idle_timeout + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 2 Issue #23 回归 + 3 Issue #25 回归 + 3 doctest；仅 `performance_stress_test` 1 个 `#[ignore]`）。
 
 ## 5. 黑盒测试与限时阶梯压测（`v0.1.2026122109`，基线 commit `24865e5`）
 
@@ -525,3 +525,47 @@ Criterion 丢包吞吐实测（当前高负载环境）：`0.1%` 1,281.9 MiB/s�
 - 新默认配置显著降低 64/1024 连接与单连接内存占用，同时提升中高 RTT 吞吐；RTT 黑盒测试 10–700ms 全部通过，Criterion RTT 组无统计显著退化。
 - 全量验证通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features`、`cargo test --test blackbox_rtt_test -- --nocapture`、release 内存探针与 `cargo bench --bench spate_bench`。
 - 限制：测试期间系统负载偏高，高丢包与高 RTT 吞吐波动较大；高带宽高延迟大文件或高并发场景仍可按需显式调大 `global_buffer_bytes`、`max_send_buffer_bytes`、`max_conn_recv_bytes` 与 `max_cwnd`。
+
+## 9. 四方向深度优化与结构减负实测（`opt/structural-diet`，相对 `main` `a00e052`）
+
+### 9.1 优化范围与配置一致性
+
+在完全冻结 `EndpointConfig::default()` 全部默认参数及 `src/budget.rs` 全部初始保底阈值（`64 KiB` / `16 KiB`）的前提下，完成四方向渐进优化与结构精简（commits `67ff10e`..`c5cd451`）：
+
+1. **聚集零拷贝发送与多流 MTU 打包**：`SockRef::send_vectored` / `send_to_vectored` 消除单流与重传包的用户态 `BytesMut` 载荷拷贝；`Stream` 引入按需 `1 KiB` 小包写 slab 与 `handle_dropped: AtomicU8` FIFO FIN 同步；`ConnectionActor` 支持多流 `Frame::Stream` 聚合进单 UDP 数据报及多控制帧尾部捎带。
+2. **Endpoint 单跳无锁分用与批次池**：合并 `run_socket_recv` 与 `run_demux` 为单跳任务，移除 `DemuxPacket` 中转通道与逐包 `Arc<UdpSocket>` 克隆；引入自适应收包 Slab（`64 KiB` 起步、突发渐进至 `256 KiB`、空闲回缩）与有界 `BatchPool`。
+3. **双 `u128` 寄存器位图 ACK 与批次合并快重传**：以 `recent_mask: u128` + `pending_mask: u128`（辅以冷溢出 `pending_overflow`）替代 `VecDeque<u64>` 与 `Vec<u64>`，单数据报多个 `Frame::Ack` 先聚合退休再做单次快重传扫描。
+4. **同步原语内聚、零分配首包校验与结构减负**：合并 `ConnFlowShared` / `StreamShared` 并内嵌 `SendBudget`（孤儿流转入 `orphan_budgets`）；引入零堆分配 `Packet::validate_scan` 统一首包过滤与入站校验；统一 `Frame::put_control_wire` 与出站路径，生产代码有效行数由 `4,082` 净降至 `4,073`（原始行数 `4,737` → `4,725`）。
+
+### 9.2 Criterion RTT 基准对比（`cargo bench --bench spate_bench -- "spate_rtt"`，10 samples）
+
+| RTT | `spate_rtt_latency` 基线（第 8.3 节） | 优化后中位耗时 | 变化 | `spate_rtt_throughput` 基线耗时（吞吐） | 优化后中位耗时（吞吐） | 变化 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10ms | 20.83 ms | **17.58 ms** | `-27.3%` (`p=0.01`) | 42.87 ms (2.92 MiB/s) | **40.60 ms (3.08 MiB/s)** | `-8.8%` |
+| 50ms | 60.53 ms | **58.35 ms** | `-3.6%` | 149.21 ms (857.9 KiB/s) | **134.92 ms (948.7 KiB/s)** | `-9.6%` |
+| 100ms | 113.41 ms | **105.73 ms** | `-6.8%` (`p=0.01`) | 243.85 ms (524.9 KiB/s) | 265.16 ms (482.7 KiB/s) | `+8.7%` (`p=0.40`，噪声内) |
+| 200ms | 210.94 ms | **208.11 ms** | `-1.3%` | 544.16 ms (235.2 KiB/s) | **419.38 ms (305.2 KiB/s)** | `-22.9%` (`p=0.00`) |
+| 300ms | 309.50 ms | **304.95 ms** | `-1.5%` | 780.04 ms (164.1 KiB/s) | **653.72 ms (195.8 KiB/s)** | `-16.2%` (`p=0.04`) |
+| 400ms | 414.05 ms | **411.20 ms** | `-0.7%` | 940.54 ms (136.1 KiB/s) | **901.03 ms (142.1 KiB/s)** | `-4.2%` |
+| 500ms | 517.07 ms | **506.98 ms** | `-2.0%` (`p=0.00`) | 1.3793 s (92.8 KiB/s) | **1.1713 s (109.3 KiB/s)** | `-15.1%` |
+| 600ms | 626.08 ms | **606.95 ms** | `-3.1%` (`p=0.00`) | 1.3437 s (95.3 KiB/s) | **1.2199 s (104.9 KiB/s)** | `-9.2%` |
+| 700ms | 715.49 ms | **706.43 ms** | `-1.3%` | 1.6293 s (78.6 KiB/s) | **1.4921 s (85.8 KiB/s)** | `-8.4%` |
+
+- `tests/blackbox_rtt_test.rs` 5/5 全部通过且未修改任何阈值：10/50ms 回显与 128 KiB 批量保持 0 重传（`14.12 / 55.31 ms` 与 `28.98 / 109.77 ms`），100–700ms 重传 `1–7` 包，200ms Tail Loss Probe 恢复 `649.38 ms`（上限 `750 ms`），256 KiB 流控窗口更新 9 档耗时 `69.70 ms .. 2.128 s` 全部远低于上限。
+
+### 9.3 多路复用、高并发与每连接内存对比（同机同默认配置）
+
+| 场景 / 指标 | 基线（`main` `a00e052`） | 优化后（`c5cd451`） | 变化幅度 |
+| :--- | :--- | :--- | :--- |
+| `RPC_128_64B`（128 并发流 64B 回显） | `59,335 ops/s`，`p50=2,144 µs`，`p99=3,039 µs`，`7.8 allocs/op`，`2.18 pkts/op` | **`191,026 ops/s`**，`p50=664 µs`，`p99=1,017 µs`，**`2.0 allocs/op`**，**`0.34 pkts/op`** | 吞吐 **`3.22x`**，p50 `-69.0%`，分配 `-74.4%`，包数 `-84.4%` |
+| `RTT mux128x64B`（10 / 50 / 100 / 300 / 700ms） | `31.37 / 147.59 / 374.62 / 616.05 / 1441.19 ms`（`447–610 pkts`） | **`13.23 / 64.16 / 116.53 / 625.43 / 724.10 ms`**（**`34–129 pkts`**） | 10/50/100/700ms 提速 **`2.0x–3.2x`**，发包数 `-79%..-92%` |
+| `MULTI_16Cx4Sx256K`（16 连接 × 4 流 = 16 MiB） | `43.51 ms (367.7 MiB/s)`，`20,109 allocs`，`peak_heap=48.20 MiB` | **`39.80 ms (402.0 MiB/s)`**，**`8,974 allocs`**，**`peak_heap=31.12 MiB`** | 分配 **`-55.4%`**，峰值堆 **`-35.4%`**，吞吐 `+9.3%` |
+| `LOOPBACK_50MB`（0 RTT 参考） | `40.31 ms (1240.3 MiB/s)`，`5,086 allocs`，`peak_heap=5.43 MiB` | `41.79 ms (1196.5 MiB/s)`，**`2,508 allocs`**，**`peak_heap=4.80 MiB`** | 分配 **`-50.7%`**，峰值堆 **`-11.6%`**，耗时噪声内 |
+
+`examples/inflight_mem_probe.rs`（64 连接，release，每连接 MiB）：
+
+| 场景 | 空闲 | blackhole 512 KiB | blackhole 2 MiB | live 512 KiB | live 2 MiB | default config live | default send 1 流 | default send 4 流 | default recv 1 流 | default recv 4 流 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `main`（`a00e052`） | 0.06 | 2.91 | 2.91 | 3.31 | 3.45 | 3.50 | 3.53 | 4.71 | 2.15 | 2.13 |
+| 优化后（`c5cd451`） | **0.05** | **2.91** | **2.92** | **3.18** | **3.33** | **3.41** | **3.36** | **4.02** | **2.13** | **2.13** |
+

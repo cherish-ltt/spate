@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,17 +61,12 @@ impl BudgetPool {
         if send_delta == 0 && recv_delta == 0 {
             return;
         }
+        let adj = |v: &mut usize, d: i8| {
+            *v = if d > 0 { *v + 1 } else { v.saturating_sub(usize::from(d < 0)) };
+        };
         self.snapshot.send_modify(|snap| {
-            if send_delta > 0 {
-                snap.send_active_conns += 1;
-            } else if send_delta < 0 {
-                snap.send_active_conns = snap.send_active_conns.saturating_sub(1);
-            }
-            if recv_delta > 0 {
-                snap.recv_active_conns += 1;
-            } else if recv_delta < 0 {
-                snap.recv_active_conns = snap.recv_active_conns.saturating_sub(1);
-            }
+            adj(&mut snap.send_active_conns, send_delta);
+            adj(&mut snap.recv_active_conns, recv_delta);
         });
     }
 }
@@ -80,4 +76,9 @@ pub(crate) fn pool_split(config: &EndpointConfig) -> (usize, usize) {
         config.global_buffer_bytes.saturating_mul(config.send_budget_ratio as usize) / 100;
     let recv_pool = config.global_buffer_bytes.saturating_sub(send_pool);
     (send_pool, recv_pool)
+}
+
+#[inline]
+pub(crate) fn broken_pipe(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, msg)
 }

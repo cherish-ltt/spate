@@ -102,6 +102,25 @@ pub struct Packet {
 }
 
 impl Frame {
+    #[inline]
+    pub(crate) fn put_control_wire(&self, out: &mut [u8]) -> usize {
+        let (ty, a, b) = match *self {
+            Self::MaxStreamData { stream_id, max_offset } => {
+                (FRAME_TYPE_MAX_STREAM_DATA, stream_id, Some(max_offset))
+            },
+            Self::MaxData { max_offset } => (FRAME_TYPE_MAX_DATA, max_offset, None),
+            Self::StopSending { stream_id } => (FRAME_TYPE_STOP_SENDING, stream_id, None),
+            Self::WindowProbe { stream_id } => (FRAME_TYPE_WINDOW_PROBE, stream_id, None),
+            _ => return 0,
+        };
+        out[0] = ty;
+        out[1..9].copy_from_slice(&a.to_be_bytes());
+        b.map_or(9, |v| {
+            out[9..17].copy_from_slice(&v.to_be_bytes());
+            17
+        })
+    }
+
     /// Returns the serialized byte length of this frame.
     pub fn encoded_len(&self) -> usize {
         match self {
@@ -179,22 +198,10 @@ impl Packet {
                     buf.put_u16(len);
                     buf.put_slice(reason);
                 },
-                Frame::MaxStreamData { stream_id, max_offset } => {
-                    buf.put_u8(FRAME_TYPE_MAX_STREAM_DATA);
-                    buf.put_u64(*stream_id);
-                    buf.put_u64(*max_offset);
-                },
-                Frame::MaxData { max_offset } => {
-                    buf.put_u8(FRAME_TYPE_MAX_DATA);
-                    buf.put_u64(*max_offset);
-                },
-                Frame::StopSending { stream_id } => {
-                    buf.put_u8(FRAME_TYPE_STOP_SENDING);
-                    buf.put_u64(*stream_id);
-                },
-                Frame::WindowProbe { stream_id } => {
-                    buf.put_u8(FRAME_TYPE_WINDOW_PROBE);
-                    buf.put_u64(*stream_id);
+                other => {
+                    let mut tmp = [0u8; 17];
+                    let n = other.put_control_wire(&mut tmp);
+                    buf.put_slice(&tmp[..n]);
                 },
             }
         }
@@ -203,7 +210,7 @@ impl Packet {
 
     /// Zero-copy decodes a packet from an owned `Bytes` buffer.
     pub fn decode_bytes(mut buf: Bytes) -> Result<Self, ProtocolError> {
-        Self::validate_bytes(&buf)?;
+        Self::validate_scan(&buf)?;
         let (cid, pn) = (buf.get_u64(), buf.get_u64());
         let mut frames = Vec::new();
         while buf.has_remaining() {
@@ -236,31 +243,31 @@ impl Packet {
         Ok(Packet { header: PacketHeader { cid, pn }, frames })
     }
 
-    /// Validates wire framing bounds without heap allocation.
-    pub(crate) fn validate_bytes(mut buf: &[u8]) -> Result<(), ProtocolError> {
+    /// Validates wire framing bounds without heap allocation and reports if non-empty ACK-only.
+    pub(crate) fn validate_scan(mut buf: &[u8]) -> Result<bool, ProtocolError> {
         if buf.len() < PACKET_HEADER_LEN {
             return Err(ProtocolError::TruncatedHeader);
         }
         buf = &buf[PACKET_HEADER_LEN..];
+        let mut ack_only = !buf.is_empty();
         let u16_at = |b: &[u8], i: usize| -> Result<usize, ProtocolError> {
             b.get(i..i + 2)
                 .map(|s| u16::from_be_bytes([s[0], s[1]]) as usize)
                 .ok_or(ProtocolError::TruncatedFrame)
         };
         while let Some((&ty, rest)) = buf.split_first() {
+            ack_only &= ty == FRAME_TYPE_ACK;
             let skip = match ty {
                 FRAME_TYPE_STREAM => 18 + u16_at(rest, 16)?,
                 FRAME_TYPE_ACK => 10 + u16_at(rest, 8)? * 8,
                 FRAME_TYPE_CONNECTION_CLOSE => 4 + u16_at(rest, 2)?,
                 FRAME_TYPE_MAX_STREAM_DATA => 16,
-                FRAME_TYPE_MAX_DATA => 8,
-                FRAME_TYPE_STOP_SENDING => 8,
-                FRAME_TYPE_WINDOW_PROBE => 8,
+                FRAME_TYPE_MAX_DATA | FRAME_TYPE_STOP_SENDING | FRAME_TYPE_WINDOW_PROBE => 8,
                 other => return Err(ProtocolError::UnknownFrameType(other)),
             };
             buf = rest.get(skip..).ok_or(ProtocolError::TruncatedFrame)?;
         }
-        Ok(())
+        Ok(ack_only)
     }
 
     /// Decodes a packet from a byte slice without panicking on malformed input.
@@ -272,6 +279,12 @@ impl Packet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Packet {
+        pub(crate) fn validate_bytes(buf: &[u8]) -> Result<(), ProtocolError> {
+            Self::validate_scan(buf).map(|_| ())
+        }
+    }
 
     #[test]
     fn roundtrip_mixed_frames_and_wire_layout() {

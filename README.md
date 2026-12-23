@@ -88,19 +88,19 @@ async fn main() -> std::io::Result<()> {
 
 ## 性能概览（10–700ms RTT 延迟代理实测，Apple M1 Pro macOS）
 
-性能验收与后续更新以带 RTT 的实测结果为主。以下为 `docs/benchmarks.md` 第 8 节当前默认配置的 release 基准实测（默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD、`initial_cwnd = 64` / `max_cwnd = 256` 窗口、`global_buffer_bytes = 256 MiB` 按 `50%` 拆分为发送/接收池并按活跃连接数动态均分、每连接发送/接收上限 `2 MiB`、`max_inflight_bytes = 2 MiB`、保底 `64 KiB`；每档 10 samples，本地 UDP 延迟代理按 `RTT / 2` 双向注入；测试时系统负载偏高，波动与同条件 A/B 见第 8 节）：
+性能验收与后续更新以带 RTT 的实测结果为主。以下为 `docs/benchmarks.md` 第 9 节当前默认配置的 release 基准实测（默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD、`initial_cwnd = 64` / `max_cwnd = 256` 窗口、`global_buffer_bytes = 256 MiB` 按 `50%` 拆分为发送/接收池并按活跃连接数动态均分、每连接发送/接收上限 `2 MiB`、`max_inflight_bytes = 2 MiB`、保底 `64 KiB`；每档 10 samples，本地 UDP 延迟代理按 `RTT / 2` 双向注入；波动与多路复用对比见第 9 节）：
 
 | RTT | `spate_rtt_latency` 中位耗时（3×1KB 回显） | `spate_rtt_throughput` 中位耗时（128 KiB 单向） | `spate_rtt_throughput` 吞吐 |
 | ---: | ---: | ---: | ---: |
-| 10ms | 20.83 ms | 42.87 ms | 2.92 MiB/s |
-| 50ms | 60.53 ms | 149.21 ms | 857.9 KiB/s |
-| 100ms | 113.41 ms | 243.85 ms | 524.9 KiB/s |
-| 200ms | 210.94 ms | 544.16 ms | 235.2 KiB/s |
-| 300ms | 309.50 ms | 780.04 ms | 164.1 KiB/s |
-| 400ms | 414.05 ms | 940.54 ms | 136.1 KiB/s |
-| 500ms | 517.07 ms | 1.3793 s | 92.8 KiB/s |
-| 600ms | 626.08 ms | 1.3437 s | 95.3 KiB/s |
-| 700ms | 715.49 ms | 1.6293 s | 78.6 KiB/s |
+| 10ms | 17.58 ms | 40.60 ms | 3.08 MiB/s |
+| 50ms | 58.35 ms | 134.92 ms | 948.7 KiB/s |
+| 100ms | 105.73 ms | 265.16 ms | 482.7 KiB/s |
+| 200ms | 208.11 ms | 419.38 ms | 305.2 KiB/s |
+| 300ms | 304.95 ms | 653.72 ms | 195.8 KiB/s |
+| 400ms | 411.20 ms | 901.03 ms | 142.1 KiB/s |
+| 500ms | 506.98 ms | 1.1713 s | 109.3 KiB/s |
+| 600ms | 606.95 ms | 1.2199 s | 104.9 KiB/s |
+| 700ms | 706.43 ms | 1.4921 s | 85.8 KiB/s |
 
 > 注：RTT 基准每次迭代包含本地端点创建/关闭与 PMTU 状态推进，不等同于真实公网表现；高 RTT 吞吐档受本地调度与初始重传随机性影响，单次运行间波动可达 10–30%。本次全部 RTT 档与历史保存基线的 Criterion 对比 `p > 0.05`，无统计显著退化；完整方法、10–700ms 黑盒测试延迟与重传数据及新默认配置内存实测见 [docs/benchmarks.md](docs/benchmarks.md)。
 

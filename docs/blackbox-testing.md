@@ -1,19 +1,19 @@
-# 黑盒测试报告（`spate-udp` v0.2.2026122208 默认配置、动态预算与流控）
+# 黑盒测试报告（`spate-udp` v0.2.2026122315 默认配置、动态预算与流控）
 
-本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本版本默认配置调整为均衡内存性能档，同步更新默认流控预算/流配额断言，并将 `tests/blackbox_budget_brutal_test.rs` 的原始 UDP 对端改为后台持续收包、按流选择性 ACK 与事件驱动等待；同时保留 `tests/blackbox_flow_control_test.rs` 12 个流控/资源上限测试、`tests/blackbox_lifecycle_test.rs` 13 个生命周期测试、`tests/blackbox_idle_timeout_test.rs` 4 个空闲超时测试及 Issue #1/#2/#11/#23/#25 回归测试。
+本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本版本在冻结默认配置参数的前提下完成出站零拷贝合包、单跳无锁分用、寄存器位图 ACK 与同步原语内聚优化，并包含 Linux CI 动态预算重平衡测试去抖动修复；同时保留 `tests/blackbox_flow_control_test.rs` 12 个流控/资源上限测试、`tests/blackbox_lifecycle_test.rs` 13 个生命周期测试、`tests/blackbox_idle_timeout_test.rs` 4 个空闲超时测试及 Issue #1/#2/#11/#23/#25 回归测试。
 
 ## 1. 测试概况
 
 | 项目 | 值 |
 | :--- | :--- |
-| 被测版本 | `spate-udp` `0.2.2026122208` |
-| 基线 Commit | `d98e9e7`（`main`） |
+| 被测版本 | `spate-udp` `0.2.2026122315` |
+| 基线 Commit | `7e11e2e`（`main`） |
 | 测试环境 | Apple M1 Pro（8 逻辑核，16 GiB），macOS 27.2.1（26B131，arm64） |
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`EndpointStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **177/177 通过**（`1 ignored`）；黑盒 89/89 通过（含边界 12/12、流控 12/12、带 RTT 5/5、双栈 14/14、暴力 6/6、动态预算暴力 5/5、生命周期 13/13、空闲超时 4/4）；Issue #1/#2/#11/#23/#25 回归 16/16 通过；限时压测 1/1 通过（历史实测，0 错误） |
-| 覆盖率 | `cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过：行覆盖率 **97.70%**（`connection.rs` 98.26%、`endpoint.rs` 96.06%、`stream.rs` 96.64%、`protocol.rs` 99.71%、`budget.rs` 92.86%） |
+| 结果 | 默认套件 **178/178 通过**（`1 ignored`）；黑盒 89/89 通过（含边界 12/12、流控 12/12、带 RTT 5/5、双栈 14/14、暴力 6/6、动态预算暴力 5/5、生命周期 13/13、空闲超时 4/4）；Issue #1/#2/#11/#23/#25 回归 16/16 通过；限时压测 1/1 通过（历史实测，0 错误） |
+| 覆盖率 | `cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过：行覆盖率 **98.21%**（`connection.rs` 98.55%、`endpoint.rs` 97.35%、`stream.rs` 97.31%、`protocol.rs` 99.44%、`budget.rs` 92.50%） |
 
 ## 2. 新增测试文件与运行命令
 
@@ -39,7 +39,7 @@
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：65 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 13 lifecycle + 4 idle_timeout + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 2 #23 回归 + 3 #25 回归 + 3 doctest = 177 通过
+# 默认套件：66 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 13 lifecycle + 4 idle_timeout + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 2 #23 回归 + 3 #25 回归 + 3 doctest = 178 通过
 cargo test --workspace --all-features
 
 # 新增黑盒测试

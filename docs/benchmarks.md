@@ -526,7 +526,7 @@ Criterion 丢包吞吐实测（当前高负载环境）：`0.1%` 1,281.9 MiB/s�
 - 全量验证通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features`、`cargo test --test blackbox_rtt_test -- --nocapture`、release 内存探针与 `cargo bench --bench spate_bench`。
 - 限制：测试期间系统负载偏高，高丢包与高 RTT 吞吐波动较大；高带宽高延迟大文件或高并发场景仍可按需显式调大 `global_buffer_bytes`、`max_send_buffer_bytes`、`max_conn_recv_bytes` 与 `max_cwnd`。
 
-## 9. 四方向深度优化与结构减负实测（`opt/structural-diet`，相对 `main` `a00e052`）
+## 9. 四方向深度优化与结构减负实测（已发布 `v0.2.2026122315`，PR #28 squash `7e11e2e`）
 
 ### 9.1 优化范围与配置一致性
 

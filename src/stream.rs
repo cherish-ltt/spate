@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -38,7 +38,7 @@ pub(crate) struct StreamFlowControl {
     pub(crate) read_credits: Arc<AtomicU64>,
     pub(crate) credits_dirty: Arc<AtomicBool>,
     pub(crate) dropped_dirty: Arc<AtomicBool>,
-    pub(crate) handle_dropped: Arc<AtomicBool>,
+    pub(crate) handle_dropped: Arc<AtomicU8>,
     pub(crate) credit_notify: Arc<Notify>,
 }
 
@@ -403,7 +403,10 @@ pub struct Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.flow.handle_dropped.store(true, Ordering::Release);
+        let fin_in_chan = self.shutdown_sent
+            || self.write_tx.try_send(StreamWriteCmd::Finish { stream_id: self.stream_id }).is_ok();
+        let drop_code = if fin_in_chan { 1 } else { 2 };
+        self.flow.handle_dropped.store(drop_code, Ordering::Release);
         self.flow.dropped_dirty.store(true, Ordering::Release);
         self.flow.credit_notify.notify_one();
         self.flow.stream_budget.close();
@@ -649,7 +652,7 @@ mod tests {
             read_credits: Arc::new(AtomicU64::new(0)),
             credits_dirty: Arc::new(AtomicBool::new(false)),
             dropped_dirty: Arc::new(AtomicBool::new(false)),
-            handle_dropped: Arc::new(AtomicBool::new(false)),
+            handle_dropped: Arc::new(AtomicU8::new(0)),
             credit_notify: Arc::new(Notify::new()),
         }
     }
@@ -927,7 +930,7 @@ mod tests {
         assert_eq!(credits.load(Ordering::Relaxed), 5);
 
         drop(stream);
-        assert!(handle_dropped.load(Ordering::Acquire));
+        assert!(handle_dropped.load(Ordering::Acquire) > 0);
         assert!(stream_budget.is_closed());
         drop(app_tx);
     }

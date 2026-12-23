@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use rustc_hash::{FxHashMap, FxHashSet};
+use socket2::{SockAddr, SockRef};
+use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -71,6 +73,58 @@ fn validate_close_reason(reason: &[u8]) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[inline]
+fn stream_wire_header(pkt: PacketHeader, stream_id: u64, offset: u64, len: u16) -> [u8; 35] {
+    let mut hdr = [0u8; 35];
+    hdr[0..8].copy_from_slice(&pkt.cid.to_be_bytes());
+    hdr[8..16].copy_from_slice(&pkt.pn.to_be_bytes());
+    hdr[16] = FRAME_TYPE_STREAM;
+    hdr[17..25].copy_from_slice(&stream_id.to_be_bytes());
+    hdr[25..33].copy_from_slice(&offset.to_be_bytes());
+    hdr[33..35].copy_from_slice(&len.to_be_bytes());
+    hdr
+}
+
+#[inline]
+fn put_ack_wire(out: &mut [u8], largest_acked: u64, acked_pns: &[u64]) -> usize {
+    out[0] = FRAME_TYPE_ACK;
+    out[1..9].copy_from_slice(&largest_acked.to_be_bytes());
+    out[9..11].copy_from_slice(&(acked_pns.len() as u16).to_be_bytes());
+    for (i, &pn) in acked_pns.iter().enumerate() {
+        let pos = 11 + i * 8;
+        out[pos..pos + 8].copy_from_slice(&pn.to_be_bytes());
+    }
+    11 + acked_pns.len() * 8
+}
+
+#[inline]
+fn put_control_wire(out: &mut [u8], frame: &Frame) -> usize {
+    match *frame {
+        Frame::MaxStreamData { stream_id, max_offset } => {
+            out[0] = FRAME_TYPE_MAX_STREAM_DATA;
+            out[1..9].copy_from_slice(&stream_id.to_be_bytes());
+            out[9..17].copy_from_slice(&max_offset.to_be_bytes());
+            17
+        },
+        Frame::MaxData { max_offset } => {
+            out[0] = FRAME_TYPE_MAX_DATA;
+            out[1..9].copy_from_slice(&max_offset.to_be_bytes());
+            9
+        },
+        Frame::StopSending { stream_id } => {
+            out[0] = FRAME_TYPE_STOP_SENDING;
+            out[1..9].copy_from_slice(&stream_id.to_be_bytes());
+            9
+        },
+        Frame::WindowProbe { stream_id } => {
+            out[0] = FRAME_TYPE_WINDOW_PROBE;
+            out[1..9].copy_from_slice(&stream_id.to_be_bytes());
+            9
+        },
+        _ => 0,
+    }
 }
 
 #[derive(Debug)]
@@ -1004,7 +1058,7 @@ pub(crate) fn spawn_connection(
         ),
         streams: FxHashMap::default(),
         closed_streams: FxHashSet::default(),
-        send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
+        send_buf: BytesMut::new(),
         defer_send_metrics: false,
         pending_sent_pkts: 0,
         pending_sent_bytes: 0,
@@ -2063,10 +2117,12 @@ impl ConnectionActor {
             && buf[16] == FRAME_TYPE_STREAM
             && 35 + u16::from_be_bytes([buf[33], buf[34]]) as usize == dg_len
         {
-            self.apply_ingress(socket, connected);
             self.last_activity = now;
-            self.maybe_record_migration(src_addr);
             let pn = u64::from_be_bytes(buf[8..16].try_into().expect("8B pn"));
+            if pn >= self.reliability.largest_received_pn {
+                self.apply_ingress(socket, connected);
+                self.maybe_record_migration(src_addr);
+            }
             let stream_id = u64::from_be_bytes(buf[17..25].try_into().expect("8B sid"));
             let offset = u64::from_be_bytes(buf[25..33].try_into().expect("8B off"));
             let (eof, dropped) = self.handle_stream_frame(stream_id, offset, buf.slice(35..));
@@ -2078,13 +2134,14 @@ impl ConnectionActor {
         if Packet::validate_bytes(&buf).is_err() {
             return (false, false, 0);
         }
-        self.apply_ingress(socket, connected);
         self.last_activity = now;
-        self.maybe_record_migration(src_addr);
         let (_cid, pn) = (buf.get_u64(), buf.get_u64());
         let (mut is_ack_eliciting, mut peer_closed, mut data_dropped) = (false, false, false);
+        let mut ack_only = buf.has_remaining();
         while buf.has_remaining() {
-            match buf.get_u8() {
+            let ftype = buf.get_u8();
+            ack_only &= ftype == FRAME_TYPE_ACK;
+            match ftype {
                 FRAME_TYPE_STREAM => {
                     is_ack_eliciting = true;
                     let (stream_id, offset, len) =
@@ -2123,6 +2180,10 @@ impl ConnectionActor {
                 },
                 _ => break,
             }
+        }
+        if !ack_only && pn >= self.reliability.largest_received_pn {
+            self.apply_ingress(socket, connected);
+            self.maybe_record_migration(src_addr);
         }
         let saw_ooo = is_ack_eliciting
             && !peer_closed
@@ -2431,9 +2492,103 @@ impl ConnectionActor {
         } else {
             0
         };
-        let tail_frame = (tail_copies > 0).then(|| frame.clone());
         let max_udp =
             (PACKET_HEADER_LEN + 19 + self.pmtu.chunk_size.max(data_len)).min(MAX_DATAGRAM_SIZE);
+        let pn = if self.config.outbound_filter.is_none() {
+            self.send_stream_fast(frame, (max_udp, tail_copies), now).await
+        } else {
+            self.send_stream_filtered(frame, (max_udp, tail_copies), now).await
+        };
+        if let Some(target) = probe_target {
+            self.pmtu.probe = Some((pn, target));
+            self.pmtu.attempts = self.pmtu.attempts.saturating_add(1);
+        }
+    }
+
+    fn build_stream_trailer(
+        &mut self,
+        avail: usize,
+        out: &mut [u8],
+        inflight: &mut Vec<Frame>,
+    ) -> usize {
+        let mut tlen = 0usize;
+        if avail >= 19 {
+            let mut pns = [0u64; MAX_ACK_PNS_PER_FRAME];
+            let cap = ((avail - 11) / 8).min(MAX_ACK_PNS_PER_FRAME);
+            if let Some((lg, cnt)) = self.reliability.take_ack_pns_slice(cap, true, &mut pns) {
+                tlen += put_ack_wire(&mut out[tlen..], lg, &pns[..cnt]);
+            }
+        }
+        if avail.saturating_sub(tlen) >= 17
+            && let Some(ctrl) = self.pop_pending_control_frame()
+        {
+            tlen += put_control_wire(&mut out[tlen..], &ctrl);
+            if ctrl.is_ack_eliciting() {
+                inflight.push(ctrl);
+            }
+        }
+        tlen
+    }
+
+    async fn send_stream_fast(
+        &mut self,
+        frame: Frame,
+        (max_udp, tail_copies): (usize, usize),
+        now: Instant,
+    ) -> u64 {
+        let Frame::Stream { stream_id: sid, offset: off, data } = frame else {
+            return 0;
+        };
+        let pn = self.reliability.alloc_pn();
+        let hdr =
+            stream_wire_header(PacketHeader { cid: self.cid, pn }, sid, off, data.len() as u16);
+        let avail = max_udp.saturating_sub(35 + data.len());
+        let mut inflight = self.reliability.frame_vec();
+        let mut trailer = [0u8; 1060];
+        let tlen = self.build_stream_trailer(avail, &mut trailer, &mut inflight);
+        let iov = [IoSlice::new(&hdr), IoSlice::new(&data), IoSlice::new(&trailer[..tlen])];
+        let slice = if tlen == 0 { &iov[..2] } else { &iov[..] };
+        self.send_iov_wire(slice, (35 + data.len() + tlen, true), now).await;
+        if tail_copies > 0 {
+            self.emit_tail_dups((pn, sid, off), &data, tail_copies, now).await;
+        }
+        inflight.insert(0, Frame::Stream { stream_id: sid, offset: off, data });
+        self.reliability.inflight_packets.insert(pn, (now, inflight));
+        pn
+    }
+
+    async fn emit_tail_dups(
+        &mut self,
+        (primary_pn, sid, off): (u64, u64, u64),
+        data: &Bytes,
+        copies: usize,
+        now: Instant,
+    ) {
+        for _ in 0..copies {
+            let dup_pn = self.reliability.alloc_pn();
+            let hdr = stream_wire_header(
+                PacketHeader { cid: self.cid, pn: dup_pn },
+                sid,
+                off,
+                data.len() as u16,
+            );
+            let iov = [IoSlice::new(&hdr), IoSlice::new(data)];
+            self.send_iov_wire(&iov, (35 + data.len(), true), now).await;
+            let mut df = self.reliability.frame_vec();
+            df.push(Frame::Stream { stream_id: sid, offset: off, data: data.clone() });
+            self.reliability.inflight_packets.insert(dup_pn, (now, df));
+            self.reliability.link_group_pair(primary_pn, dup_pn);
+        }
+    }
+
+    async fn send_stream_filtered(
+        &mut self,
+        frame: Frame,
+        (max_udp, tail_copies): (usize, usize),
+        now: Instant,
+    ) -> u64 {
+        let frame_len = frame.encoded_len();
+        let tail_frame = (tail_copies > 0).then(|| frame.clone());
         let avail = max_udp.saturating_sub(PACKET_HEADER_LEN + frame_len);
         let mut frames = self.reliability.frame_vec();
         frames.push(frame);
@@ -2444,8 +2599,7 @@ impl ConnectionActor {
             frames.push(ack);
         }
         let used: usize = frames.iter().map(Frame::encoded_len).sum();
-        let remaining = max_udp.saturating_sub(PACKET_HEADER_LEN + used);
-        if remaining >= 17
+        if max_udp.saturating_sub(PACKET_HEADER_LEN + used) >= 17
             && let Some(control) = self.pop_pending_control_frame()
         {
             frames.push(control);
@@ -2459,10 +2613,7 @@ impl ConnectionActor {
                 self.reliability.link_group_pair(pn, dup_pn);
             }
         }
-        if let Some(target) = probe_target {
-            self.pmtu.probe = Some((pn, target));
-            self.pmtu.attempts = self.pmtu.attempts.saturating_add(1);
-        }
+        pn
     }
 
     async fn send_retransmission(&mut self, retransmit: Packet, now: Instant) {
@@ -2473,7 +2624,16 @@ impl ConnectionActor {
             .any(|f| matches!(f, Frame::Stream { data, .. } if data.len() > base))
         {
             self.metrics.retx.fetch_add(1, Ordering::Relaxed);
-            self.send_raw_packet_with_activity(&retransmit, now, false).await;
+            if self.config.outbound_filter.is_none()
+                && let [Frame::Stream { stream_id, offset, data }] = retransmit.frames.as_slice()
+            {
+                let hdr =
+                    stream_wire_header(retransmit.header, *stream_id, *offset, data.len() as u16);
+                let iov = [IoSlice::new(&hdr), IoSlice::new(data)];
+                self.send_iov_wire(&iov, (35 + data.len(), false), now).await;
+            } else {
+                self.send_raw_packet_with_activity(&retransmit, now, false).await;
+            }
             self.reliability.recycle_frame_vec(retransmit.frames);
             return;
         }
@@ -2569,17 +2729,11 @@ impl ConnectionActor {
                 self.emit_packet_with_activity(frames, now, false).await;
             } else {
                 let pn = self.reliability.alloc_pn();
-                self.send_buf.clear();
-                self.send_buf.reserve(PACKET_HEADER_LEN + 11 + acked_pns.len() * 8);
-                self.send_buf.put_u64(self.cid);
-                self.send_buf.put_u64(pn);
-                self.send_buf.put_u8(FRAME_TYPE_ACK);
-                self.send_buf.put_u64(largest_acked);
-                self.send_buf.put_u16(acked_pns.len() as u16);
-                for &acked in acked_pns {
-                    self.send_buf.put_u64(acked);
-                }
-                self.send_buf_wire(now, false).await;
+                let mut wire = [0u8; PACKET_HEADER_LEN + 11 + MAX_ACK_PNS_PER_FRAME * 8];
+                wire[..8].copy_from_slice(&self.cid.to_be_bytes());
+                wire[8..16].copy_from_slice(&pn.to_be_bytes());
+                let total = 16 + put_ack_wire(&mut wire[16..], largest_acked, acked_pns);
+                self.send_iov_wire(&[IoSlice::new(&wire[..total])], (total, false), now).await;
             }
         }
     }
@@ -2602,7 +2756,43 @@ impl ConnectionActor {
         self.send_buf_wire(now, refresh_activity).await;
     }
 
+    fn record_wire_sent(&mut self, wire_len: usize, now: Instant, refresh_activity: bool) {
+        if refresh_activity {
+            self.last_activity = now;
+        }
+        if self.defer_send_metrics {
+            self.pending_sent_pkts += 1;
+            self.pending_sent_bytes += wire_len as u64;
+        } else {
+            self.metrics.pkts_sent.fetch_add(1, Ordering::Relaxed);
+            self.metrics.bytes_sent.fetch_add(wire_len as u64, Ordering::Relaxed);
+        }
+    }
+
+    async fn send_iov_wire(
+        &mut self,
+        iov: &[IoSlice<'_>],
+        (wire_len, refresh_activity): (usize, bool),
+        now: Instant,
+    ) {
+        let (is_conn, peer) = (self.is_connected, self.peer_addr);
+        let send_op = |s: &tokio::net::UdpSocket| {
+            let sr = SockRef::from(s);
+            if is_conn {
+                sr.send_vectored(iov)
+            } else {
+                sr.send_to_vectored(iov, &SockAddr::from(peer))
+            }
+        };
+        let ok = self.socket.try_io(Interest::WRITABLE, || send_op(&self.socket)).is_ok()
+            || self.socket.async_io(Interest::WRITABLE, || send_op(&self.socket)).await.is_ok();
+        if ok {
+            self.record_wire_sent(wire_len, now, refresh_activity);
+        }
+    }
+
     async fn send_buf_wire(&mut self, now: Instant, refresh_activity: bool) {
+        let len = self.send_buf.len();
         let ok = if self.is_connected {
             self.socket.try_send(&self.send_buf).is_ok()
                 || self.socket.send(&self.send_buf).await.is_ok()
@@ -2611,16 +2801,7 @@ impl ConnectionActor {
                 || self.socket.send_to(&self.send_buf, self.peer_addr).await.is_ok()
         };
         if ok {
-            if refresh_activity {
-                self.last_activity = now;
-            }
-            if self.defer_send_metrics {
-                self.pending_sent_pkts += 1;
-                self.pending_sent_bytes += self.send_buf.len() as u64;
-            } else {
-                self.metrics.pkts_sent.fetch_add(1, Ordering::Relaxed);
-                self.metrics.bytes_sent.fetch_add(self.send_buf.len() as u64, Ordering::Relaxed);
-            }
+            self.record_wire_sent(len, now, refresh_activity);
         }
     }
 
@@ -2942,7 +3123,7 @@ mod tests {
             ),
             streams: FxHashMap::default(),
             closed_streams: FxHashSet::default(),
-            send_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
+            send_buf: BytesMut::new(),
             defer_send_metrics: false,
             pending_sent_pkts: 0,
             pending_sent_bytes: 0,

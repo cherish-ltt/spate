@@ -13,23 +13,48 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::budget::{BudgetPool, RECV_CONN_FLOOR, SEND_CONN_FLOOR, pool_split};
-use crate::connection::{Connection, spawn_connection};
+use crate::connection::{Connection, ConnectionIngress, spawn_connection};
 use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 128;
-const DEMUX_SLAB_CAP: usize = 64 * 1024;
+const DEMUX_SLAB_INIT: usize = 64 * 1024;
+const DEMUX_SLAB_MAX: usize = 256 * 1024;
+const BATCH_POOL_CAP: usize = 64;
 const PACKET_OVERHEAD_BYTES: usize = 16 + 1 + 8 + 8 + 2; // PacketHeader(16) + StreamFrameHdr(19)
 const DUAL_STACK_ZERO_PORT_ATTEMPTS: usize = 5;
+pub(crate) const OWN_SOCKET_IDX: u8 = u8::MAX;
 
-/// One inbound datagram paired with the endpoint listen socket that received it.
+/// One inbound datagram paired with the listen-socket slot index that received it.
 pub(crate) struct InboundDatagram {
     pub(crate) src_addr: SocketAddr,
-    pub(crate) socket: Arc<UdpSocket>,
+    pub(crate) socket_idx: u8,
     pub(crate) connected: bool,
     pub(crate) datagram: Bytes,
 }
 
 pub(crate) type PktBatch = Vec<InboundDatagram>;
+pub(crate) type BatchPool = Arc<StdMutex<Vec<PktBatch>>>;
+
+#[inline]
+pub(crate) fn new_batch_pool() -> BatchPool {
+    Arc::new(StdMutex::new(Vec::with_capacity(BATCH_POOL_CAP)))
+}
+
+#[inline]
+pub(crate) fn take_pkt_batch(pool: &BatchPool) -> PktBatch {
+    pool.try_lock().ok().and_then(|mut g| g.pop()).unwrap_or_else(|| Vec::with_capacity(8))
+}
+
+#[inline]
+pub(crate) fn recycle_pkt_batch(pool: &BatchPool, mut batch: PktBatch) {
+    batch.clear();
+    if batch.capacity() <= 128
+        && let Ok(mut g) = pool.try_lock()
+        && g.len() < BATCH_POOL_CAP
+    {
+        g.push(batch);
+    }
+}
 
 /// Conversion trait for listen addresses accepted by [`Endpoint::bind`] and
 /// [`Endpoint::bind_with_config`].
@@ -495,12 +520,14 @@ where
 
 struct DemuxRouter {
     sockets: Vec<ListenSocket>,
+    listen_pair: [Option<Arc<UdpSocket>>; 2],
     connected_peers: [Option<SocketAddr>; 2],
     has_accepted_inbound: [bool; 2],
     accept_tx: mpsc::Sender<Connection>,
     config: EndpointConfig,
     routes: FxHashMap<u64, mpsc::Sender<PktBatch>>,
     pending: Option<(u64, mpsc::Sender<PktBatch>, PktBatch)>,
+    batch_pool: BatchPool,
     metrics: Arc<EndpointMetrics>,
     budget: Arc<BudgetPool>,
 }
@@ -513,14 +540,18 @@ impl DemuxRouter {
         metrics: Arc<EndpointMetrics>,
         budget: Arc<BudgetPool>,
     ) -> Self {
+        let listen_pair =
+            [sockets.first().map(|s| s.socket.clone()), sockets.get(1).map(|s| s.socket.clone())];
         Self {
             sockets,
+            listen_pair,
             connected_peers: [None, None],
             has_accepted_inbound: [false, false],
             accept_tx,
             config,
             routes: FxHashMap::default(),
             pending: None,
+            batch_pool: new_batch_pool(),
             metrics,
             budget,
         }
@@ -538,6 +569,7 @@ impl DemuxRouter {
         self.connected_peers[socket_idx] = peer;
     }
 
+    #[inline]
     fn inbound_datagram(
         &self,
         socket_idx: usize,
@@ -546,7 +578,7 @@ impl DemuxRouter {
     ) -> InboundDatagram {
         InboundDatagram {
             src_addr,
-            socket: self.sockets[socket_idx].socket.clone(),
+            socket_idx: socket_idx as u8,
             connected: self.connected_peer(socket_idx) == Some(src_addr),
             datagram,
         }
@@ -554,10 +586,18 @@ impl DemuxRouter {
 
     fn flush(&mut self) {
         if let Some((cid, tx, batch)) = self.pending.take()
-            && let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(batch)
+            && let Err(err) = tx.try_send(batch)
         {
-            self.routes.remove(&cid);
-            self.sync_active_connections();
+            match err {
+                mpsc::error::TrySendError::Closed(b) => {
+                    self.routes.remove(&cid);
+                    self.sync_active_connections();
+                    recycle_pkt_batch(&self.batch_pool, b);
+                },
+                mpsc::error::TrySendError::Full(b) => {
+                    recycle_pkt_batch(&self.batch_pool, b);
+                },
+            }
         }
     }
 
@@ -569,9 +609,16 @@ impl DemuxRouter {
         role: (bool, bool),
     ) -> (mpsc::Sender<PktBatch>, Connection) {
         let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
+        let ingress = ConnectionIngress {
+            socket: self.sockets[socket_idx].socket.clone(),
+            listen_sockets: self.listen_pair.clone(),
+            cur_socket_idx: socket_idx as u8,
+            pkt_rx,
+            batch_pool: self.batch_pool.clone(),
+        };
         let conn = spawn_connection(
             (cid, peer_addr),
-            (self.sockets[socket_idx].socket.clone(), pkt_rx),
+            ingress,
             self.config.clone(),
             role,
             self.budget.clone(),
@@ -597,8 +644,9 @@ impl DemuxRouter {
             if !tx.is_closed() {
                 let tx = tx.clone();
                 self.flush();
-                let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
-                self.pending = Some((cid, tx, vec![entry]));
+                let mut batch = take_pkt_batch(&self.batch_pool);
+                batch.push(self.inbound_datagram(socket_idx, src_addr, datagram));
+                self.pending = Some((cid, tx, batch));
                 return false;
             }
             self.routes.remove(&cid);
@@ -626,8 +674,9 @@ impl DemuxRouter {
         }
         let connected = self.connected_peer(socket_idx) == Some(src_addr);
         let (pkt_tx, conn) = self.open_route(cid, src_addr, socket_idx, (true, connected));
-        let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
-        let _ = pkt_tx.try_send(vec![entry]);
+        let mut batch = take_pkt_batch(&self.batch_pool);
+        batch.push(self.inbound_datagram(socket_idx, src_addr, datagram));
+        let _ = pkt_tx.try_send(batch);
         self.metrics.accept_backlog.fetch_add(1, Ordering::Relaxed);
         if self.accept_tx.try_send(conn).is_err() {
             self.metrics.accept_backlog.fetch_sub(1, Ordering::Relaxed);
@@ -684,7 +733,8 @@ fn normalize_peer_addr(addr: SocketAddr) -> SocketAddr {
 #[inline]
 fn ensure_slab(slab: &mut BytesMut) {
     if slab.capacity() < MAX_DATAGRAM_SIZE {
-        *slab = BytesMut::with_capacity(DEMUX_SLAB_CAP);
+        let cap = if slab.capacity() == 0 { DEMUX_SLAB_INIT } else { DEMUX_SLAB_MAX };
+        *slab = BytesMut::with_capacity(cap);
     }
 }
 
@@ -1030,7 +1080,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         tx.try_send(vec![InboundDatagram {
             src_addr: src,
-            socket: socket.clone(),
+            socket_idx: 0,
             connected: false,
             datagram: datagram.clone(),
         }])

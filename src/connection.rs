@@ -19,7 +19,8 @@ use crate::budget::{
     INITIAL_PEER_STREAM_WINDOW, RECV_CONN_FLOOR, RECV_STREAM_FLOOR, SEND_CONN_FLOOR,
 };
 use crate::endpoint::{
-    EndpointConfig, InboundDatagram, PktBatch, drain_slab_burst, recv_datagram_into_slab,
+    BatchPool, EndpointConfig, InboundDatagram, OWN_SOCKET_IDX, PktBatch, drain_slab_burst,
+    recv_datagram_into_slab, recycle_pkt_batch, take_pkt_batch,
 };
 use crate::protocol::{
     FRAME_TYPE_ACK, FRAME_TYPE_CONNECTION_CLOSE, FRAME_TYPE_MAX_DATA, FRAME_TYPE_MAX_STREAM_DATA,
@@ -1022,13 +1023,22 @@ impl Connection {
     }
 }
 
+pub(crate) struct ConnectionIngress {
+    pub(crate) socket: Arc<UdpSocket>,
+    pub(crate) listen_sockets: [Option<Arc<UdpSocket>>; 2],
+    pub(crate) cur_socket_idx: u8,
+    pub(crate) pkt_rx: mpsc::Receiver<PktBatch>,
+    pub(crate) batch_pool: BatchPool,
+}
+
 pub(crate) fn spawn_connection(
     (cid, peer_addr): (u64, SocketAddr),
-    (socket, pkt_rx): (Arc<UdpSocket>, mpsc::Receiver<PktBatch>),
+    ingress: ConnectionIngress,
     config: EndpointConfig,
     (is_server, is_connected): (bool, bool),
     budget: Arc<BudgetPool>,
 ) -> Connection {
+    let ConnectionIngress { socket, listen_sockets, cur_socket_idx, pkt_rx, batch_pool } = ingress;
     let (peer_addr_tx, peer_addr_rx) = watch::channel(peer_addr);
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let (write_tx, write_rx) = mpsc::channel(WRITE_CHANNEL_CAPACITY);
@@ -1043,10 +1053,13 @@ pub(crate) fn spawn_connection(
     let actor = ConnectionActor {
         cid,
         socket,
+        listen_sockets,
+        cur_socket_idx,
         peer_addr,
         peer_sockaddr: SockAddr::from(peer_addr),
         peer_addr_tx,
         pkt_rx,
+        batch_pool,
         cmd_rx,
         write_tx,
         write_rx,
@@ -1153,10 +1166,13 @@ fn sync_activity_side(
 struct ConnectionActor {
     cid: u64,
     socket: Arc<UdpSocket>,
+    listen_sockets: [Option<Arc<UdpSocket>>; 2],
+    cur_socket_idx: u8,
     peer_addr: SocketAddr,
     peer_sockaddr: SockAddr,
     peer_addr_tx: watch::Sender<SocketAddr>,
     pkt_rx: mpsc::Receiver<PktBatch>,
+    batch_pool: BatchPool,
     cmd_rx: mpsc::Receiver<ConnCmd>,
     write_tx: mpsc::Sender<StreamWriteCmd>,
     write_rx: mpsc::Receiver<StreamWriteCmd>,
@@ -1699,10 +1715,10 @@ impl ConnectionActor {
             (false, false, Some(batch), 0usize);
         let (mut recv_pkts, mut recv_bytes) = (0u64, 0u64);
         let now = Instant::now();
-        'drain: while handled < 128
-            && let Some(batch) = pending.take().or_else(|| self.pkt_rx.try_recv().ok())
+        while handled < 128
+            && let Some(mut batch) = pending.take().or_else(|| self.pkt_rx.try_recv().ok())
         {
-            for inbound in batch {
+            for inbound in batch.drain(..) {
                 let (ooo, closed, valid) =
                     self.handle_incoming_datagram(inbound, &mut eof_streams, now).await;
                 recv_pkts += u64::from(valid > 0);
@@ -1711,8 +1727,12 @@ impl ConnectionActor {
                 handled += 1;
                 if closed {
                     peer_closed = true;
-                    break 'drain;
+                    break;
                 }
+            }
+            recycle_pkt_batch(&self.batch_pool, batch);
+            if peer_closed {
+                break;
             }
         }
         if recv_pkts > 0 {
@@ -1948,7 +1968,7 @@ impl ConnectionActor {
         let cid_bytes = self.cid.to_be_bytes();
         let socket = self.socket.clone();
         let connected = self.is_connected;
-        let mut batch = Vec::new();
+        let mut batch = take_pkt_batch(&self.batch_pool);
         drain_slab_burst(
             &socket,
             &mut self.recv_slab,
@@ -1958,7 +1978,7 @@ impl ConnectionActor {
                 if dg.len() >= PACKET_HEADER_LEN && dg[..8] == cid_bytes {
                     batch.push(InboundDatagram {
                         src_addr: addr,
-                        socket: socket.clone(),
+                        socket_idx: OWN_SOCKET_IDX,
                         connected,
                         datagram: dg,
                     });
@@ -2127,9 +2147,15 @@ impl ConnectionActor {
         Stream::new(stream_id, app_rx, self.write_tx.clone(), flow)
     }
 
-    fn apply_ingress(&mut self, socket: Arc<UdpSocket>, connected: bool) {
+    #[inline]
+    fn apply_ingress(&mut self, socket_idx: u8, connected: bool) {
         if !self.own_socket {
-            self.socket = socket;
+            if socket_idx != self.cur_socket_idx
+                && let Some(Some(sock)) = self.listen_sockets.get(socket_idx as usize)
+            {
+                self.socket = sock.clone();
+                self.cur_socket_idx = socket_idx;
+            }
             self.is_connected = connected;
         }
     }
@@ -2176,7 +2202,7 @@ impl ConnectionActor {
         eof_streams: &mut Vec<u64>,
         now: Instant,
     ) -> (bool, bool, usize) {
-        let InboundDatagram { src_addr, socket, connected, datagram } = inbound;
+        let InboundDatagram { src_addr, socket_idx, connected, datagram } = inbound;
         let mut buf = datagram;
         let dg_len = buf.len();
         if dg_len >= 35
@@ -2186,7 +2212,7 @@ impl ConnectionActor {
             self.last_activity = now;
             let pn = u64::from_be_bytes(buf[8..16].try_into().expect("8B pn"));
             if pn >= self.reliability.largest_received_pn {
-                self.apply_ingress(socket, connected);
+                self.apply_ingress(socket_idx, connected);
                 self.maybe_record_migration(src_addr);
             }
             let stream_id = u64::from_be_bytes(buf[17..25].try_into().expect("8B sid"));
@@ -2248,7 +2274,7 @@ impl ConnectionActor {
             }
         }
         if !ack_only && pn >= self.reliability.largest_received_pn {
-            self.apply_ingress(socket, connected);
+            self.apply_ingress(socket_idx, connected);
             self.maybe_record_migration(src_addr);
         }
         let saw_ooo = is_ack_eliciting
@@ -3103,6 +3129,7 @@ impl ConnectionActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::endpoint::new_batch_pool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -3357,11 +3384,14 @@ mod tests {
         let initial_recv_window = RECV_CONN_FLOOR.min(config.max_conn_recv_bytes).max(1) as u64;
         let actor = ConnectionActor {
             cid: 7,
+            listen_sockets: [Some(socket.clone()), None],
+            cur_socket_idx: 0,
             socket,
             peer_addr,
             peer_sockaddr: SockAddr::from(peer_addr),
             peer_addr_tx,
             pkt_rx,
+            batch_pool: new_batch_pool(),
             cmd_rx,
             write_tx,
             write_rx,
@@ -3460,7 +3490,7 @@ mod tests {
     ) -> (bool, bool, usize) {
         let inbound = InboundDatagram {
             src_addr,
-            socket: actor.socket.clone(),
+            socket_idx: actor.cur_socket_idx,
             connected: actor.is_connected,
             datagram,
         };
@@ -4346,7 +4376,13 @@ mod tests {
         };
         let conn = spawn_connection(
             (42, peer_addr),
-            (socket.clone(), pkt_rx),
+            ConnectionIngress {
+                socket: socket.clone(),
+                listen_sockets: [Some(socket), None],
+                cur_socket_idx: 0,
+                pkt_rx,
+                batch_pool: new_batch_pool(),
+            },
             config.clone(),
             (false, false),
             BudgetPool::new(&config),
@@ -4370,7 +4406,7 @@ mod tests {
             pkt_tx
                 .send(vec![InboundDatagram {
                     src_addr: peer_addr,
-                    socket: socket.clone(),
+                    socket_idx: 0,
                     connected: false,
                     datagram: encode_pkt(&ack),
                 }])
@@ -4398,7 +4434,7 @@ mod tests {
         pkt_tx
             .send(vec![InboundDatagram {
                 src_addr: peer_addr,
-                socket: socket.clone(),
+                socket_idx: 0,
                 connected: false,
                 datagram: encode_pkt(&stream_pkt),
             }])

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use socket2::{SockAddr, SockRef};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time;
 
@@ -28,8 +28,7 @@ use crate::protocol::{
     MAX_CLOSE_REASON_LEN, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet, PacketHeader,
 };
 use crate::stream::{
-    ByteBudget, SendActivityTracker, Stream, StreamFlowControl, StreamRecvBuffer, StreamWriteCmd,
-    stream_send_limit,
+    ConnFlowShared, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd, stream_send_limit,
 };
 
 const MAX_ACK_PNS_PER_FRAME: usize = 128;
@@ -842,17 +841,15 @@ struct StreamState {
     peer_max_stream_data: u64,
     peer_blocked: bool,
     stopped_by_peer: bool,
-    read_credits: Arc<AtomicU64>,
-    handle_dropped: Arc<AtomicU8>,
-    stopped_flag: Arc<AtomicBool>,
+    send_budget: Option<SendBudget>,
+    shared: Arc<StreamShared>,
 }
 
+#[derive(Default)]
 struct SendBudget {
-    stream_budget: Arc<ByteBudget>,
     acked_offset: u64,
     written_end: u64,
     acked_ranges: BTreeMap<u64, u64>,
-    closed: bool,
 }
 
 impl SendBudget {
@@ -898,8 +895,7 @@ impl SendBudget {
 }
 
 struct RetiredRecvCredit {
-    read_credits: Arc<AtomicU64>,
-    handle_dropped: Arc<AtomicU8>,
+    shared: Arc<StreamShared>,
     unread: usize,
 }
 
@@ -1108,8 +1104,6 @@ pub(crate) fn spawn_connection(
     let metrics = Arc::new(ConnectionMetrics::default());
     metrics.cwnd.store(config.initial_cwnd, Ordering::Relaxed);
     let budget_rx = budget.subscribe();
-    let credits_dirty = Arc::new(AtomicBool::new(false));
-    let dropped_dirty = Arc::new(AtomicBool::new(false));
     let initial_send_limit = SEND_CONN_FLOOR.min(config.max_send_buffer_bytes).max(1);
     let initial_recv_window = RECV_CONN_FLOOR.min(config.max_conn_recv_bytes).max(1) as u64;
     let actor = ConnectionActor {
@@ -1159,27 +1153,22 @@ pub(crate) fn spawn_connection(
         blocked_send_streams: BTreeSet::new(),
         flow_probe_at: None,
         flow_probe_backoff: Duration::ZERO,
-        send_budget_conn: Arc::new(ByteBudget::new(initial_send_limit)),
-        send_budgets: FxHashMap::default(),
+        conn_flow: ConnFlowShared::new(initial_send_limit),
+        orphan_budgets: FxHashMap::default(),
         send_buffered_bytes: 0,
         send_active: false,
         recv_active: false,
         send_idle_at: None,
         recv_idle_at: None,
-        send_activity: SendActivityTracker::new(),
         active_recv_streams: 0,
         recv_conn_window: initial_recv_window,
         budget_pool: budget,
         budget_rx,
-        credits_dirty: credits_dirty.clone(),
-        dropped_dirty: dropped_dirty.clone(),
         acked_scratch: Vec::new(),
         release_scratch: Vec::new(),
         flow_scratch: Vec::new(),
         stream_send_limit: stream_send_limit(initial_send_limit, 0),
-        orphan_budgets: false,
         retired_recv_credits: FxHashMap::default(),
-        credit_notify: Arc::new(Notify::new()),
         config,
         is_server,
         is_connected,
@@ -1267,27 +1256,22 @@ struct ConnectionActor {
     blocked_send_streams: BTreeSet<u64>,
     flow_probe_at: Option<Instant>,
     flow_probe_backoff: Duration,
-    send_budget_conn: Arc<ByteBudget>,
-    send_budgets: FxHashMap<u64, SendBudget>,
+    conn_flow: Arc<ConnFlowShared>,
+    orphan_budgets: FxHashMap<u64, SendBudget>,
     send_buffered_bytes: usize,
     send_active: bool,
     recv_active: bool,
     send_idle_at: Option<Instant>,
     recv_idle_at: Option<Instant>,
-    send_activity: Arc<SendActivityTracker>,
     active_recv_streams: usize,
     recv_conn_window: u64,
     budget_pool: Arc<BudgetPool>,
     budget_rx: watch::Receiver<BudgetSnapshot>,
-    credits_dirty: Arc<AtomicBool>,
-    dropped_dirty: Arc<AtomicBool>,
     acked_scratch: Vec<(u64, u64, u64)>,
     release_scratch: Vec<(u64, usize)>,
     flow_scratch: Vec<u64>,
     stream_send_limit: usize,
-    orphan_budgets: bool,
     retired_recv_credits: FxHashMap<u64, RetiredRecvCredit>,
-    credit_notify: Arc<Notify>,
     config: EndpointConfig,
     is_server: bool,
     is_connected: bool,
@@ -1317,8 +1301,8 @@ impl ConnectionActor {
     }
 
     fn release_conn_budget(&self, bytes: usize) {
-        if bytes > 0 && !self.send_budget_conn.is_closed() {
-            self.send_budget_conn.release(bytes);
+        if bytes > 0 && !self.conn_flow.conn_budget.is_closed() {
+            self.conn_flow.conn_budget.release(bytes);
         }
     }
 
@@ -1451,14 +1435,14 @@ impl ConnectionActor {
     }
 
     fn process_stream_credits(&mut self) {
-        self.credits_dirty.store(false, Ordering::Release);
+        self.conn_flow.credits_dirty.store(false, Ordering::Release);
         let mut freed_total: u64 = 0;
         let mut became_idle = 0usize;
         for state in self.streams.values_mut() {
             if state.recv_stopped {
                 continue;
             }
-            let pending = state.read_credits.swap(0, Ordering::AcqRel);
+            let pending = state.shared.read_credits.swap(0, Ordering::AcqRel);
             if pending == 0 {
                 continue;
             }
@@ -1471,30 +1455,34 @@ impl ConnectionActor {
             freed_total = freed_total.saturating_add(pending);
         }
         self.active_recv_streams = self.active_recv_streams.saturating_sub(became_idle);
-        let mut retired_ids = std::mem::take(&mut self.flow_scratch);
-        retired_ids.clear();
-        retired_ids.extend(self.retired_recv_credits.keys().copied());
-        for &stream_id in &retired_ids {
-            let Some(entry) = self.retired_recv_credits.get_mut(&stream_id) else {
-                continue;
-            };
-            let pending = entry.read_credits.swap(0, Ordering::AcqRel) as usize;
-            let dropped = entry.handle_dropped.load(Ordering::Acquire) > 0;
+        if !self.retired_recv_credits.is_empty() {
+            freed_total = freed_total.saturating_add(self.reap_retired_credits());
+        }
+        self.credit_connection_window(freed_total);
+    }
+
+    fn reap_retired_credits(&mut self) -> u64 {
+        let mut freed = 0u64;
+        let mut became_idle = 0usize;
+        self.retired_recv_credits.retain(|_, entry| {
+            let pending = entry.shared.read_credits.swap(0, Ordering::AcqRel) as usize;
+            let dropped = entry.shared.handle_dropped.load(Ordering::Acquire) > 0;
             let mut released = pending.min(entry.unread);
             entry.unread -= released;
             if dropped {
                 released = released.saturating_add(entry.unread);
                 entry.unread = 0;
             }
-            freed_total = freed_total.saturating_add(released as u64);
+            freed = freed.saturating_add(released as u64);
             if entry.unread == 0 {
-                self.active_recv_streams = self.active_recv_streams.saturating_sub(1);
-                self.retired_recv_credits.remove(&stream_id);
+                became_idle += 1;
+                false
+            } else {
+                true
             }
-        }
-        retired_ids.clear();
-        self.flow_scratch = retired_ids;
-        self.credit_connection_window(freed_total);
+        });
+        self.active_recv_streams = self.active_recv_streams.saturating_sub(became_idle);
+        freed
     }
 
     fn process_dropped_streams(&mut self) {
@@ -1504,7 +1492,7 @@ impl ConnectionActor {
         let mut ids = std::mem::take(&mut self.flow_scratch);
         ids.clear();
         ids.extend(self.streams.iter().filter_map(|(&id, state)| {
-            let ds = state.handle_dropped.load(Ordering::Acquire);
+            let ds = state.shared.handle_dropped.load(Ordering::Acquire);
             (ds > 0 && (!state.recv_stopped || (ds == 2 && !state.fin_sent && !state.fin_queued)))
                 .then_some(id)
         }));
@@ -1515,7 +1503,7 @@ impl ConnectionActor {
         ids.clear();
         self.flow_scratch = ids;
         if deferred {
-            self.dropped_dirty.store(true, Ordering::Release);
+            self.conn_flow.dropped_dirty.store(true, Ordering::Release);
         }
         if !self.retired_recv_credits.is_empty() {
             self.process_stream_credits();
@@ -1527,7 +1515,7 @@ impl ConnectionActor {
         let Some(state) = self.streams.get_mut(&stream_id) else {
             return false;
         };
-        let ds = state.handle_dropped.load(Ordering::Acquire);
+        let ds = state.shared.handle_dropped.load(Ordering::Acquire);
         let mut unread = 0usize;
         if !state.recv_stopped {
             unread = state.recv_end.saturating_sub(state.bytes_read) as usize;
@@ -1551,13 +1539,30 @@ impl ConnectionActor {
                     state.in_ready_queue = true;
                     self.ready_send_streams.push_back(stream_id);
                 }
-                state.handle_dropped.store(1, Ordering::Release);
+                state.shared.handle_dropped.store(1, Ordering::Release);
             } else {
                 deferred = true;
             }
         }
         self.credit_connection_window(unread as u64);
         deferred
+    }
+
+    fn record_stream_ack(&mut self, stream_id: u64, offset: u64, len: u64) -> usize {
+        if let Some(state) = self.streams.get_mut(&stream_id) {
+            return state
+                .send_budget
+                .as_mut()
+                .map_or(0, |budget| budget.record_ack(offset, len) as usize);
+        }
+        if let Some(budget) = self.orphan_budgets.get_mut(&stream_id) {
+            let delta = budget.record_ack(offset, len) as usize;
+            if budget.acked_offset >= budget.written_end {
+                self.orphan_budgets.remove(&stream_id);
+            }
+            return delta;
+        }
+        0
     }
 
     fn release_acked_send_budget(&mut self) {
@@ -1571,13 +1576,7 @@ impl ConnectionActor {
         let mut releases = std::mem::take(&mut self.release_scratch);
         releases.clear();
         for &(stream_id, offset, len) in &acked {
-            let Some(budget) = self.send_budgets.get_mut(&stream_id) else {
-                continue;
-            };
-            if budget.closed {
-                continue;
-            }
-            let delta = budget.record_ack(offset, len) as usize;
+            let delta = self.record_stream_ack(stream_id, offset, len);
             if delta == 0 {
                 continue;
             }
@@ -1591,13 +1590,10 @@ impl ConnectionActor {
         }
         let mut freed_total = 0usize;
         for &(stream_id, delta) in &releases {
-            if let Some(budget) = self.send_budgets.get(&stream_id)
-                && !budget.stream_budget.is_closed()
+            if let Some(state) = self.streams.get(&stream_id)
+                && !state.shared.budget.is_closed()
             {
-                budget.stream_budget.release(delta);
-            }
-            if !self.send_budget_conn.is_closed() {
-                self.send_budget_conn.release(delta);
+                state.shared.release_stream(delta);
             }
             freed_total += delta;
         }
@@ -1605,14 +1601,8 @@ impl ConnectionActor {
         self.acked_scratch = acked;
         releases.clear();
         self.release_scratch = releases;
-        if self.orphan_budgets {
-            self.send_budgets.retain(|sid, budget| {
-                budget.acked_offset < budget.written_end || self.streams.contains_key(sid)
-            });
-            self.orphan_budgets =
-                self.send_budgets.keys().any(|sid| !self.streams.contains_key(sid));
-        }
         if freed_total > 0 {
+            self.release_conn_budget(freed_total);
             self.send_buffered_bytes = self.send_buffered_bytes.saturating_sub(freed_total);
             self.update_stream_limits();
             self.sync_flow_metrics();
@@ -1620,20 +1610,18 @@ impl ConnectionActor {
     }
 
     fn release_remaining_stream_budget(&mut self, stream_id: u64) -> usize {
-        let Some(budget) = self.send_budgets.remove(&stream_id) else {
-            return 0;
-        };
-        if !budget.stream_budget.is_closed() {
-            budget.stream_budget.close();
+        let remaining = if let Some(state) = self.streams.get_mut(&stream_id) {
+            state.shared.close_stream_budget();
+            state.send_budget.take().map_or(0, |b| b.written_end.saturating_sub(b.acked_offset))
+        } else {
+            self.orphan_budgets
+                .remove(&stream_id)
+                .map_or(0, |b| b.written_end.saturating_sub(b.acked_offset))
+        } as usize;
+        if remaining > 0 {
+            self.release_conn_budget(remaining);
+            self.send_buffered_bytes = self.send_buffered_bytes.saturating_sub(remaining);
         }
-        if budget.closed {
-            return 0;
-        }
-        let remaining = budget.written_end.saturating_sub(budget.acked_offset) as usize;
-        if remaining > 0 && !self.send_budget_conn.is_closed() {
-            self.send_budget_conn.release(remaining);
-        }
-        self.send_buffered_bytes = self.send_buffered_bytes.saturating_sub(remaining);
         self.update_stream_limits();
         remaining
     }
@@ -1695,7 +1683,7 @@ impl ConnectionActor {
             return;
         }
         state.stopped_by_peer = true;
-        state.stopped_flag.store(true, Ordering::Release);
+        state.shared.stopped.store(true, Ordering::Release);
         state.send_queue.clear();
         state.queued_bytes = 0;
         state.peer_blocked = false;
@@ -1872,11 +1860,11 @@ impl ConnectionActor {
     }
 
     fn process_stream_signals(&mut self) -> bool {
-        let credits = self.credits_dirty.swap(false, Ordering::AcqRel);
+        let credits = self.conn_flow.credits_dirty.swap(false, Ordering::AcqRel);
         if credits {
             self.process_stream_credits();
         }
-        let dropped = self.dropped_dirty.swap(false, Ordering::AcqRel);
+        let dropped = self.conn_flow.dropped_dirty.swap(false, Ordering::AcqRel);
         if dropped {
             self.process_dropped_streams();
         }
@@ -1892,7 +1880,7 @@ impl ConnectionActor {
         tokio::pin!(loss_timer);
         let mut armed_loss_deadline: Option<Instant> = None;
         let mut budget_rx = self.budget_rx.clone();
-        let credit_notify = self.credit_notify.clone();
+        let conn_flow = self.conn_flow.clone();
 
         loop {
             while let Ok(batch) = self.pkt_rx.try_recv() {
@@ -1955,7 +1943,7 @@ impl ConnectionActor {
             }
             armed_loss_deadline = next_deadline;
 
-            let notified = credit_notify.notified();
+            let notified = conn_flow.credit_notify.notified();
             tokio::pin!(notified);
 
             tokio::select! {
@@ -2103,14 +2091,16 @@ impl ConnectionActor {
             return;
         }
         self.stream_send_limit = limit;
-        for budget in self.send_budgets.values() {
-            budget.stream_budget.set_limit(limit);
+        for state in self.streams.values() {
+            state.shared.budget.set_limit(limit);
         }
     }
 
     fn update_stream_limits(&mut self) {
-        let limit =
-            stream_send_limit(self.send_budget_conn.limit(), self.send_activity.active_streams());
+        let limit = stream_send_limit(
+            self.conn_flow.conn_budget.limit(),
+            self.conn_flow.send_activity.active_streams(),
+        );
         self.apply_stream_send_limit(limit);
     }
 
@@ -2124,7 +2114,7 @@ impl ConnectionActor {
         } else {
             send_lower
         };
-        self.send_budget_conn.set_limit(send_limit);
+        self.conn_flow.conn_budget.set_limit(send_limit);
         let cap_recv = self.config.max_conn_recv_bytes;
         let recv_lower = RECV_CONN_FLOOR.min(cap_recv).max(1) as u64;
         let recv_window = if self.recv_active {
@@ -2143,7 +2133,8 @@ impl ConnectionActor {
 
     fn maybe_sync_budget_activity(&mut self) {
         let now = Instant::now();
-        let send_now = !self.send_budget_conn.is_closed() && self.send_budget_conn.used() > 0;
+        let conn_budget = &self.conn_flow.conn_budget;
+        let send_now = !conn_budget.is_closed() && conn_budget.used() > 0;
         let recv_now = self.conn_unread_bytes > 0;
         let send_delta =
             sync_activity_side(&mut self.send_active, &mut self.send_idle_at, send_now, now);
@@ -2157,14 +2148,12 @@ impl ConnectionActor {
 
     fn add_stream(&mut self, stream_id: u64) -> Stream {
         let (app_tx, app_rx) = mpsc::unbounded_channel();
-        let stream_limit =
-            stream_send_limit(self.send_budget_conn.limit(), self.send_activity.active_streams());
+        let stream_limit = stream_send_limit(
+            self.conn_flow.conn_budget.limit(),
+            self.conn_flow.send_activity.active_streams(),
+        );
         self.apply_stream_send_limit(stream_limit);
-        let stream_budget =
-            Arc::new(ByteBudget::new_tracked(stream_limit, self.send_activity.clone()));
-        let read_credits = Arc::new(AtomicU64::new(0));
-        let handle_dropped = Arc::new(AtomicU8::new(0));
-        let stopped_flag = Arc::new(AtomicBool::new(false));
+        let shared = StreamShared::new(stream_limit, self.conn_flow.clone());
         self.streams.insert(
             stream_id,
             StreamState {
@@ -2185,34 +2174,12 @@ impl ConnectionActor {
                 peer_max_stream_data: INITIAL_PEER_STREAM_WINDOW,
                 peer_blocked: false,
                 stopped_by_peer: false,
-                read_credits: read_credits.clone(),
-                handle_dropped: handle_dropped.clone(),
-                stopped_flag: stopped_flag.clone(),
-            },
-        );
-        self.send_budgets.insert(
-            stream_id,
-            SendBudget {
-                stream_budget: stream_budget.clone(),
-                acked_offset: 0,
-                written_end: 0,
-                acked_ranges: BTreeMap::new(),
-                closed: false,
+                send_budget: Some(SendBudget::default()),
+                shared: shared.clone(),
             },
         );
         self.pending_max_stream_data.insert(stream_id);
-        let flow = StreamFlowControl {
-            stream_budget,
-            conn_budget: self.send_budget_conn.clone(),
-            send_activity: self.send_activity.clone(),
-            stopped: stopped_flag,
-            read_credits,
-            credits_dirty: self.credits_dirty.clone(),
-            dropped_dirty: self.dropped_dirty.clone(),
-            handle_dropped,
-            credit_notify: self.credit_notify.clone(),
-        };
-        Stream::new(stream_id, app_rx, self.write_tx.clone(), flow)
+        Stream::new(stream_id, app_rx, self.write_tx.clone(), shared)
     }
 
     #[inline]
@@ -2457,7 +2424,7 @@ impl ConnectionActor {
         if !done {
             return;
         }
-        let Some(state) = self.streams.remove(&stream_id) else {
+        let Some(mut state) = self.streams.remove(&stream_id) else {
             return;
         };
         self.conn_ooo_bytes = self.conn_ooo_bytes.saturating_sub(state.recv_buf.ooo_bytes());
@@ -2465,29 +2432,17 @@ impl ConnectionActor {
         self.ready_send_streams.retain(|&id| id != stream_id);
         self.blocked_send_streams.remove(&stream_id);
         self.pending_max_stream_data.remove(&stream_id);
+        state.shared.close_stream_budget();
         let unread = state.recv_end.saturating_sub(state.bytes_read) as usize;
         if unread > 0 {
-            self.retired_recv_credits.insert(
-                stream_id,
-                RetiredRecvCredit {
-                    read_credits: state.read_credits.clone(),
-                    handle_dropped: state.handle_dropped.clone(),
-                    unread,
-                },
-            );
+            self.retired_recv_credits
+                .insert(stream_id, RetiredRecvCredit { shared: state.shared, unread });
         }
-        if let Some(budget) = self.send_budgets.get_mut(&stream_id)
-            && !budget.stream_budget.is_closed()
+        if let Some(budget) = state.send_budget.take()
+            && budget.acked_offset < budget.written_end
         {
-            budget.stream_budget.close();
+            self.orphan_budgets.insert(stream_id, budget);
         }
-        let budget_orphaned = self
-            .send_budgets
-            .get(&stream_id)
-            .is_some_and(|budget| budget.acked_offset < budget.written_end);
-        self.send_budgets
-            .retain(|sid, budget| *sid != stream_id || budget.acked_offset < budget.written_end);
-        self.orphan_budgets |= budget_orphaned;
         self.update_stream_limits();
         self.refresh_recv_advertisements();
         self.maybe_disarm_flow_probe();
@@ -2526,7 +2481,7 @@ impl ConnectionActor {
             let len = chunk.len();
             state.queued_bytes += len;
             state.send_queue.push_back(chunk);
-            if let Some(budget) = self.send_budgets.get_mut(&stream_id) {
+            if let Some(budget) = &mut state.send_budget {
                 budget.written_end = budget.written_end.saturating_add(len as u64);
             }
             self.send_buffered_bytes = self.send_buffered_bytes.saturating_add(len);
@@ -3182,15 +3137,11 @@ impl ConnectionActor {
             let _ = waiter
                 .send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed")));
         }
-        self.send_budget_conn.close();
-        for budget in self.send_budgets.values() {
-            if !budget.stream_budget.is_closed() {
-                budget.stream_budget.close();
-            }
-        }
+        self.conn_flow.conn_budget.close();
         for state in self.streams.values_mut() {
             state.app_tx = None;
-            state.stopped_flag.store(true, Ordering::Release);
+            state.shared.stopped.store(true, Ordering::Release);
+            state.shared.close_stream_budget();
         }
         self.sync_flow_metrics();
     }
@@ -3457,8 +3408,6 @@ mod tests {
         let metrics = Arc::new(ConnectionMetrics::default());
         let budget_pool = BudgetPool::new(&config);
         let budget_rx = budget_pool.subscribe();
-        let credits_dirty = Arc::new(AtomicBool::new(false));
-        let dropped_dirty = Arc::new(AtomicBool::new(false));
         let initial_send_limit = SEND_CONN_FLOOR.min(config.max_send_buffer_bytes).max(1);
         let initial_recv_window = RECV_CONN_FLOOR.min(config.max_conn_recv_bytes).max(1) as u64;
         let actor = ConnectionActor {
@@ -3508,27 +3457,22 @@ mod tests {
             blocked_send_streams: BTreeSet::new(),
             flow_probe_at: None,
             flow_probe_backoff: Duration::ZERO,
-            send_budget_conn: Arc::new(ByteBudget::new(initial_send_limit)),
-            send_budgets: FxHashMap::default(),
+            conn_flow: ConnFlowShared::new(initial_send_limit),
+            orphan_budgets: FxHashMap::default(),
             send_buffered_bytes: 0,
             send_active: false,
             recv_active: false,
             send_idle_at: None,
             recv_idle_at: None,
-            send_activity: SendActivityTracker::new(),
             active_recv_streams: 0,
             recv_conn_window: initial_recv_window,
             budget_pool,
             budget_rx,
-            credits_dirty,
-            dropped_dirty,
             acked_scratch: Vec::new(),
             release_scratch: Vec::new(),
             flow_scratch: Vec::new(),
             stream_send_limit: stream_send_limit(initial_send_limit, 0),
-            orphan_budgets: false,
             retired_recv_credits: FxHashMap::default(),
-            credit_notify: Arc::new(Notify::new()),
             config,
             is_server: true,
             is_connected: false,
@@ -4557,12 +4501,11 @@ mod tests {
     async fn actor_drop_closes_budgets_and_wakes_blocked_writer() {
         let mut h = make_actor(EndpointConfig::default()).await;
         let mut stream = h.actor.add_stream(1);
-        let conn_budget = h.actor.send_budget_conn.clone();
-        let stream_budget = h.actor.send_budgets[&1].stream_budget.clone();
-        let stopped = h.actor.streams[&1].stopped_flag.clone();
+        let conn_flow = h.actor.conn_flow.clone();
+        let stream_shared = h.actor.streams[&1].shared.clone();
         let metrics = h.actor.metrics.clone();
-        conn_budget.try_reserve(conn_budget.limit()).unwrap();
-        stream_budget.try_reserve(stream_budget.limit()).unwrap();
+        conn_flow.conn_budget.try_reserve(conn_flow.conn_budget.limit()).unwrap();
+        stream_shared.try_reserve_stream(stream_shared.budget.limit()).unwrap();
 
         let pn = h.actor.reliability.alloc_pn();
         h.actor.reliability.on_packet_sent(
@@ -4590,9 +4533,9 @@ mod tests {
             .expect_err("blocked writer must fail after actor drop");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(rx.await.unwrap().unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
-        assert!(conn_budget.is_closed());
-        assert!(stream_budget.is_closed());
-        assert!(stopped.load(Ordering::Acquire));
+        assert!(conn_flow.conn_budget.is_closed());
+        assert!(stream_shared.budget.is_closed());
+        assert!(stream_shared.stopped.load(Ordering::Acquire));
         assert!(metrics.closed.load(Ordering::Acquire));
     }
 
@@ -4939,11 +4882,11 @@ mod tests {
         };
         feed_datagram(&mut h.actor, peer_addr, encode_pkt(&incoming), &mut eofs, t0).await;
 
-        let conn_budget = h.actor.send_budget_conn.clone();
-        let stream_budget = h.actor.send_budgets[&1].stream_budget.clone();
-        let base_conn = conn_budget.used();
-        stream_budget.try_reserve(100).unwrap();
-        conn_budget.try_reserve(100).unwrap();
+        let conn_flow = h.actor.conn_flow.clone();
+        let stream_shared = h.actor.streams[&1].shared.clone();
+        let base_conn = conn_flow.conn_budget.used();
+        stream_shared.try_reserve_stream(100).unwrap();
+        conn_flow.conn_budget.try_reserve(100).unwrap();
         h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
             stream_id: 1,
             data: Bytes::from(vec![b'a'; 100]),
@@ -4952,11 +4895,11 @@ mod tests {
         assert_eq!(h.actor.streams[&1].send_queue.len(), 1);
 
         h.actor.handle_stop_sending(1);
-        assert_eq!(conn_budget.used(), base_conn);
-        assert!(stream_budget.is_closed());
+        assert_eq!(conn_flow.conn_budget.used(), base_conn);
+        assert!(stream_shared.budget.is_closed());
         assert_eq!(h.actor.send_buffered_bytes, 0);
-        assert!(!h.actor.send_budgets.contains_key(&1));
         let state = h.actor.streams.get(&1).unwrap();
+        assert!(state.send_budget.is_none());
         assert!(state.stopped_by_peer);
         assert!(state.send_queue.is_empty());
         assert!(!state.fin_queued);
@@ -4973,14 +4916,8 @@ mod tests {
 
     #[test]
     fn send_budget_merges_contiguous_acks_and_caps_at_written_end() {
-        let stream_budget = Arc::new(ByteBudget::new(1000));
-        let mut budget = SendBudget {
-            stream_budget,
-            acked_offset: 0,
-            written_end: 1000,
-            acked_ranges: BTreeMap::new(),
-            closed: false,
-        };
+        let mut budget =
+            SendBudget { acked_offset: 0, written_end: 1000, acked_ranges: BTreeMap::new() };
         assert_eq!(budget.record_ack(200, 100), 0);
         assert_eq!(budget.record_ack(0, 100), 100);
         assert_eq!(budget.acked_offset, 100);
@@ -4997,11 +4934,11 @@ mod tests {
     async fn actor_releases_send_budget_once_per_contiguous_ack() {
         let mut h = make_actor(EndpointConfig::default()).await;
         let _s = h.actor.add_stream(1);
-        let conn_budget = h.actor.send_budget_conn.clone();
-        let stream_budget = h.actor.send_budgets[&1].stream_budget.clone();
-        let base_conn = conn_budget.used();
-        stream_budget.try_reserve(200).unwrap();
-        conn_budget.try_reserve(200).unwrap();
+        let conn_flow = h.actor.conn_flow.clone();
+        let stream_shared = h.actor.streams[&1].shared.clone();
+        let base_conn = conn_flow.conn_budget.used();
+        stream_shared.try_reserve_stream(200).unwrap();
+        conn_flow.conn_budget.try_reserve(200).unwrap();
         h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
             stream_id: 1,
             data: Bytes::from(vec![b'x'; 200]),
@@ -5019,17 +4956,46 @@ mod tests {
         );
         let _ = h.actor.reliability.on_ack_received(7, 2, &[2], t0);
         h.actor.release_acked_send_budget();
-        assert_eq!(conn_budget.used(), base_conn + 200);
-        assert_eq!(stream_budget.used(), 200);
+        assert_eq!(conn_flow.conn_budget.used(), base_conn + 200);
+        assert_eq!(stream_shared.budget.used(), 200);
         let _ = h.actor.reliability.on_ack_received(7, 1, &[1], t0);
         h.actor.release_acked_send_budget();
-        assert_eq!(conn_budget.used(), base_conn);
-        assert_eq!(stream_budget.used(), 0);
+        assert_eq!(conn_flow.conn_budget.used(), base_conn);
+        assert_eq!(stream_shared.budget.used(), 0);
         assert_eq!(h.actor.send_buffered_bytes, 0);
         let _ = h.actor.reliability.on_ack_received(7, 2, &[1, 2], t0);
         h.actor.release_acked_send_budget();
-        assert_eq!(conn_budget.used(), base_conn);
-        assert_eq!(stream_budget.used(), 0);
+        assert_eq!(conn_flow.conn_budget.used(), base_conn);
+        assert_eq!(stream_shared.budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn actor_orphan_budget_releases_on_late_ack() {
+        let mut h = make_actor(EndpointConfig::default()).await;
+        let s = h.actor.add_stream(9);
+        h.actor.conn_flow.conn_budget.try_reserve(50).unwrap();
+        h.actor.streams[&9].shared.try_reserve_stream(50).unwrap();
+        h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+            stream_id: 9,
+            data: Bytes::from(vec![b'z'; 50]),
+        });
+        let st = h.actor.streams.get_mut(&9).unwrap();
+        st.fin_sent = true;
+        st.recv_stopped = true;
+        drop(s);
+        h.actor.retire_if_done(9);
+        assert!(h.actor.orphan_budgets.contains_key(&9));
+        let t0 = Instant::now();
+        h.actor.reliability.on_packet_sent(
+            10,
+            t0,
+            vec![Frame::Stream { stream_id: 9, offset: 0, data: Bytes::from(vec![b'z'; 50]) }],
+        );
+        let _ = h.actor.reliability.on_ack_received(7, 10, &[10], t0);
+        h.actor.release_acked_send_budget();
+        assert!(!h.actor.orphan_budgets.contains_key(&9));
+        assert_eq!(h.actor.conn_flow.conn_budget.used(), 0);
+        assert_eq!(h.actor.send_buffered_bytes, 0);
     }
 
     #[tokio::test]
@@ -5037,28 +5003,28 @@ mod tests {
         let mut h = make_actor(EndpointConfig::default()).await;
         let _s1 = h.actor.add_stream(1);
         let _s2 = h.actor.add_stream(2);
-        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), SEND_CONN_FLOOR);
+        assert_eq!(h.actor.streams[&1].shared.budget.limit(), SEND_CONN_FLOOR);
 
-        h.actor.send_budget_conn.try_reserve(10).unwrap();
-        h.actor.send_budgets[&1].stream_budget.try_reserve(10).unwrap();
+        h.actor.conn_flow.conn_budget.try_reserve(10).unwrap();
+        h.actor.streams[&1].shared.try_reserve_stream(10).unwrap();
         h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
             stream_id: 1,
             data: Bytes::from(vec![b'x'; 10]),
         });
         h.actor.maybe_sync_budget_activity();
-        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 2 * 1024 * 1024);
+        assert_eq!(h.actor.streams[&1].shared.budget.limit(), 2 * 1024 * 1024);
 
-        h.actor.send_budget_conn.try_reserve(10).unwrap();
-        h.actor.send_budgets[&2].stream_budget.try_reserve(10).unwrap();
+        h.actor.conn_flow.conn_budget.try_reserve(10).unwrap();
+        h.actor.streams[&2].shared.try_reserve_stream(10).unwrap();
         h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
             stream_id: 2,
             data: Bytes::from(vec![b'y'; 10]),
         });
-        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 1024 * 1024);
-        assert_eq!(h.actor.send_budgets[&2].stream_budget.limit(), 1024 * 1024);
+        assert_eq!(h.actor.streams[&1].shared.budget.limit(), 1024 * 1024);
+        assert_eq!(h.actor.streams[&2].shared.budget.limit(), 1024 * 1024);
 
         h.actor.handle_stop_sending(2);
-        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 2 * 1024 * 1024);
+        assert_eq!(h.actor.streams[&1].shared.budget.limit(), 2 * 1024 * 1024);
     }
 
     #[tokio::test]
@@ -5068,23 +5034,23 @@ mod tests {
         let mut h = make_actor(config).await;
         let _s1 = h.actor.add_stream(1);
         let _s2 = h.actor.add_stream(2);
-        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), SEND_CONN_FLOOR);
-        h.actor.send_budget_conn.try_reserve(10).unwrap();
-        h.actor.send_budgets[&1].stream_budget.try_reserve(10).unwrap();
+        assert_eq!(h.actor.streams[&1].shared.budget.limit(), SEND_CONN_FLOOR);
+        h.actor.conn_flow.conn_budget.try_reserve(10).unwrap();
+        h.actor.streams[&1].shared.try_reserve_stream(10).unwrap();
         h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
             stream_id: 1,
             data: Bytes::from(vec![b'x'; 10]),
         });
         h.actor.maybe_sync_budget_activity();
-        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 128 * 1024);
-        h.actor.send_budget_conn.try_reserve(10).unwrap();
-        h.actor.send_budgets[&2].stream_budget.try_reserve(10).unwrap();
+        assert_eq!(h.actor.streams[&1].shared.budget.limit(), 128 * 1024);
+        h.actor.conn_flow.conn_budget.try_reserve(10).unwrap();
+        h.actor.streams[&2].shared.try_reserve_stream(10).unwrap();
         h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
             stream_id: 2,
             data: Bytes::from(vec![b'y'; 10]),
         });
-        assert_eq!(h.actor.send_budgets[&1].stream_budget.limit(), 64 * 1024);
-        assert_eq!(h.actor.send_budgets[&2].stream_budget.limit(), 64 * 1024);
+        assert_eq!(h.actor.streams[&1].shared.budget.limit(), 64 * 1024);
+        assert_eq!(h.actor.streams[&2].shared.budget.limit(), 64 * 1024);
     }
 
     #[test]

@@ -193,7 +193,8 @@ enum PtoMode {
 pub struct ReliabilityState {
     next_pn: u64,
     pub inflight_packets: BTreeMap<u64, (Instant, Vec<Frame>)>,
-    pending_acks: Vec<u64>,
+    pending_mask: u128,
+    pending_overflow: Vec<u64>,
     recent_mask: u128,
     largest_received_pn: u64,
     largest_acked_pn: u64,
@@ -251,11 +252,13 @@ impl ReliabilityState {
     pub fn can_send(&self) -> bool {
         self.inflight_packets.len() < self.cwnd
     }
+    #[inline]
     pub fn has_pending_acks(&self) -> bool {
-        !self.pending_acks.is_empty()
+        self.pending_mask != 0 || !self.pending_overflow.is_empty()
     }
+    #[inline]
     pub fn pending_ack_count(&self) -> usize {
-        self.pending_acks.len()
+        self.pending_mask.count_ones() as usize + self.pending_overflow.len()
     }
     pub fn srtt(&self) -> Option<Duration> {
         self.srtt
@@ -288,6 +291,28 @@ impl ReliabilityState {
         out.append(&mut self.acked_stream_data);
     }
 
+    #[cold]
+    fn spill_pending_mask(&mut self, shift: u64) {
+        if shift >= 128 {
+            let mut m = self.pending_mask;
+            while m != 0 {
+                let d = m.trailing_zeros() as u64;
+                m &= m - 1;
+                insert_sorted(&mut self.pending_overflow, self.largest_received_pn - d);
+            }
+            self.pending_mask = 0;
+        } else {
+            let base = 128 - shift;
+            let mut evict = self.pending_mask >> base;
+            while evict != 0 {
+                let d = base + evict.trailing_zeros() as u64;
+                evict &= evict - 1;
+                insert_sorted(&mut self.pending_overflow, self.largest_received_pn - d);
+            }
+            self.pending_mask <<= shift;
+        }
+    }
+
     /// Records receipt of an ack-eliciting packet number and returns `true` if a gap or reordering was detected.
     #[inline]
     pub fn on_ack_eliciting_received(&mut self, pn: u64) -> bool {
@@ -296,17 +321,29 @@ impl ReliabilityState {
         if self.recent_mask == 0 {
             self.largest_received_pn = pn;
             self.recent_mask = 1;
+            self.pending_mask = 1;
         } else if pn > self.largest_received_pn {
             let shift = pn - self.largest_received_pn;
+            if self.pending_mask != 0 {
+                if shift < 128 && (self.pending_mask >> (128 - shift)) == 0 {
+                    self.pending_mask <<= shift;
+                } else {
+                    self.spill_pending_mask(shift);
+                }
+            }
+            self.pending_mask |= 1;
             self.recent_mask = if shift >= 128 { 1 } else { (self.recent_mask << shift) | 1 };
             self.largest_received_pn = pn;
         } else {
             let diff = self.largest_received_pn - pn;
             if diff < 128 {
-                self.recent_mask |= 1u128 << diff;
+                let bit = 1u128 << diff;
+                self.recent_mask |= bit;
+                self.pending_mask |= bit;
+            } else {
+                insert_sorted(&mut self.pending_overflow, pn);
             }
         }
-        insert_sorted(&mut self.pending_acks, pn);
         ooo
     }
 
@@ -341,10 +378,12 @@ impl ReliabilityState {
         out: &mut Vec<u64>,
     ) -> Option<u64> {
         out.clear();
-        if max_pns == 0 || self.pending_acks.is_empty() {
+        let pending = self.pending_ack_count();
+        if max_pns == 0 || pending == 0 {
             return None;
         }
-        out.resize(max_pns.min(MAX_ACK_PNS_PER_FRAME), 0);
+        let need = if redundant { pending.max(16) } else { pending };
+        out.resize(max_pns.min(MAX_ACK_PNS_PER_FRAME).min(need), 0);
         let (largest, count) = self.take_ack_pns_slice(max_pns, redundant, out)?;
         out.truncate(count);
         Some(largest)
@@ -356,29 +395,35 @@ impl ReliabilityState {
         redundant: bool,
         out: &mut [u64],
     ) -> Option<(u64, usize)> {
-        if max_pns == 0 || self.pending_acks.is_empty() || out.is_empty() {
+        if max_pns == 0 || !self.has_pending_acks() || out.is_empty() {
             return None;
         }
         let largest = self.largest_received_pn;
-        let mut count = 0;
-        for _ in 0..max_pns.min(self.pending_acks.len()).min(out.len()) {
-            if let Some(pn) = self.pending_acks.pop() {
-                out[count] = pn;
-                count += 1;
-            }
+        let cap = max_pns.min(out.len());
+        let (mut count, mut taken_mask) = (0usize, 0u128);
+        while self.pending_mask != 0 && count < cap {
+            let d = self.pending_mask.trailing_zeros();
+            let bit = 1u128 << d;
+            self.pending_mask ^= bit;
+            taken_mask |= bit;
+            out[count] = largest - d as u64;
+            count += 1;
+        }
+        while count < cap
+            && let Some(pn) = self.pending_overflow.pop()
+        {
+            out[count] = pn;
+            count += 1;
         }
         out[..count].reverse();
-        if redundant && count < max_pns.min(16) && self.pending_acks.is_empty() {
+        if redundant && count < max_pns.min(16) && !self.has_pending_acks() {
             let limit = max_pns.min(16).min(out.len());
-            let mut mask = self.recent_mask;
-            while mask != 0 && count < limit {
-                let d = mask.trailing_zeros() as u64;
-                mask &= mask - 1;
-                let pn = self.largest_received_pn - d;
-                if !out[..count].contains(&pn) {
-                    out[count] = pn;
-                    count += 1;
-                }
+            let mut rem = self.recent_mask & !taken_mask;
+            while rem != 0 && count < limit {
+                let d = rem.trailing_zeros() as u64;
+                rem &= rem - 1;
+                out[count] = largest - d;
+                count += 1;
             }
             out[..count].sort_unstable();
         }
@@ -3560,6 +3605,16 @@ mod tests {
             Some(Frame::Ack { largest_acked: 6, acked_pns: vec![1, 2, 3, 4, 5, 6] })
         );
         assert_eq!(rel.take_ack_frame_with_redundancy(16), None);
+
+        rel.on_ack_eliciting_received(10);
+        rel.on_ack_eliciting_received(135);
+        rel.on_ack_eliciting_received(150);
+        rel.on_ack_eliciting_received(300);
+        rel.on_ack_eliciting_received(120);
+        assert_eq!(
+            rel.take_ack_frame(16),
+            Some(Frame::Ack { largest_acked: 300, acked_pns: vec![10, 120, 135, 150, 300] })
+        );
 
         rel.srtt = Some(Duration::from_millis(100));
         rel.min_rtt = Some(Duration::from_millis(10));

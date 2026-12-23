@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,4 +76,9 @@ pub(crate) fn pool_split(config: &EndpointConfig) -> (usize, usize) {
         config.global_buffer_bytes.saturating_mul(config.send_budget_ratio as usize) / 100;
     let recv_pool = config.global_buffer_bytes.saturating_sub(send_pool);
     (send_pool, recv_pool)
+}
+
+#[inline]
+pub(crate) fn broken_pipe(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, msg)
 }

@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{self, OwnedPermit, error::TrySendError};
 
-use crate::budget::SEND_STREAM_FLOOR;
+use crate::budget::{SEND_STREAM_FLOOR, broken_pipe};
 
 /// Outgoing commands sent from a [`Stream`] handle to its owning Connection actor.
 #[derive(Debug)]
@@ -24,15 +24,11 @@ const STREAM_WRITE_BLOCK: usize = 256 * 1024;
 const SMALL_WRITE_MAX: usize = 256;
 const SMALL_WRITE_SLAB: usize = 1024;
 
-fn broken_pipe(msg: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, msg)
-}
-
 /// Connection-wide shared flow-control state referenced by [`ConnectionActor`] and [`Stream`]s.
 #[derive(Debug)]
 pub(crate) struct ConnFlowShared {
     pub(crate) conn_budget: ByteBudget,
-    pub(crate) send_activity: SendActivityTracker,
+    pub(crate) active_send_streams: AtomicUsize,
     pub(crate) credits_dirty: AtomicBool,
     pub(crate) dropped_dirty: AtomicBool,
     pub(crate) credit_notify: Notify,
@@ -42,11 +38,16 @@ impl ConnFlowShared {
     pub(crate) fn new(conn_limit: usize) -> Arc<Self> {
         Arc::new(Self {
             conn_budget: ByteBudget::new(conn_limit),
-            send_activity: SendActivityTracker::default(),
+            active_send_streams: AtomicUsize::new(0),
             credits_dirty: AtomicBool::new(false),
             dropped_dirty: AtomicBool::new(false),
             credit_notify: Notify::new(),
         })
+    }
+
+    #[inline]
+    pub(crate) fn active_streams(&self) -> usize {
+        self.active_send_streams.load(Ordering::Acquire)
     }
 }
 
@@ -73,40 +74,17 @@ impl StreamShared {
 
     #[inline]
     pub(crate) fn try_reserve_stream(&self, bytes: usize) -> Result<(), BudgetError> {
-        self.budget.try_reserve_inner(bytes, Some(&self.conn.send_activity))
+        self.budget.try_reserve_with(bytes, Some(&self.conn.active_send_streams))
     }
 
     #[inline]
     pub(crate) fn release_stream(&self, bytes: usize) {
-        self.budget.release_inner(bytes, Some(&self.conn.send_activity));
+        self.budget.release_with(bytes, Some(&self.conn.active_send_streams));
     }
 
     #[inline]
     pub(crate) fn close_stream_budget(&self) {
-        self.budget.close_inner(Some(&self.conn.send_activity));
-    }
-}
-
-/// Tracks how many streams currently hold reserved send budget on a connection.
-#[derive(Debug, Default)]
-pub(crate) struct SendActivityTracker {
-    active_streams: AtomicUsize,
-}
-
-impl SendActivityTracker {
-    #[inline]
-    pub(crate) fn active_streams(&self) -> usize {
-        self.active_streams.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn mark_active(&self) {
-        self.active_streams.fetch_add(1, Ordering::AcqRel);
-    }
-
-    #[inline]
-    fn mark_idle(&self) {
-        self.active_streams.fetch_sub(1, Ordering::AcqRel);
+        self.budget.close_with(Some(&self.conn.active_send_streams));
     }
 }
 
@@ -131,51 +109,33 @@ impl ByteBudget {
         }
     }
 
-    fn mark_active(&self, activity: Option<&SendActivityTracker>) {
-        if !self.active.swap(true, Ordering::AcqRel)
-            && let Some(a) = activity
+    fn set_active(&self, now_active: bool, counter: Option<&AtomicUsize>) {
+        if self.active.swap(now_active, Ordering::AcqRel) != now_active
+            && let Some(c) = counter
         {
-            a.mark_active();
-        }
-    }
-
-    fn mark_idle(&self, activity: Option<&SendActivityTracker>) {
-        if self.active.swap(false, Ordering::AcqRel)
-            && let Some(a) = activity
-        {
-            a.mark_idle();
-        }
-    }
-
-    fn mark_idle_if_unused(&self, activity: Option<&SendActivityTracker>) {
-        loop {
-            if self.used.load(Ordering::Acquire) != 0 {
-                return;
+            if now_active {
+                c.fetch_add(1, Ordering::AcqRel);
+            } else {
+                c.fetch_sub(1, Ordering::AcqRel);
             }
-            self.mark_idle(activity);
-            if self.used.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            self.mark_active(activity);
         }
     }
 
     pub(crate) fn try_reserve(&self, bytes: usize) -> Result<(), BudgetError> {
-        self.try_reserve_inner(bytes, None)
+        self.try_reserve_with(bytes, None)
     }
 
-    fn try_reserve_inner(
+    fn try_reserve_with(
         &self,
         bytes: usize,
-        activity: Option<&SendActivityTracker>,
+        counter: Option<&AtomicUsize>,
     ) -> Result<(), BudgetError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(BudgetError::Closed);
         }
         loop {
             let used = self.used.load(Ordering::Acquire);
-            let limit = self.limit.load(Ordering::Acquire);
-            if used.saturating_add(bytes) > limit {
+            if used.saturating_add(bytes) > self.limit.load(Ordering::Acquire) {
                 return Err(BudgetError::Full);
             }
             if self
@@ -184,10 +144,10 @@ impl ByteBudget {
                 .is_ok()
             {
                 if used == 0 {
-                    self.mark_active(activity);
+                    self.set_active(true, counter);
                 }
                 if self.closed.load(Ordering::Acquire) {
-                    self.release_inner(bytes, activity);
+                    self.release_with(bytes, counter);
                     return Err(BudgetError::Closed);
                 }
                 return Ok(());
@@ -196,21 +156,25 @@ impl ByteBudget {
     }
 
     pub(crate) fn release(&self, bytes: usize) {
-        self.release_inner(bytes, None);
+        self.release_with(bytes, None);
     }
 
-    fn release_inner(&self, bytes: usize, activity: Option<&SendActivityTracker>) {
+    fn release_with(&self, bytes: usize, counter: Option<&AtomicUsize>) {
         if bytes == 0 {
             return;
         }
         let prev = self
             .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                Some(used.saturating_sub(bytes))
-            })
-            .unwrap_or_else(|used| used);
-        if prev.saturating_sub(bytes) == 0 {
-            self.mark_idle_if_unused(activity);
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |u| Some(u.saturating_sub(bytes)))
+            .unwrap_or_else(|u| u);
+        if prev <= bytes {
+            while self.used.load(Ordering::Acquire) == 0 {
+                self.set_active(false, counter);
+                if self.used.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                self.set_active(true, counter);
+            }
         }
         self.notify.notify_waiters();
     }
@@ -223,23 +187,21 @@ impl ByteBudget {
     }
 
     pub(crate) fn close(&self) {
-        self.close_inner(None);
+        self.close_with(None);
     }
 
-    fn close_inner(&self, activity: Option<&SendActivityTracker>) {
+    fn close_with(&self, counter: Option<&AtomicUsize>) {
         self.closed.store(true, Ordering::Release);
-        self.mark_idle(activity);
+        self.set_active(false, counter);
         self.notify.notify_waiters();
     }
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
-
     pub(crate) fn used(&self) -> usize {
         self.used.load(Ordering::Acquire)
     }
-
     pub(crate) fn limit(&self) -> usize {
         self.limit.load(Ordering::Acquire)
     }
@@ -302,11 +264,8 @@ impl StreamRecvBuffer {
         if offset.saturating_add(data.len() as u64) <= self.next_offset {
             return 0;
         }
-        let (adj_offset, adj_data) = if offset < self.next_offset {
-            (self.next_offset, data.slice((self.next_offset - offset) as usize..))
-        } else {
-            (offset, data)
-        };
+        let skip = self.next_offset.saturating_sub(offset) as usize;
+        let (adj_offset, adj_data) = (offset + skip as u64, data.slice(skip..));
         if adj_offset == self.next_offset {
             let start = self.next_offset;
             self.next_offset += adj_data.len() as u64;
@@ -365,7 +324,7 @@ pub(crate) fn stream_send_limit(conn_limit: usize, active_streams: usize) -> usi
 }
 
 fn effective_stream_limit(shared: &StreamShared) -> usize {
-    let active = shared.conn.send_activity.active_streams();
+    let active = shared.conn.active_streams();
     let active = if shared.budget.used() == 0 && !shared.budget.is_closed() {
         active + 1
     } else {
@@ -430,7 +389,6 @@ pub struct Stream {
     write_tx: mpsc::Sender<StreamWriteCmd>,
     reserve_fut: Option<ReserveFut>,
     budget_fut: Option<BudgetFut>,
-    budget_acquired: bool,
     budgeted_len: usize,
     write_slab: BytesMut,
     write_block_size: usize,
@@ -489,7 +447,6 @@ impl Stream {
             write_tx,
             reserve_fut: None,
             budget_fut: None,
-            budget_acquired: false,
             budgeted_len: 0,
             write_slab: BytesMut::new(),
             write_block_size: STREAM_WRITE_BLOCK,
@@ -589,40 +546,30 @@ impl AsyncWrite for Stream {
             return Poll::Ready(Ok(0));
         }
         loop {
-            if !self.budget_acquired {
+            if self.budgeted_len == 0 {
                 let chunk_len = self.next_write_len(buf.len());
-                let bytes = chunk_len as u32;
-                match try_acquire_budgets(&self.shared, bytes) {
-                    Ok(()) => {
-                        self.budget_acquired = true;
-                        self.budgeted_len = chunk_len;
-                    },
+                match try_acquire_budgets(&self.shared, chunk_len as u32) {
+                    Ok(()) => self.budgeted_len = chunk_len,
                     Err(BudgetError::Closed) => {
                         return Poll::Ready(Err(broken_pipe("stream or connection closed")));
                     },
                     Err(BudgetError::Full) => {
-                        if self.budget_fut.is_none() {
-                            self.budget_fut =
-                                Some(Box::pin(wait_for_budget(self.shared.clone(), chunk_len)));
-                        }
-                        let res = std::task::ready!(
-                            self.budget_fut.as_mut().expect("fut").as_mut().poll(cx)
-                        );
+                        let this = self.as_mut().get_mut();
+                        let shared = &this.shared;
+                        let fut = this.budget_fut.get_or_insert_with(|| {
+                            Box::pin(wait_for_budget(shared.clone(), chunk_len))
+                        });
+                        let res = std::task::ready!(fut.as_mut().poll(cx));
                         self.budget_fut = None;
-                        match res {
-                            Ok(()) => continue,
-                            Err(()) => {
-                                return Poll::Ready(Err(broken_pipe(
-                                    "stream or connection closed",
-                                )));
-                            },
+                        if res.is_err() {
+                            return Poll::Ready(Err(broken_pipe("stream or connection closed")));
                         }
+                        continue;
                     },
                 }
             }
-            let chunk_len = self.budgeted_len;
-            let stream_id = self.stream_id;
-            let res = self.poll_send_cmd(cx, |slab| {
+            let (chunk_len, stream_id) = (self.budgeted_len, self.stream_id);
+            let res = std::task::ready!(self.poll_send_cmd(cx, |slab| {
                 let data = if chunk_len <= SMALL_WRITE_MAX {
                     if slab.capacity() < chunk_len {
                         *slab = BytesMut::with_capacity(SMALL_WRITE_SLAB);
@@ -633,15 +580,9 @@ impl AsyncWrite for Stream {
                     Bytes::copy_from_slice(&buf[..chunk_len])
                 };
                 StreamWriteCmd::Data { stream_id, data }
-            });
-            match res {
-                Poll::Ready(res) => {
-                    self.budget_acquired = false;
-                    self.budgeted_len = 0;
-                    return Poll::Ready(res.map(|()| chunk_len));
-                },
-                Poll::Pending => return Poll::Pending,
-            }
+            }));
+            self.budgeted_len = 0;
+            return Poll::Ready(res.map(|()| chunk_len));
         }
     }
 

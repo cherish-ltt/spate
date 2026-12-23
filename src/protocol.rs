@@ -102,6 +102,25 @@ pub struct Packet {
 }
 
 impl Frame {
+    #[inline]
+    pub(crate) fn put_control_wire(&self, out: &mut [u8]) -> usize {
+        let (ty, a, b) = match *self {
+            Self::MaxStreamData { stream_id, max_offset } => {
+                (FRAME_TYPE_MAX_STREAM_DATA, stream_id, Some(max_offset))
+            },
+            Self::MaxData { max_offset } => (FRAME_TYPE_MAX_DATA, max_offset, None),
+            Self::StopSending { stream_id } => (FRAME_TYPE_STOP_SENDING, stream_id, None),
+            Self::WindowProbe { stream_id } => (FRAME_TYPE_WINDOW_PROBE, stream_id, None),
+            _ => return 0,
+        };
+        out[0] = ty;
+        out[1..9].copy_from_slice(&a.to_be_bytes());
+        b.map_or(9, |v| {
+            out[9..17].copy_from_slice(&v.to_be_bytes());
+            17
+        })
+    }
+
     /// Returns the serialized byte length of this frame.
     pub fn encoded_len(&self) -> usize {
         match self {
@@ -179,23 +198,10 @@ impl Packet {
                     buf.put_u16(len);
                     buf.put_slice(reason);
                 },
-                Frame::MaxStreamData { stream_id, max_offset } => {
-                    buf.put_u8(FRAME_TYPE_MAX_STREAM_DATA);
-                    buf.put_u64(*stream_id);
-                    buf.put_u64(*max_offset);
-                },
-                Frame::MaxData { max_offset: v } => {
-                    buf.put_u8(FRAME_TYPE_MAX_DATA);
-                    buf.put_u64(*v);
-                },
-                Frame::StopSending { stream_id: v } | Frame::WindowProbe { stream_id: v } => {
-                    let ty = if matches!(frame, Frame::StopSending { .. }) {
-                        FRAME_TYPE_STOP_SENDING
-                    } else {
-                        FRAME_TYPE_WINDOW_PROBE
-                    };
-                    buf.put_u8(ty);
-                    buf.put_u64(*v);
+                other => {
+                    let mut tmp = [0u8; 17];
+                    let n = other.put_control_wire(&mut tmp);
+                    buf.put_slice(&tmp[..n]);
                 },
             }
         }
@@ -204,7 +210,7 @@ impl Packet {
 
     /// Zero-copy decodes a packet from an owned `Bytes` buffer.
     pub fn decode_bytes(mut buf: Bytes) -> Result<Self, ProtocolError> {
-        Self::validate_bytes(&buf)?;
+        Self::validate_scan(&buf)?;
         let (cid, pn) = (buf.get_u64(), buf.get_u64());
         let mut frames = Vec::new();
         while buf.has_remaining() {
@@ -264,12 +270,6 @@ impl Packet {
         Ok(ack_only)
     }
 
-    /// Validates wire framing bounds without heap allocation.
-    #[inline]
-    pub(crate) fn validate_bytes(buf: &[u8]) -> Result<(), ProtocolError> {
-        Self::validate_scan(buf).map(|_| ())
-    }
-
     /// Decodes a packet from a byte slice without panicking on malformed input.
     pub fn decode(buf: &[u8]) -> Result<Self, ProtocolError> {
         Self::decode_bytes(Bytes::copy_from_slice(buf))
@@ -279,6 +279,12 @@ impl Packet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Packet {
+        pub(crate) fn validate_bytes(buf: &[u8]) -> Result<(), ProtocolError> {
+            Self::validate_scan(buf).map(|_| ())
+        }
+    }
 
     #[test]
     fn roundtrip_mixed_frames_and_wire_layout() {

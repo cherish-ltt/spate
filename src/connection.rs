@@ -1335,14 +1335,14 @@ impl ConnectionActor {
     }
 
     async fn flush_control_frames(&mut self, now: Instant) {
-        let budget = 19 + self.pmtu.chunk_size.max(1);
+        let budget = (19 + self.pmtu.chunk_size.max(1)).min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN);
         let mut frames = self.reliability.frame_vec();
         let mut used = 0usize;
         while let Some(frame) = self.pop_pending_control_frame() {
             let len = frame.encoded_len();
             if !frames.is_empty() && used + len > budget {
                 let batch = std::mem::replace(&mut frames, self.reliability.frame_vec());
-                self.emit_packet(batch, now).await;
+                self.emit_control_batch(batch, now).await;
                 used = 0;
             }
             used += len;
@@ -1351,8 +1351,25 @@ impl ConnectionActor {
         if frames.is_empty() {
             self.reliability.recycle_frame_vec(frames);
         } else {
-            self.emit_packet(frames, now).await;
+            self.emit_control_batch(frames, now).await;
         }
+    }
+
+    async fn emit_control_batch(&mut self, frames: Vec<Frame>, now: Instant) {
+        if self.config.outbound_filter.is_some() {
+            self.emit_packet(frames, now).await;
+            return;
+        }
+        let pn = self.reliability.alloc_pn();
+        let mut wire = [0u8; MAX_DATAGRAM_SIZE];
+        wire[..8].copy_from_slice(&self.cid.to_be_bytes());
+        wire[8..16].copy_from_slice(&pn.to_be_bytes());
+        let mut pos = 16usize;
+        for ctrl in &frames {
+            pos += put_control_wire(&mut wire[pos..], ctrl);
+        }
+        self.send_slice_wire(&wire[..pos], now, true).await;
+        self.reliability.on_packet_sent(pn, now, frames);
     }
 
     fn process_stream_credits(&mut self) {
@@ -1795,10 +1812,13 @@ impl ConnectionActor {
                     return;
                 }
             }
+            while let Ok(cmd) = self.cmd_rx.try_recv() {
+                if self.handle_cmd(cmd).await {
+                    return;
+                }
+            }
             self.drain_write_cmds();
             if self.process_stream_signals() {
-                let now = Instant::now();
-                self.flush_control_if_needed(now).await;
                 self.sync_flow_metrics();
             }
             if !self.ready_send_streams.is_empty() && self.can_send_more() {
@@ -1876,7 +1896,17 @@ impl ConnectionActor {
                 }
                 maybe_cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else { break; };
+                    let mut opened = usize::from(matches!(cmd, ConnCmd::OpenStream { .. }));
                     if self.handle_cmd(cmd).await { break; }
+                    while let Ok(next_cmd) = self.cmd_rx.try_recv() {
+                        opened += usize::from(matches!(next_cmd, ConnCmd::OpenStream { .. }));
+                        if self.handle_cmd(next_cmd).await {
+                            return;
+                        }
+                    }
+                    if opened >= 2 {
+                        tokio::task::yield_now().await;
+                    }
                 }
                 _ = &mut ack_timer, if ack_timer_armed => {
                     self.flush_pending_acks(Instant::now()).await;
@@ -2696,15 +2726,16 @@ impl ConnectionActor {
         out: &mut [u8],
         inflight: &mut Vec<Frame>,
     ) -> usize {
+        let cap_bytes = avail.min(out.len());
         let mut tlen = 0usize;
-        if avail >= 19 {
+        if cap_bytes >= 19 {
             let mut pns = [0u64; MAX_ACK_PNS_PER_FRAME];
-            let cap = ((avail - 11) / 8).min(MAX_ACK_PNS_PER_FRAME);
+            let cap = ((cap_bytes - 11) / 8).min(MAX_ACK_PNS_PER_FRAME);
             if let Some((lg, cnt)) = self.reliability.take_ack_pns_slice(cap, true, &mut pns) {
                 tlen += put_ack_wire(&mut out[tlen..], lg, &pns[..cnt]);
             }
         }
-        if avail.saturating_sub(tlen) >= 17
+        while cap_bytes.saturating_sub(tlen) >= 17
             && let Some(ctrl) = self.pop_pending_control_frame()
         {
             tlen += put_control_wire(&mut out[tlen..], &ctrl);
@@ -2729,7 +2760,7 @@ impl ConnectionActor {
             stream_wire_header(PacketHeader { cid: self.cid, pn }, sid, off, data.len() as u16);
         let avail = max_udp.saturating_sub(35 + data.len());
         let mut inflight = self.reliability.frame_vec();
-        let mut trailer = [0u8; 1060];
+        let mut trailer = [0u8; 2048];
         let tlen = self.build_stream_trailer(avail, &mut trailer, &mut inflight);
         let iov = [IoSlice::new(&hdr), IoSlice::new(&data), IoSlice::new(&trailer[..tlen])];
         let slice = if tlen == 0 { &iov[..2] } else { &iov[..] };
@@ -2967,19 +2998,34 @@ impl ConnectionActor {
             let sr = SockRef::from(socket);
             if is_conn { sr.send_vectored(iov) } else { sr.send_to_vectored(iov, peer_sa) }
         };
-        let ok = socket.try_io(Interest::WRITABLE, send_op).is_ok()
-            || socket.async_io(Interest::WRITABLE, send_op).await.is_ok();
+        let ok = match socket.try_io(Interest::WRITABLE, send_op) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                socket.async_io(Interest::WRITABLE, send_op).await.is_ok()
+            },
+            Err(_) => false,
+        };
         if ok {
             self.record_wire_sent(wire_len, now, refresh_activity);
         }
     }
 
     async fn send_slice_wire(&mut self, wire: &[u8], now: Instant, refresh_activity: bool) {
-        let ok = if self.is_connected {
-            self.socket.try_send(wire).is_ok() || self.socket.send(wire).await.is_ok()
+        let try_res = if self.is_connected {
+            self.socket.try_send(wire)
         } else {
-            self.socket.try_send_to(wire, self.peer_addr).is_ok()
-                || self.socket.send_to(wire, self.peer_addr).await.is_ok()
+            self.socket.try_send_to(wire, self.peer_addr)
+        };
+        let ok = match try_res {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if self.is_connected {
+                    self.socket.send(wire).await.is_ok()
+                } else {
+                    self.socket.send_to(wire, self.peer_addr).await.is_ok()
+                }
+            },
+            Err(_) => false,
         };
         if ok {
             self.record_wire_sent(wire.len(), now, refresh_activity);
@@ -2988,12 +3034,21 @@ impl ConnectionActor {
 
     async fn send_buf_wire(&mut self, now: Instant, refresh_activity: bool) {
         let len = self.send_buf.len();
-        let ok = if self.is_connected {
-            self.socket.try_send(&self.send_buf).is_ok()
-                || self.socket.send(&self.send_buf).await.is_ok()
+        let try_res = if self.is_connected {
+            self.socket.try_send(&self.send_buf)
         } else {
-            self.socket.try_send_to(&self.send_buf, self.peer_addr).is_ok()
-                || self.socket.send_to(&self.send_buf, self.peer_addr).await.is_ok()
+            self.socket.try_send_to(&self.send_buf, self.peer_addr)
+        };
+        let ok = match try_res {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if self.is_connected {
+                    self.socket.send(&self.send_buf).await.is_ok()
+                } else {
+                    self.socket.send_to(&self.send_buf, self.peer_addr).await.is_ok()
+                }
+            },
+            Err(_) => false,
         };
         if ok {
             self.record_wire_sent(len, now, refresh_activity);

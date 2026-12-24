@@ -2743,49 +2743,22 @@ impl ConnectionActor {
         }
     }
 
-    async fn flush_tx_batch(&mut self, queued: &mut Vec<PendingTx>, now: Instant) {
-        if queued.is_empty() {
-            return;
-        }
-        let mut send_indices = [0usize; UDP_TX_BATCH_MAX];
-        let mut send_count = 0usize;
-        if self.config.outbound_filter.is_some() {
-            for (i, p) in queued.iter().enumerate() {
-                let frame = Frame::Stream {
-                    stream_id: p.stream_id,
-                    offset: p.offset,
-                    data: p.data.clone(),
-                };
-                if self.filter_allows_pkt(p.pn, std::slice::from_ref(&frame), &[]) {
-                    send_indices[send_count] = i;
-                    send_count += 1;
-                }
-            }
-        } else {
-            for (i, slot) in send_indices[..queued.len()].iter_mut().enumerate() {
-                *slot = i;
-            }
-            send_count = queued.len();
-        }
+    async fn send_batch_wire(&self, items: &[BatchSendItem<'_>]) -> (u64, u64) {
         let mut idx = 0usize;
+        let total = items.len();
         let (mut pkts_sent, mut bytes_sent) = (0u64, 0u64);
-        let mut items = [BatchSendItem { header: [0u8; 35], payload: &[] }; UDP_TX_BATCH_MAX];
-        while idx < send_count {
-            let n_rem = (send_count - idx).min(UDP_TX_BATCH_MAX);
-            for (slot, &qi) in items[..n_rem].iter_mut().zip(&send_indices[idx..idx + n_rem]) {
-                let p = &queued[qi];
-                *slot = BatchSendItem { header: p.header, payload: &p.data };
-            }
+        while idx < total {
+            let n_rem = (total - idx).min(UDP_TX_BATCH_MAX);
             match try_send_batch(
                 &self.socket,
                 &self.peer_sockaddr,
                 self.is_connected,
-                &items[..n_rem],
+                &items[idx..idx + n_rem],
             ) {
                 Ok(n) if n > 0 => {
-                    for &qi in &send_indices[idx..idx + n] {
+                    for item in &items[idx..idx + n] {
                         pkts_sent += 1;
-                        bytes_sent += (35 + queued[qi].data.len()) as u64;
+                        bytes_sent += (35 + item.payload.len()) as u64;
                     }
                     idx += n;
                 },
@@ -2798,6 +2771,38 @@ impl ConnectionActor {
                 Err(_) => break,
             }
         }
+        (pkts_sent, bytes_sent)
+    }
+
+    async fn flush_tx_batch(&mut self, queued: &mut Vec<PendingTx>, now: Instant) {
+        if queued.is_empty() {
+            return;
+        }
+        let mut items = [BatchSendItem { header: [0u8; 35], payload: &[] }; UDP_TX_BATCH_MAX];
+        let mut send_count = 0usize;
+        if self.config.outbound_filter.is_some() {
+            let mut allowed = [false; UDP_TX_BATCH_MAX];
+            for (i, p) in queued.iter().enumerate() {
+                let frame = Frame::Stream {
+                    stream_id: p.stream_id,
+                    offset: p.offset,
+                    data: p.data.clone(),
+                };
+                allowed[i] = self.filter_allows_pkt(p.pn, std::slice::from_ref(&frame), &[]);
+            }
+            for (i, p) in queued.iter().enumerate() {
+                if allowed[i] {
+                    items[send_count] = BatchSendItem { header: p.header, payload: &p.data };
+                    send_count += 1;
+                }
+            }
+        } else {
+            for (slot, p) in items[..queued.len()].iter_mut().zip(queued.iter()) {
+                *slot = BatchSendItem { header: p.header, payload: &p.data };
+            }
+            send_count = queued.len();
+        }
+        let (pkts_sent, bytes_sent) = self.send_batch_wire(&items[..send_count]).await;
         if pkts_sent > 0 {
             self.last_activity = now;
             self.metrics.pkts_sent.fetch_add(pkts_sent, Ordering::Relaxed);
@@ -3127,52 +3132,22 @@ impl ConnectionActor {
         if batch.is_empty() {
             return;
         }
-        let mut idx = 0usize;
-        let total = batch.len();
-        let (mut pkts_sent, mut bytes_sent) = (0u64, 0u64);
         let mut items = [BatchSendItem { header: [0u8; 35], payload: &[] }; UDP_TX_BATCH_MAX];
-        let srtt = self.reliability.srtt();
-        let cwnd = self.reliability.cwnd_bytes();
-        while idx < total {
-            let n_rem = (total - idx).min(UDP_TX_BATCH_MAX);
-            for (slot, pkt) in items[..n_rem].iter_mut().zip(&batch[idx..idx + n_rem]) {
-                if let [Frame::Stream { stream_id, offset, data }] = pkt.frames.as_slice() {
-                    *slot = BatchSendItem {
-                        header: stream_wire_header(
-                            pkt.header,
-                            *stream_id,
-                            *offset,
-                            data.len() as u16,
-                        ),
-                        payload: data,
-                    };
-                }
-            }
-            match try_send_batch(
-                &self.socket,
-                &self.peer_sockaddr,
-                self.is_connected,
-                &items[..n_rem],
-            ) {
-                Ok(n) if n > 0 => {
-                    for item in &items[..n] {
-                        let wire_len = 35 + item.payload.len();
-                        self.pacer.on_sent(now, wire_len, srtt, cwnd);
-                        pkts_sent += 1;
-                        bytes_sent += wire_len as u64;
-                    }
-                    idx += n;
-                },
-                Ok(_) => break,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if self.socket.writable().await.is_err() {
-                        break;
-                    }
-                },
-                Err(_) => break,
+        let mut count = 0usize;
+        for pkt in batch.iter() {
+            if let [Frame::Stream { stream_id, offset, data }] = pkt.frames.as_slice() {
+                items[count] = BatchSendItem {
+                    header: stream_wire_header(pkt.header, *stream_id, *offset, data.len() as u16),
+                    payload: data,
+                };
+                count += 1;
             }
         }
+        let (pkts_sent, bytes_sent) = self.send_batch_wire(&items[..count]).await;
         if pkts_sent > 0 {
+            let srtt = self.reliability.srtt();
+            let cwnd = self.reliability.cwnd_bytes();
+            self.pacer.on_sent(now, bytes_sent as usize, srtt, cwnd);
             self.metrics.pkts_sent.fetch_add(pkts_sent, Ordering::Relaxed);
             self.metrics.bytes_sent.fetch_add(bytes_sent, Ordering::Relaxed);
         }

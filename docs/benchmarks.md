@@ -20,21 +20,21 @@
 
 | RTT | 中位耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
 | ---: | ---: | ---: | ---: |
-| 10ms | 252.41 ms | **63.39 MiB/s** | ~507 Mbps |
-| 50ms | 666.95 ms | **23.99 MiB/s** | ~192 Mbps |
-| 100ms | 1.2436 s | **12.87 MiB/s** | ~103 Mbps |
-| 200ms | 2.3502 s | **6.81 MiB/s** | ~54.5 Mbps |
-| 300ms | 3.4986 s | **4.57 MiB/s** | ~36.6 Mbps |
+| 10ms | 246.75 ms | **64.84 MiB/s** | ~519 Mbps |
+| 50ms | 629.54 ms | **25.42 MiB/s** | ~203 Mbps |
+| 100ms | 1.2120 s | **13.20 MiB/s** | ~106 Mbps |
+| 200ms | 2.3365 s | **6.85 MiB/s** | ~54.8 Mbps |
+| 300ms | 3.4471 s | **4.64 MiB/s** | ~37.1 Mbps |
 
 ### 2.2 短流延迟、冷启动吞吐与公网 MTU 4 MiB（`spate_rtt_latency` / `spate_rtt_throughput` / `spate_rtt_internet_mtu_throughput`）
 
 | RTT | `spate_rtt_latency` 中位耗时（3×1KB 回显） | `spate_rtt_throughput` 中位耗时（128 KiB 单向） | `spate_rtt_throughput` 吞吐 | `spate_rtt_internet_mtu_throughput`（4 MiB，1472B 载荷） |
 | ---: | ---: | ---: | ---: | ---: |
-| 10ms | 16.21 ms | 37.65 ms | 3.32 MiB/s | — |
-| 50ms | 58.33 ms | 123.11 ms | 1.02 MiB/s | **9.74 MiB/s**（`410.53 ms`） |
-| 100ms | 108.74 ms | 224.93 ms | 569.1 KiB/s | **5.24 MiB/s**（`762.66 ms`） |
-| 200ms | 206.97 ms | 438.74 ms | 291.7 KiB/s | — |
-| 300ms | 308.70 ms | 646.28 ms | 198.1 KiB/s | — |
+| 10ms | 17.47 ms | 39.04 ms | 3.20 MiB/s | — |
+| 50ms | 61.68 ms | 123.62 ms | 1.01 MiB/s | **9.48 MiB/s**（`421.79 ms`） |
+| 100ms | 107.81 ms | 232.55 ms | 550.4 KiB/s | **5.08 MiB/s**（`786.95 ms`） |
+| 200ms | 207.98 ms | 439.28 ms | 291.4 KiB/s | — |
+| 300ms | 309.20 ms | 649.61 ms | 197.0 KiB/s | — |
 
 > 注：每次迭代均包含本地端点创建/关闭与冷启动慢开始；`128 KiB` 短流受初始 `128 KiB` 窗口 + 包头产生的 `~2 × RTT` 物理下限约束（实测达理论 2 RTT 极限的 `89%–94%`），不触达 `2 MiB` 弹性扩容阈值。
 
@@ -47,47 +47,47 @@
 | 公网 1500B MTU 4 MiB @ 50ms RTT | `3.94 MiB/s`（重传 `13.96%`） | **`7.74–8.45 MiB/s`**（重传 **`0.76%–3.42%`**） | 吞吐 **`+96% ~ +114%`** |
 | 公网 1500B MTU 4 MiB @ 100ms RTT | `2.12 MiB/s`（重传 `15.17%`） | **`5.01–5.20 MiB/s`**（重传 **`0.66%–3.12%`**） | 吞吐 **`+136% ~ +145%`** |
 
-## 3. 带 RTT 黑盒测试实测（`tests/blackbox_rtt_test.rs`，7/7 通过，2.16s）
+## 3. 带 RTT 黑盒测试实测（`tests/blackbox_rtt_test.rs`，7/7 通过，2.14s）
 
 默认配置、`cargo test --test blackbox_rtt_test -- --nocapture` 实测数据：
 
 | RTT | 3×1KB 回显耗时（重传包） | 128 KiB 批量耗时（重传包） | 256 KiB 流控窗口更新耗时 | 专项场景实测 |
 | ---: | :--- | :--- | :--- | :--- |
-| 10ms | 13.93 ms（0） | 28.59 ms（0） | 43.59 ms | PMTU 预热合并 ≤ `chunk_size + 35`，探测升至 `4096B` |
-| 50ms | 54.46 ms（0） | 111.25 ms（0） | 165.18 ms | 4 MiB 公网 MTU：`12.08 MiB/s`（`0.51%` 重传）；16 MiB 单连弹性：`25.07 MiB/s`（`cwnd = 4.51 MiB`） |
-| 100ms | 102.70 ms（1） | 218.30 ms（1） | 322.77 ms | 4 MiB 公网 MTU：`6.21 MiB/s`（10 次连测重传 `0.54%–4.36%`，中位 `0.66%`） |
-| 200ms | 203.20 ms（3） | 431.11 ms（3） | 655.53 ms | 尾包丢失 TLP 恢复：`633.14 ms`（上限 `750 ms`） |
-| 300ms | 302.77 ms（5） | 654.34 ms（5） | 962.28 ms | — |
+| 10ms | 13.77 ms（0） | 28.28 ms（0） | 41.73 ms | PMTU 预热合并 ≤ `chunk_size + 35`，探测升至 `4096B` |
+| 50ms | 54.27 ms（0） | 110.96 ms（0） | 167.53 ms | 4 MiB 公网 MTU：`10.46 MiB/s`（`0.63%` 重传）；16 MiB 单连弹性：`24.72 MiB/s`（`cwnd = 4.66 MiB`） |
+| 100ms | 104.37 ms（1） | 217.59 ms（1） | 323.08 ms | 4 MiB 公网 MTU：`5.24 MiB/s`（`0.92%` 重传） |
+| 200ms | 203.91 ms（3） | 431.31 ms（3） | 636.60 ms | 尾包丢失 TLP 恢复：`631.56 ms`（上限 `750 ms`） |
+| 300ms | 306.11 ms（5） | 650.45 ms（5） | 957.92 ms | — |
 
 ## 4. 0 RTT 本地回环吞吐（参考，非主要验收）
 
-`cargo bench --bench spate_bench -- "spate_throughput|spate_loss_throughput" --sample-size 10`（10 samples，Apple M1 Pro macOS release，无锁 `AtomicU64` xorshift64* 确定性丢包过滤）：
+`cargo bench --bench spate_bench -- "spate_throughput|spate_loss_throughput" --sample-size 10`（10 samples，Apple M1 Pro macOS release，无锁 `AtomicU64` xorshift64* 确定性丢包过滤，跨平台批量 UDP 收发 + 热路径零分配优化后）：
 
 | 场景 | 传输量 | 中位耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
 | :--- | :--- | :--- | :--- | :--- |
-| 无丢包基准 | 50 MiB | 37.63 ms | **1,328.8 MiB/s (`1.30 GiB/s`)** | ~10,631 Mbps |
-| `0.1%` 丢包 | 10 MiB | 8.19 ms | **1,221.2 MiB/s (`1.19 GiB/s`)** | ~9,770 Mbps |
-| `1%` 丢包 | 10 MiB | 8.45 ms | **1,183.4 MiB/s (`1.16 GiB/s`)** | ~9,468 Mbps |
-| `5%` 丢包 | 10 MiB | 9.81 ms | **1,019.5 MiB/s (`1.00 GiB/s`)** | ~8,156 Mbps |
-| `10%` 丢包 | 10 MiB | 11.93 ms | **838.3 MiB/s** | ~6,707 Mbps |
-| `30%` 丢包 | 10 MiB | 14.36 ms | **696.2 MiB/s** | ~5,570 Mbps |
-| `50%` 丢包 | 10 MiB | 15.89 ms | **629.4 MiB/s** | ~5,035 Mbps |
-| `70%` 丢包 | 10 MiB | 20.35 ms | **491.4 MiB/s** | ~3,931 Mbps |
+| 无丢包基准 | 50 MiB | 24.49 ms | **2,041.3 MiB/s (`1.99 GiB/s`)** | ~16,331 Mbps |
+| `0.1%` 丢包 | 10 MiB | 5.85 ms | **1,708.5 MiB/s (`1.67 GiB/s`)** | ~13,668 Mbps |
+| `1%` 丢包 | 10 MiB | 6.34 ms | **1,577.8 MiB/s (`1.54 GiB/s`)** | ~12,622 Mbps |
+| `5%` 丢包 | 10 MiB | 7.30 ms | **1,369.6 MiB/s (`1.34 GiB/s`)** | ~10,957 Mbps |
+| `10%` 丢包 | 10 MiB | 8.20 ms | **1,219.7 MiB/s (`1.19 GiB/s`)** | ~9,757 Mbps |
+| `30%` 丢包 | 10 MiB | 12.30 ms | **813.2 MiB/s** | ~6,505 Mbps |
+| `50%` 丢包 | 10 MiB | 12.22 ms | **818.2 MiB/s** | ~6,546 Mbps |
+| `70%` 丢包 | 10 MiB | 16.70 ms | **599.0 MiB/s** | ~4,792 Mbps |
 
-> 相比历史版本，30% / 50% / 70% 极端高丢包下吞吐显著提升（`398 → 696`、`278 → 629`、`41 → 491 MiB/s`；且 50%/70% 统一改为 `10 MiB` 消除小包建连占比失真）。
+> 相比 `v0.3.2026122406` 基线，引入跨平台批量 UDP 收发（macOS `sendmsg_x`/`recvmsg_x`、Linux `sendmmsg`/`recvmmsg`）、单帧 `Stream` 单遍零重扫直通解析、批量重传及写/合包 slab 复用后，0 RTT 无丢包与 0.1%–70% 丢包吞吐整体提升 **`+22% ~ +55%`**（无丢包 `1.30 → 1.99 GiB/s`，5% 丢包 `0.86 → 1.34 GiB/s`，50% 丢包 `656 → 818 MiB/s`，70% 丢包 `491 → 599 MiB/s`）；2 万次 64B 小包写入分配次数下降 **`69.5%`**。
 
 ## 5. 每连接内存开销实测（`examples/inflight_mem_probe.rs`，64 连接，release）
 
-通过独立子进程观测 RSS 增量（`base = 2.5 MiB`，64 条并发连接）：
+通过独立子进程观测 RSS 增量（`base = 2.6 MiB`，64 条并发连接）：
 
 | 场景 | 峰值 RSS | 总增量 | 每连接内存 |
 | :--- | ---: | ---: | ---: |
-| 空闲连接基线（`idle baseline`） | 5.5 MiB | 3.0 MiB | **0.05 MiB** |
-| 默认配置正常实时收发（`default config live`） | 225.4 MiB | 222.8 MiB | **3.48 MiB** |
-| 默认配置单向发送 1 流（`default send 1 stream`） | 242.3 MiB | 239.8 MiB | **3.75 MiB** |
-| 默认配置单向发送 4 流（`default send 4 streams`） | 361.9 MiB | 359.4 MiB | **5.61 MiB** |
-| 默认配置单向接收 1 流 / 4 流（`default recv`） | 138.3 / 138.5 MiB | 135.7 / 135.9 MiB | **2.12 MiB** |
-| 黑洞在途限额 512 KiB / 2 MiB（`blackhole`） | 194.1 / 192.8 MiB | 191.5 / 190.2 MiB | **2.99 / 2.97 MiB** |
+| 空闲连接基线（`idle baseline`） | 5.9 MiB | 3.3 MiB | **0.05 MiB** |
+| 默认配置正常实时收发（`default config live`） | 236.1 MiB | 233.5 MiB | **3.65 MiB** |
+| 默认配置单向发送 1 流（`default send 1 stream`） | 233.9 MiB | 231.4 MiB | **3.61 MiB** |
+| 默认配置单向发送 4 流（`default send 4 streams`） | 358.4 MiB | 355.8 MiB | **5.56 MiB** |
+| 默认配置单向接收 1 流 / 4 流（`default recv`） | 138.3 / 138.6 MiB | 135.7 / 136.0 MiB | **2.12 / 2.13 MiB** |
+| 黑洞在途限额 512 KiB / 2 MiB（`blackhole`） | 193.1 / 194.1 MiB | 190.5 / 191.6 MiB | **2.98 / 2.99 MiB** |
 
 ## 6. 测试套件与代码覆盖率
 

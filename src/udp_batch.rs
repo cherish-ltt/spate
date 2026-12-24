@@ -226,7 +226,7 @@ mod unix_batch {
     const COMPACT_SLAB_CAP: usize = 256 * 1024;
 
     #[inline]
-    fn copy_compact(slab: &mut BytesMut, src: &[u8]) -> Bytes {
+    pub(crate) fn copy_compact(slab: &mut BytesMut, src: &[u8]) -> Bytes {
         if slab.capacity() < src.len() {
             *slab = BytesMut::with_capacity(COMPACT_SLAB_CAP.max(src.len()));
         }

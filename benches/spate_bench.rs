@@ -112,8 +112,8 @@ fn bench_loss_scenarios(c: &mut Criterion) {
         ("5pct", 0.05, LOSS_TRANSFER_BYTES),
         ("10pct", 0.10, LOSS_TRANSFER_BYTES),
         ("30pct", 0.30, LOSS_TRANSFER_BYTES),
-        ("50pct", 0.50, 5 * 1024 * 1024),
-        ("70pct", 0.70, 1024 * 1024),
+        ("50pct", 0.50, LOSS_TRANSFER_BYTES),
+        ("70pct", 0.70, LOSS_TRANSFER_BYTES),
     ];
 
     let mut group = c.benchmark_group("spate_loss_throughput");

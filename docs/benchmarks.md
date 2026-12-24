@@ -12,8 +12,11 @@ cargo llvm-cov --fail-under-lines 80
 # 运行 Criterion 吞吐基准测试（0%、0.1%、1%、5%、10%、30%、50%、70% 丢包 + 10–700ms RTT 延迟/吞吐组）
 cargo bench --bench spate_bench
 
-# 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发 / 流控 / 带 RTT / 双栈 / 暴力 / 动态预算暴力 / 生命周期 / 空闲超时）
-cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test --test blackbox_flow_control_test --test blackbox_rtt_test --test blackbox_dualstack_test --test blackbox_brutal_test --test blackbox_budget_brutal_test --test blackbox_lifecycle_test --test blackbox_idle_timeout_test
+# 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发 / 流控 / 带 RTT / 双栈 / 暴力 / 动态预算暴力 / 动态弹性扩缩容 / 生命周期 / 空闲超时）
+cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test --test blackbox_flow_control_test --test blackbox_rtt_test --test blackbox_dualstack_test --test blackbox_brutal_test --test blackbox_budget_brutal_test --test blackbox_elastic_budget_test --test blackbox_lifecycle_test --test blackbox_idle_timeout_test
+
+# 单独运行全局动态弹性预算与扩缩容黑盒测试（10 个测试：单连 60% 封顶 / 多连均分 / 50ms & 200ms RTT 扩窗 / 收发折半衰减 / 慢读护栏 / 显式 Some 覆盖 / 多流共享 / 突发新连平滑收缩 / 竞争后防陈旧目标瞬跳）
+cargo test --test blackbox_elastic_budget_test -- --nocapture
 
 # 单独运行带 RTT 黑盒测试（10ms–700ms，含 270ms/540ms，查看实测耗时）
 cargo test --test blackbox_rtt_test -- --nocapture
@@ -607,4 +610,6 @@ Criterion 丢包吞吐实测（当前高负载环境）：`0.1%` 1,281.9 MiB/s�
 | `spate_rtt_internet_mtu_throughput` 50ms（4 MiB） | `9.15 MiB/s`（`437.07 ms`） | **`9.31 MiB/s`**（`429.61 ms`） | `+1.7%`（噪声内） |
 | `spate_rtt_internet_mtu_throughput` 100ms（4 MiB） | `5.05 MiB/s`（`792.25 ms`） | `4.93 MiB/s`（`811.24 ms`） | `-2.3%`（噪声内） |
 | 单客户端 16 MiB @ 50ms RTT（黑盒回归） | 被硬锁死在 `max_inflight/send/recv = 2 MiB` | **`27.07–29.79 MiB/s`**，`cwnd_bytes` 突破至 **`5.9–8.4 MiB`** | 解除 `2 MiB` 锁死 |
+
+- 配套新增 `tests/blackbox_elastic_budget_test.rs`（10 个黑盒回归测试），叠加 `tests/blackbox_rtt_test.rs`（7 个测试）及全量套件共计 **195 passed / 1 ignored**；100ms 公网 MTU 4 MiB 连续 10 次实测重传率稳定在 `0.54%–4.36%`（中位 `0.66%`）。
 

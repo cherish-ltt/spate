@@ -33,8 +33,8 @@ fn small_budget_config() -> EndpointConfig {
         global_buffer_bytes: 128 * 1024,
         send_budget_ratio: 50,
         max_connections: 1,
-        max_send_buffer_bytes: SEND_BUDGET,
-        max_conn_recv_bytes: SEND_BUDGET,
+        max_send_buffer_bytes: Some(SEND_BUDGET),
+        max_conn_recv_bytes: Some(SEND_BUDGET),
         idle_timeout: Some(Duration::from_secs(30)),
         log_migrations: false,
         ..EndpointConfig::default()

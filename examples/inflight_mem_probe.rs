@@ -29,7 +29,7 @@ async fn run_server(inflight: usize, max_cwnd: usize, chunk: usize, mode: &str, 
         EndpointConfig {
             max_chunk_size: chunk,
             initial_cwnd_bytes: cwnd_bytes.min(inflight),
-            max_inflight_bytes: inflight.min(cwnd_bytes),
+            max_inflight_bytes: Some(inflight.min(cwnd_bytes)),
             idle_timeout: None,
             log_migrations: false,
             rto: Duration::from_millis(1000),

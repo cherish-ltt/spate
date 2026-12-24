@@ -543,8 +543,8 @@ async fn lifecycle_blocked_writer_wakes_when_endpoint_closes() {
             global_buffer_bytes: 128 * 1024,
             send_budget_ratio: 50,
             max_connections: 1,
-            max_send_buffer_bytes: 64 * 1024,
-            max_conn_recv_bytes: 64 * 1024,
+            max_send_buffer_bytes: Some(64 * 1024),
+            max_conn_recv_bytes: Some(64 * 1024),
             ..quiet_config(Some(Duration::from_secs(30)))
         };
         let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
@@ -580,8 +580,8 @@ async fn lifecycle_blocked_writer_wakes_when_connection_drops() {
             global_buffer_bytes: 128 * 1024,
             send_budget_ratio: 50,
             max_connections: 1,
-            max_send_buffer_bytes: 64 * 1024,
-            max_conn_recv_bytes: 64 * 1024,
+            max_send_buffer_bytes: Some(64 * 1024),
+            max_conn_recv_bytes: Some(64 * 1024),
             ..quiet_config(Some(Duration::from_secs(30)))
         };
         let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
@@ -618,8 +618,8 @@ async fn lifecycle_blocked_writer_wakes_when_endpoint_drops() {
             global_buffer_bytes: 128 * 1024,
             send_budget_ratio: 50,
             max_connections: 1,
-            max_send_buffer_bytes: 64 * 1024,
-            max_conn_recv_bytes: 64 * 1024,
+            max_send_buffer_bytes: Some(64 * 1024),
+            max_conn_recv_bytes: Some(64 * 1024),
             ..quiet_config(Some(Duration::from_secs(30)))
         };
         let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");

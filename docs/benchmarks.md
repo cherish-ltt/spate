@@ -12,8 +12,11 @@ cargo llvm-cov --fail-under-lines 80
 # 运行 Criterion 吞吐基准测试（0%、0.1%、1%、5%、10%、30%、50%、70% 丢包 + 10–700ms RTT 延迟/吞吐组）
 cargo bench --bench spate_bench
 
-# 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发 / 流控 / 带 RTT / 双栈 / 暴力 / 动态预算暴力 / 生命周期 / 空闲超时）
-cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test --test blackbox_flow_control_test --test blackbox_rtt_test --test blackbox_dualstack_test --test blackbox_brutal_test --test blackbox_budget_brutal_test --test blackbox_lifecycle_test --test blackbox_idle_timeout_test
+# 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发 / 流控 / 带 RTT / 双栈 / 暴力 / 动态预算暴力 / 动态弹性扩缩容 / 生命周期 / 空闲超时）
+cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test --test blackbox_flow_control_test --test blackbox_rtt_test --test blackbox_dualstack_test --test blackbox_brutal_test --test blackbox_budget_brutal_test --test blackbox_elastic_budget_test --test blackbox_lifecycle_test --test blackbox_idle_timeout_test
+
+# 单独运行全局动态弹性预算与扩缩容黑盒测试（10 个测试：单连 60% 封顶 / 多连均分 / 50ms & 200ms RTT 扩窗 / 收发折半衰减 / 慢读护栏 / 显式 Some 覆盖 / 多流共享 / 突发新连平滑收缩 / 竞争后防陈旧目标瞬跳）
+cargo test --test blackbox_elastic_budget_test -- --nocapture
 
 # 单独运行带 RTT 黑盒测试（10ms–700ms，含 270ms/540ms，查看实测耗时）
 cargo test --test blackbox_rtt_test -- --nocapture
@@ -90,9 +93,9 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 
 ## 4. 质量与覆盖率
 
-- 单元测试：66/66 通过（含孤儿流延迟 ACK 预算释放回归单测 `actor_orphan_budget_releases_on_late_ack`）
+- 单元测试：70/70 通过（含弹性预算池比例封顶与 RTT 自适应宽限期、`AutoTuneWindow` 快扩慢缩、自适应 `cwnd` 真实在途利用率护栏及孤儿流延迟 ACK 预算释放单测）
 - 端到端测试 (`tests/e2e_test.rs`)：3/3 通过（含接收窗口溢出重传恢复回归测试 `e2e_recv_window_overflow_retransmits_instead_of_truncating`、30% 丢包 + 双并发流 + 连接迁移 SHA-256 校验及极端丢包完整性校验）
-- 新增黑盒测试：`tests/smoke_test.rs` 2/2、`tests/blackbox_functional_test.rs` 10/10、`tests/blackbox_boundary_test.rs` 12/12、`tests/blackbox_concurrency_test.rs` 6/6、`tests/blackbox_flow_control_test.rs` 12/12、`tests/blackbox_rtt_test.rs` 5/5、`tests/blackbox_dualstack_test.rs` 14/14、`tests/blackbox_brutal_test.rs` 6/6、`tests/blackbox_budget_brutal_test.rs` 5/5、`tests/blackbox_lifecycle_test.rs` 13/13、`tests/blackbox_idle_timeout_test.rs` 4/4，共 **89/89 通过**
+- 新增黑盒测试：`tests/smoke_test.rs` 2/2、`tests/blackbox_functional_test.rs` 10/10、`tests/blackbox_boundary_test.rs` 12/12、`tests/blackbox_concurrency_test.rs` 6/6、`tests/blackbox_flow_control_test.rs` 12/12、`tests/blackbox_rtt_test.rs` 7/7（含 50/100ms 公网 MTU 4 MiB 与 50ms 单客户端弹性突破 16 MiB 回归）、`tests/blackbox_dualstack_test.rs` 14/14、`tests/blackbox_brutal_test.rs` 6/6、`tests/blackbox_budget_brutal_test.rs` 5/5、`tests/blackbox_lifecycle_test.rs` 13/13、`tests/blackbox_idle_timeout_test.rs` 4/4，共 **91/91 通过**
 - 既有高 RTT 回归测试：`tests/repro_wan_high_rtt.rs` **1/1 通过**（150ms RTT）
 - Issue #1 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_stream_quota_leak.rs` **6/6 通过**
 - Issue #2 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_close_reason.rs` **4/4 通过**
@@ -101,9 +104,9 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 - Issue #25 回归测试（已移除 `#[ignore]` 默认运行）：`tests/repro_connection_drop_wakes_blocked_writer.rs` **3/3 通过**
 - 限时阶梯压力测试（`#[ignore]`）：`tests/performance_stress_test.rs` 1/1 通过（100.12s，0 错误，历史实测；本次未重跑）
 - 文档测试 (`doctest`)：3/3 通过
-- 代码行覆盖率：实测 **98.21%**（`5975` 行中未覆盖 `107` 行，区域覆盖率 `97.97%`，函数覆盖率 `98.83%`，`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过）
+- 代码行覆盖率：实测 **98.18%**（`6372` 行中未覆盖 `116` 行，区域覆盖率 `97.94%`，函数覆盖率 `98.91%`，`cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过）
 
-默认 `cargo test --workspace --all-features`：**178 passed, 1 ignored**（66 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 13 lifecycle + 4 idle_timeout + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 2 Issue #23 回归 + 3 Issue #25 回归 + 3 doctest；仅 `performance_stress_test` 1 个 `#[ignore]`）。
+默认 `cargo test --workspace --all-features`：**185 passed, 1 ignored**（70 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 7 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 13 lifecycle + 4 idle_timeout + 3 e2e + 1 既有 150ms RTT 回归 + 6 Issue #1 回归 + 4 Issue #2 回归 + 1 Issue #11 回归 + 2 Issue #23 回归 + 3 Issue #25 回归 + 3 doctest；仅 `performance_stress_test` 1 个 `#[ignore]`）。
 
 ## 5. 黑盒测试与限时阶梯压测（`v0.1.2026122109`，基线 commit `24865e5`）
 
@@ -593,4 +596,20 @@ Criterion 丢包吞吐实测（当前高负载环境）：`0.1%` 1,281.9 MiB/s�
 
 - 同环境全量 `tests/blackbox_rtt_test.rs` 6/6 通过：10/50ms 回显与 128 KiB 批量均 0 重传，100–700ms 重传 `1–7` 包，200ms Tail Loss Probe 恢复 `639.77 ms`（上限 `750 ms`），10–700ms 256 KiB 流控窗口更新全部通过。
 - 宿主机全量验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features`（180 passed / 1 ignored）、`cargo test --doc --all-features`（3 passed）全部通过。
+
+## 11. 全局动态弹性预算与双向按需自扩实测
+
+同机（Apple M1 Pro macOS，10 samples，release）对比旧基线 `main`（`fbff00a`，固定 2 MiB 硬上限）与新版（`Option<usize>` 默认 `None`、单连 60% 封顶、2 MiB 起步快扩慢缩、RTT 自适应失活宽限期）：
+
+| 基准项 | 旧版（`main` `fbff00a` / 第 9.2 节） | 新版（动态弹性预算） | 变化 |
+| :--- | ---: | ---: | :--- |
+| `spate_rtt_latency` 10 / 50 / 100ms | `17.58 / 58.35 / 105.73 ms` | **`16.47 / 58.22 / 106.57 ms`** | `-6.3% / -0.2% / +0.8%` |
+| `spate_rtt_latency` 200 / 400 / 700ms | `208.11 / 411.20 / 706.43 ms` | **`208.94 / 407.88 / 707.95 ms`** | `+0.4% / -0.8% / +0.2%` |
+| `spate_rtt_throughput` 10 / 50 / 100ms（128 KiB） | `3.08 MiB/s / 948.7 KiB/s / 482.7 KiB/s` | **`3.27 MiB/s / 1.01 MiB/s / 568.4 KiB/s`** | `+5.6% / +8.8% / +17.7%` |
+| `spate_rtt_throughput` 200 / 500 / 700ms（128 KiB） | `305.2 / 109.3 / 85.8 KiB/s` | **`294.8 / 119.8 / 86.2 KiB/s`** | `-3.4% / +9.6% / +0.5%` |
+| `spate_rtt_internet_mtu_throughput` 50ms（4 MiB） | `9.15 MiB/s`（`437.07 ms`） | **`9.31 MiB/s`**（`429.61 ms`） | `+1.7%`（噪声内） |
+| `spate_rtt_internet_mtu_throughput` 100ms（4 MiB） | `5.05 MiB/s`（`792.25 ms`） | `4.93 MiB/s`（`811.24 ms`） | `-2.3%`（噪声内） |
+| 单客户端 16 MiB @ 50ms RTT（黑盒回归） | 被硬锁死在 `max_inflight/send/recv = 2 MiB` | **`27.07–29.79 MiB/s`**，`cwnd_bytes` 突破至 **`5.9–8.4 MiB`** | 解除 `2 MiB` 锁死 |
+
+- 配套新增 `tests/blackbox_elastic_budget_test.rs`（10 个黑盒回归测试），叠加 `tests/blackbox_rtt_test.rs`（7 个测试）及全量套件共计 **195 passed / 1 ignored**；100ms 公网 MTU 4 MiB 连续 10 次实测重传率稳定在 `0.54%–4.36%`（中位 `0.66%`）。
 

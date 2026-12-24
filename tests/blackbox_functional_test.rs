@@ -423,7 +423,7 @@ async fn functional_transfer_with_custom_chunk_sizes_and_cwnd_limits() {
         let cfg = EndpointConfig {
             initial_cwnd_bytes: 1,
             min_cwnd_bytes: 1,
-            max_inflight_bytes: 1,
+            max_inflight_bytes: Some(1),
             ack_delay: Duration::ZERO,
             fast_loss_threshold: None,
             log_migrations: false,
@@ -456,7 +456,7 @@ async fn functional_transfer_respects_custom_max_inflight_bytes() {
     timeout(Duration::from_secs(20), async {
         for max_inflight_bytes in [1337usize, 4 * 1024 * 1024] {
             let cfg = EndpointConfig {
-                max_inflight_bytes,
+                max_inflight_bytes: Some(max_inflight_bytes),
                 log_migrations: false,
                 ..EndpointConfig::default()
             };

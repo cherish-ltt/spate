@@ -230,7 +230,7 @@ async fn e2e_recv_window_overflow_retransmits_instead_of_truncating() {
     let server_cfg = EndpointConfig {
         rto: Duration::from_millis(80),
         ack_delay: Duration::from_millis(2),
-        max_conn_recv_bytes: 64 * 1024,
+        max_conn_recv_bytes: Some(64 * 1024),
         idle_timeout: Some(Duration::from_secs(2)),
         log_migrations: false,
         ..EndpointConfig::default()

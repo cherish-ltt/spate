@@ -4,6 +4,12 @@
 
 ## 变更记录
 
+- **全局动态弹性预算与按需自扩（commit `b952137`）**：
+  - 将 `EndpointConfig` 的 `max_send_buffer_bytes`、`max_conn_recv_bytes`、`max_inflight_bytes` 重构为 `Option<usize>`（默认 `None` 自动弹性；`Some(n)` 硬封顶），新增 `single_conn_budget_ratio: u8`（默认 `60`，范围 `1..=100`），保持默认 `global_buffer_bytes = 256 MiB`、`send_budget_ratio = 50`。
+  - 预算池（`src/budget.rs`）采用「多连接满额均分 `pool / n` + 单连接 `60%` 封顶（留 `40%` 突发热备）」算法，失活合并宽限期升级为 RTT 自适应 `clamp(10ms, 1.5s, 2 × srtt)`。
+  - `ConnectionActor` 新增收发双向 `AutoTuneWindow`（`2 MiB` 起步，单 RTT 真实吞吐达当前窗口 `50%` 时事件驱动快扩，连续 `2 × 1s` 低于 `25%` 温和折半回落至 `2 MiB`），在途拥塞窗口上限随连接动态发送限额联动，并在 `ReliabilityState::retire_ack_frame` 增加真实在途利用率护栏防止慢链路虚胖 `cwnd`。
+  - 同步更新测试与文档，新增单客户端 50ms RTT 16 MiB 弹性突破黑盒回归测试（实测 `27.07–29.79 MiB/s`、`cwnd_bytes` 突破至 `5.9–8.4 MiB`）。
+
 - **拥塞窗口重构为按字节管理与轻量 Pacing（Issue #29，commit `f7f0f7e`、`10f69a6`）**：
   - `ReliabilityState` 底层彻底改为按整包实际发送字节管理拥塞窗口（`cwnd_bytes` / `inflight_bytes`），解决标准公网 MTU（1500B / `1337B` 载荷）下旧版 `max_cwnd = 256` 将在途窗口锁死在 `~334 KiB` 的问题；同步将 `EndpointConfig` 切换为纯字节配置（`initial_cwnd_bytes = 128 KiB`、`min_cwnd_bytes = 16 KiB`、上限统一为 `max_inflight_bytes = 2 MiB`，移除 `max_cwnd`），`ConnectionStats` 改为 `cwnd_bytes`，小 `max_inflight_bytes` 运行时自动钳制并保留 `inflight_bytes == 0` 放行防死锁。
   - 修复 `retransmit_pns_inner` 中非拥塞丢包恢复的 `.max(self.max_cwnd * 3 / 4)` 反向拉升隐患，改为 `(cwnd_bytes * 15 / 16).max(min_cwnd_bytes)`。

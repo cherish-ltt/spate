@@ -12,14 +12,15 @@
 | `ack_batch_threshold` | `8` | 累计待确认包数达到阈值后立即发送 ACK |
 | `initial_cwnd_bytes` | `128 KiB` | 初始拥塞窗口（字节，按整包实际发送字节计）；若大于 `max_inflight_bytes` 则运行时自动钳制 |
 | `min_cwnd_bytes` | `16 KiB` | 拥塞恢复下限窗口（字节）；若大于 `max_inflight_bytes` 则运行时自动钳制 |
-| `max_inflight_bytes` | `2 MiB` | 单连接在途字节上限兼最大拥塞窗口（必须大于 0）；无论公网 `1337B` 小包还是巨帧大包均按字节一致计量；高延迟大带宽链路可按“带宽 × RTT”调大，结合 `max_connections` 评估内存占用 |
+| `max_inflight_bytes` | `None` | 可选的单连接在途字节上限兼最大拥塞窗口；默认 `None` 时自动跟随当前连接动态发送限额弹性突破（低并发下突破 2 MiB，高并发按池份额收缩）；显式传 `Some(n)`（`n > 0`）则强硬封顶 |
 | `fast_loss_threshold` | `Some(3)` | 包序号跳跃快速重传阈值；设为 `None` 可关闭 |
 | `max_connections` | `1_024` | 单 `Endpoint` 允许的最大活跃连接数（防新 CID 洪泛耗尽内存） |
 | `max_concurrent_streams` | `256` | 单连接同时活跃的最大双向流数量 |
-| `global_buffer_bytes` | `256 MiB` | 全局发送 + 接收缓冲预算，按 `send_budget_ratio` 拆分为发送池与接收池；两池分别按活跃连接数均分并受每连接上限约束；校验要求两池各自至少覆盖 `max_connections × 64 KiB` |
+| `global_buffer_bytes` | `256 MiB` | 全局发送 + 接收缓冲预算，按 `send_budget_ratio` 拆分为发送池与接收池；多连接按活跃连接数满额均分，单连接最高受 `single_conn_budget_ratio` 封顶；校验要求两池各自至少覆盖 `max_connections × 64 KiB` |
 | `send_budget_ratio` | `50` | 发送池占 `global_buffer_bytes` 的百分比（`1..=99`），其余为接收池；固定拆分不跨池借用 |
-| `max_conn_recv_bytes` | `2 MiB` | 单连接接收窗口上限（动态份额 clamp 上限，保底 `64 KiB`）；连接内每流窗口按活跃接收流均分（保底 `64 KiB`），超窗帧丢弃且不回 ACK |
-| `max_send_buffer_bytes` | `2 MiB` | 单连接发送缓冲预算上限（动态份额 clamp 上限，保底 `64 KiB`）；连接内每流按活跃发送流均分连接预算（保底 `min(16 KiB, 连接限额)`）；高带宽高延迟大文件场景可显式调大 |
+| `single_conn_budget_ratio` | `60` | 单个活跃连接最多允许占单向池的百分比（`1..=100`，默认 `60`）；留出 `40%` 突发热备给随时涌入的新连接，从 `2` 个连接起即可吃满 `100%` 池子 |
+| `max_conn_recv_bytes` | `None` | 可选的单连接接收窗口硬上限（`Some(n)` 时要求 `>= 64 KiB`）；默认 `None` 时由 `2 MiB` 起步按真实单 RTT 读取速率事件驱动快扩至动态池份额（单连最高 `60%` 池），低利用连续 2 秒温和折半回落，保底 `64 KiB`；连接内每流按活跃接收流均分（单流独享 `100%`，保底 `64 KiB`） |
+| `max_send_buffer_bytes` | `None` | 可选的单连接发送缓冲硬上限（`Some(n)` 时要求 `>= 64 KiB`）；默认 `None` 时由 `2 MiB` 起步按真实确认/在途速率快扩至动态池份额（单连最高 `60%` 池），低利用连续 2 秒温和折半回落，保底 `64 KiB`；连接内每流按活跃发送流均分（单流独享 `100%`，保底 `min(16 KiB, 连接限额)`） |
 | `max_accept_backlog` | `1_024` | `accept()` 等待队列容量；队列满时丢弃新连接首包且不创建路由/Actor |
 | `idle_timeout` | `Some(30s)` | 连接空闲超时自动回收；`None` 表示关闭 |
 | `log_migrations` | `false` | 服务端检测到客户端地址迁移时是否在标准输出打印日志 |

@@ -315,7 +315,7 @@ const FLOW_BULK_BYTES: usize = 256 * 1024;
 async fn rtt_flow_control_window_updates_complete_within_bounds() {
     for ms in FLOW_RTT_CASES_MS {
         let rtt = Duration::from_millis(ms);
-        let cfg = EndpointConfig { max_conn_recv_bytes: 128 * 1024, ..test_config() };
+        let cfg = EndpointConfig { max_conn_recv_bytes: Some(128 * 1024), ..test_config() };
         let server =
             Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.expect("bind server");
         let server_addr = server.local_addr().expect("server local addr");
@@ -425,4 +425,56 @@ async fn rtt_internet_mtu_sustained_bulk_utilizes_default_inflight_budget() {
         client.close().await;
         drop((srv_conn, stream, proxy));
     }
+}
+
+const ELASTIC_BULK_BYTES: usize = 16 * 1024 * 1024;
+
+#[tokio::test]
+async fn rtt_single_client_elastic_pool_breaks_legacy_2mib_cap() {
+    let rtt = Duration::from_millis(50);
+    let cfg = test_config();
+    let server = Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.expect("bind server");
+    let server_addr = server.local_addr().expect("server local addr");
+    let proxy = spawn_rtt_proxy(server_addr, rtt).await;
+    let payload = common::make_payload(0x5254_5701, ELASTIC_BULK_BYTES);
+    let expected = payload.clone();
+
+    let server_task = tokio::spawn(async move {
+        let conn = server.accept().await.expect("server accept");
+        let mut stream = conn.accept_stream().await.expect("server accept stream");
+        let mut received = Vec::with_capacity(ELASTIC_BULK_BYTES);
+        stream.read_to_end(&mut received).await.expect("server read elastic bulk");
+        (server, conn, received)
+    });
+
+    let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
+    let conn = client.connect(proxy.addr, 0x5254_5701).await.expect("client connect");
+    let mut stream = conn.open_stream(1).await.expect("open stream");
+
+    let start = Instant::now();
+    stream.write_all(&payload).await.expect("client write elastic bulk");
+    stream.finish().await.expect("client finish elastic bulk");
+    conn.flush().await.expect("client flush elastic bulk");
+    let elapsed = start.elapsed();
+
+    let stats = conn.stats();
+    let (server, srv_conn, received) = timeout(common::IO_TIMEOUT, server_task)
+        .await
+        .expect("server task timed out")
+        .expect("server task panicked");
+    assert_eq!(received, expected, "elastic 16MiB payload mismatch");
+
+    let mib_s = (ELASTIC_BULK_BYTES as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
+    println!(
+        "RTT 50ms elastic 16MiB single-client: elapsed={elapsed:?}, throughput={mib_s:.2} MiB/s, cwnd_bytes={}",
+        stats.cwnd_bytes
+    );
+    assert!(
+        stats.cwnd_bytes > 2 * 1024 * 1024,
+        "single-client cwnd_bytes {} failed to break legacy 2 MiB cap under default elastic pool",
+        stats.cwnd_bytes
+    );
+    server.close().await;
+    client.close().await;
+    drop((srv_conn, stream, proxy));
 }

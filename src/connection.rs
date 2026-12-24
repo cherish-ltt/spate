@@ -15,8 +15,9 @@ use tokio::task::JoinHandle;
 use tokio::time;
 
 use crate::budget::{
-    BUDGET_IDLE_COALESCE, BudgetPool, BudgetSnapshot, INITIAL_PEER_CONN_WINDOW,
-    INITIAL_PEER_STREAM_WINDOW, RECV_CONN_FLOOR, RECV_STREAM_FLOOR, SEND_CONN_FLOOR, broken_pipe,
+    AUTO_TUNE_BASE_BYTES, AUTO_TUNE_DECAY_INTERVAL, AUTO_TUNE_DECAY_STREAK, BudgetPool,
+    BudgetSnapshot, INITIAL_PEER_CONN_WINDOW, INITIAL_PEER_STREAM_WINDOW, RECV_CONN_FLOOR,
+    RECV_STREAM_FLOOR, SEND_CONN_FLOOR, broken_pipe, conn_pool_share, idle_coalesce_delay,
 };
 use crate::endpoint::{
     BatchPool, EndpointConfig, InboundDatagram, OWN_SOCKET_IDX, PktBatch, drain_slab_burst,
@@ -144,6 +145,99 @@ impl BytePacer {
         }
         let deficit = 1.0 - self.tokens;
         Some(now + Duration::from_secs_f64((deficit / rate).max(0.000_05)))
+    }
+}
+
+#[derive(Debug)]
+struct AutoTuneWindow {
+    target: usize,
+    sample_bytes: usize,
+    sample_start: Instant,
+    decay_bytes: usize,
+    decay_start: Instant,
+    low_streak: u8,
+}
+
+impl AutoTuneWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            target: AUTO_TUNE_BASE_BYTES,
+            sample_bytes: 0,
+            sample_start: now,
+            decay_bytes: 0,
+            decay_start: now,
+            low_streak: 0,
+        }
+    }
+
+    #[inline]
+    fn target(&self) -> usize {
+        self.target
+    }
+
+    /// Event-driven fast expansion guarded by per-RTT real throughput: expands only when real
+    /// bytes processed within one RTT window reach at least half the current target.
+    fn record_progress(
+        &mut self,
+        bytes: usize,
+        now: Instant,
+        rtt: Option<Duration>,
+        pool_share: usize,
+    ) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        let sample_window = rtt.unwrap_or(Duration::from_millis(10)).max(Duration::from_millis(10));
+        if now.saturating_duration_since(self.sample_start) > sample_window.saturating_mul(2) {
+            self.sample_bytes = 0;
+            self.sample_start = now;
+        }
+        self.sample_bytes = self.sample_bytes.saturating_add(bytes);
+        self.decay_bytes = self.decay_bytes.saturating_add(bytes);
+        let eff = self.target.min(pool_share).max(1);
+        if self.sample_bytes >= eff / 2 && self.target < pool_share {
+            self.target = self.target.saturating_mul(2).min(pool_share).max(AUTO_TUNE_BASE_BYTES);
+            self.sample_bytes = 0;
+            self.sample_start = now;
+            self.low_streak = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Gentle decay: checks every 1s; two consecutive low-utilization periods halve `target`
+    /// back down toward `AUTO_TUNE_BASE_BYTES`.
+    fn maybe_decay(&mut self, now: Instant, rtt: Option<Duration>) -> bool {
+        if self.target <= AUTO_TUNE_BASE_BYTES {
+            self.decay_bytes = 0;
+            self.decay_start = now;
+            self.low_streak = 0;
+            return false;
+        }
+        let elapsed = now.saturating_duration_since(self.decay_start);
+        if elapsed < AUTO_TUNE_DECAY_INTERVAL {
+            return false;
+        }
+        let rtt_secs = rtt.map_or(0.01, |d| d.as_secs_f64()).max(0.01);
+        let per_rtt_bytes = (self.decay_bytes as f64) * (rtt_secs / elapsed.as_secs_f64());
+        self.decay_bytes = 0;
+        self.decay_start = now;
+        if per_rtt_bytes < (self.target as f64) * 0.25 {
+            self.low_streak = self.low_streak.saturating_add(1);
+            if self.low_streak >= AUTO_TUNE_DECAY_STREAK {
+                self.target = (self.target / 2).max(AUTO_TUNE_BASE_BYTES);
+                self.low_streak = 0;
+                return true;
+            }
+        } else {
+            self.low_streak = 0;
+        }
+        false
+    }
+
+    #[inline]
+    fn next_decay_at(&self) -> Option<Instant> {
+        (self.target > AUTO_TUNE_BASE_BYTES).then_some(self.decay_start + AUTO_TUNE_DECAY_INTERVAL)
     }
 }
 
@@ -277,6 +371,13 @@ impl ReliabilityState {
         self.next_pn += 1;
         pn
     }
+    pub fn set_max_cwnd_bytes(&mut self, max_cwnd_bytes: usize) {
+        let max_cwnd_bytes = max_cwnd_bytes.max(1);
+        self.max_cwnd_bytes = max_cwnd_bytes;
+        self.cwnd_bytes =
+            self.cwnd_bytes.clamp(self.min_cwnd_bytes.min(max_cwnd_bytes), max_cwnd_bytes);
+    }
+
     pub fn cwnd_bytes(&self) -> usize {
         self.cwnd_bytes
     }
@@ -546,6 +647,7 @@ impl ReliabilityState {
         adaptive: bool,
     ) -> usize {
         self.largest_acked_pn = self.largest_acked_pn.max(largest_acked);
+        let inflight_before = self.inflight_bytes;
         let (mut newly_acked, mut acked_bytes, mut best) = (0usize, 0usize, None::<(u64, Instant)>);
         for pn in std::iter::once(largest_acked)
             .chain(acked_pns.iter().copied().filter(|&pn| pn != largest_acked))
@@ -565,12 +667,20 @@ impl ReliabilityState {
             (0..newly_acked.min(16)).for_each(|_| self.loss_ewma = (self.loss_ewma * 31) >> 5);
             self.pto_backoff *= u32::from(!adaptive);
             self.tlp_probe_done = false;
-            let growth = if adaptive && !self.is_congested() {
-                acked_bytes.saturating_mul(2)
-            } else {
-                acked_bytes
-            };
-            self.cwnd_bytes = self.cwnd_bytes.saturating_add(growth).min(self.max_cwnd_bytes);
+            // Guardrail: in adaptive mode, only grow cwnd when the connection is actually
+            // utilizing at least half its window (or still in initial ramp-up <= 256 KiB),
+            // preventing application/link-limited slow flows from inflating cwnd unboundedly.
+            let cwnd_utilized = !adaptive
+                || self.cwnd_bytes <= 256 * 1024
+                || inflight_before >= self.cwnd_bytes / 2;
+            if cwnd_utilized {
+                let growth = if adaptive && !self.is_congested() {
+                    acked_bytes.saturating_mul(2)
+                } else {
+                    acked_bytes
+                };
+                self.cwnd_bytes = self.cwnd_bytes.saturating_add(growth).min(self.max_cwnd_bytes);
+            }
         }
         newly_acked
     }
@@ -1129,6 +1239,7 @@ fn sync_activity_side(
     idle_at: &mut Option<Instant>,
     now_active: bool,
     now: Instant,
+    coalesce: Duration,
 ) -> i8 {
     if now_active {
         *idle_at = None;
@@ -1139,7 +1250,7 @@ fn sync_activity_side(
         0
     } else if *active {
         match *idle_at {
-            None => *idle_at = Some(now + BUDGET_IDLE_COALESCE),
+            None => *idle_at = Some(now + coalesce),
             Some(at) if now >= at => {
                 *idle_at = None;
                 *active = false;
@@ -1199,6 +1310,8 @@ struct ConnectionActor {
     recv_active: bool,
     send_idle_at: Option<Instant>,
     recv_idle_at: Option<Instant>,
+    send_auto_tune: AutoTuneWindow,
+    recv_auto_tune: AutoTuneWindow,
     active_recv_streams: usize,
     recv_conn_window: u64,
     budget_pool: Arc<BudgetPool>,
@@ -1236,16 +1349,21 @@ impl ConnectionActor {
         let (write_tx, write_rx) = mpsc::channel(WRITE_CHANNEL_CAPACITY);
         let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
         let metrics = Arc::new(ConnectionMetrics::default());
+        let now = Instant::now();
+        let initial_send_limit =
+            config.max_send_buffer_bytes.map_or(SEND_CONN_FLOOR, |c| SEND_CONN_FLOOR.min(c)).max(1);
+        let initial_recv_window =
+            config.max_conn_recv_bytes.map_or(RECV_CONN_FLOOR, |c| RECV_CONN_FLOOR.min(c)).max(1)
+                as u64;
+        let initial_max_cwnd = config.max_inflight_bytes.unwrap_or(AUTO_TUNE_BASE_BYTES);
         let reliability = ReliabilityState::new(
             config.initial_cwnd_bytes,
             config.min_cwnd_bytes,
-            config.max_inflight_bytes,
+            initial_max_cwnd,
             config.fast_loss_threshold,
         );
         metrics.cwnd_bytes.store(reliability.cwnd_bytes(), Ordering::Relaxed);
         let budget_rx = budget_pool.subscribe();
-        let initial_send_limit = SEND_CONN_FLOOR.min(config.max_send_buffer_bytes).max(1);
-        let initial_recv_window = RECV_CONN_FLOOR.min(config.max_conn_recv_bytes).max(1) as u64;
         let actor = Self {
             cid,
             socket,
@@ -1268,7 +1386,7 @@ impl ConnectionActor {
             own_socket: false,
             flush_waiters: Vec::new(),
             metrics: metrics.clone(),
-            last_activity: Instant::now(),
+            last_activity: now,
             pmtu: PmtuState::new(config.max_chunk_size),
             ready_send_streams: VecDeque::new(),
             pending_max_stream_data: BTreeSet::new(),
@@ -1292,13 +1410,15 @@ impl ConnectionActor {
             recv_active: false,
             send_idle_at: None,
             recv_idle_at: None,
+            send_auto_tune: AutoTuneWindow::new(now),
+            recv_auto_tune: AutoTuneWindow::new(now),
             active_recv_streams: 0,
             recv_conn_window: initial_recv_window,
             budget_pool,
             budget_rx,
             stream_send_limit: stream_send_limit(initial_send_limit, 0),
             retired_recv_credits: FxHashMap::default(),
-            pacer: BytePacer::new(Instant::now()),
+            pacer: BytePacer::new(now),
             config,
             is_server,
             is_connected,
@@ -1371,6 +1491,15 @@ impl ConnectionActor {
         }
         self.conn_bytes_read = self.conn_bytes_read.saturating_add(freed);
         self.conn_unread_bytes = self.conn_unread_bytes.saturating_sub(freed as usize);
+        let recv_share = self.recv_pool_share();
+        if self.recv_auto_tune.record_progress(
+            freed as usize,
+            Instant::now(),
+            self.reliability.srtt(),
+            recv_share,
+        ) {
+            self.apply_budget_snapshot();
+        }
         self.refresh_recv_advertisements();
         self.sync_flow_metrics();
     }
@@ -1604,6 +1733,15 @@ impl ConnectionActor {
         if freed_total > 0 {
             self.release_conn_budget(freed_total);
             self.send_buffered_bytes = self.send_buffered_bytes.saturating_sub(freed_total);
+            let send_share = self.send_pool_share();
+            if self.send_auto_tune.record_progress(
+                freed_total,
+                Instant::now(),
+                self.reliability.srtt(),
+                send_share,
+            ) {
+                self.apply_budget_snapshot();
+            }
             self.update_stream_limits();
             self.sync_flow_metrics();
         }
@@ -1872,6 +2010,7 @@ impl ConnectionActor {
             }
             let now = Instant::now();
             self.maybe_sync_budget_activity();
+            self.maybe_decay_auto_tune(now);
             self.flush_control_frames(now).await;
             self.sync_flow_probe(Some(now), false);
 
@@ -1905,6 +2044,8 @@ impl ConnectionActor {
                 .chain(self.flow_probe_at)
                 .chain(self.send_idle_at)
                 .chain(self.recv_idle_at)
+                .chain(self.send_auto_tune.next_decay_at())
+                .chain(self.recv_auto_tune.next_decay_at())
                 .min();
             if let Some(d) = next_deadline
                 && armed_loss_deadline
@@ -2054,27 +2195,56 @@ impl ConnectionActor {
         }
     }
 
-    fn apply_budget_snapshot(&mut self) {
+    fn send_pool_share(&self) -> usize {
         let s = self.budget_pool.snapshot();
-        let share = |active: bool, pool: usize, n: usize, floor: usize, cap: usize| {
-            let lo = floor.min(cap).max(1);
-            if active { (pool / n.max(1)).clamp(lo, cap.max(lo)) } else { lo }
-        };
-        let send_limit = share(
+        conn_pool_share(
             self.send_active,
-            s.send_pool,
-            s.send_active_conns,
+            (s.send_pool, s.send_active_conns, s.single_conn_ratio),
             SEND_CONN_FLOOR,
             self.config.max_send_buffer_bytes,
-        );
-        self.conn_flow.conn_budget.set_limit(send_limit);
-        let recv_window = share(
+        )
+    }
+
+    fn recv_pool_share(&self) -> usize {
+        let s = self.budget_pool.snapshot();
+        conn_pool_share(
             self.recv_active,
-            s.recv_pool,
-            s.recv_active_conns,
+            (s.recv_pool, s.recv_active_conns, s.single_conn_ratio),
             RECV_CONN_FLOOR,
             self.config.max_conn_recv_bytes,
-        ) as u64;
+        )
+    }
+
+    fn maybe_decay_auto_tune(&mut self, now: Instant) {
+        let srtt = self.reliability.srtt();
+        let decayed =
+            self.send_auto_tune.maybe_decay(now, srtt) | self.recv_auto_tune.maybe_decay(now, srtt);
+        if decayed {
+            self.apply_budget_snapshot();
+        }
+    }
+
+    fn apply_budget_snapshot(&mut self) {
+        let send_share = self.send_pool_share();
+        let send_limit = if self.send_active {
+            send_share.min(self.send_auto_tune.target()).max(1)
+        } else {
+            send_share
+        };
+        self.conn_flow.conn_budget.set_limit(send_limit);
+        let max_cwnd = match self.config.max_inflight_bytes {
+            Some(cap) => cap,
+            None if self.send_active => send_limit,
+            None => send_limit.max(AUTO_TUNE_BASE_BYTES),
+        };
+        self.reliability.set_max_cwnd_bytes(max_cwnd);
+
+        let recv_share = self.recv_pool_share();
+        let recv_window = if self.recv_active {
+            recv_share.min(self.recv_auto_tune.target()).max(1)
+        } else {
+            recv_share
+        } as u64;
         let changed = self.recv_conn_window != recv_window;
         self.recv_conn_window = recv_window;
         self.update_stream_limits();
@@ -2088,10 +2258,21 @@ impl ConnectionActor {
         let conn_budget = &self.conn_flow.conn_budget;
         let send_now = !conn_budget.is_closed() && conn_budget.used() > 0;
         let recv_now = self.conn_unread_bytes > 0;
-        let send_delta =
-            sync_activity_side(&mut self.send_active, &mut self.send_idle_at, send_now, now);
-        let recv_delta =
-            sync_activity_side(&mut self.recv_active, &mut self.recv_idle_at, recv_now, now);
+        let coalesce = idle_coalesce_delay(self.reliability.srtt());
+        let send_delta = sync_activity_side(
+            &mut self.send_active,
+            &mut self.send_idle_at,
+            send_now,
+            now,
+            coalesce,
+        );
+        let recv_delta = sync_activity_side(
+            &mut self.recv_active,
+            &mut self.recv_idle_at,
+            recv_now,
+            now,
+            coalesce,
+        );
         if send_delta != 0 || recv_delta != 0 {
             self.budget_pool.set_active(send_delta, recv_delta);
             self.apply_budget_snapshot();
@@ -4001,9 +4182,11 @@ mod tests {
 
     #[tokio::test]
     async fn actor_can_send_more_respects_max_inflight_bytes() {
-        let mut h =
-            make_actor(EndpointConfig { max_inflight_bytes: 36, ..EndpointConfig::default() })
-                .await;
+        let mut h = make_actor(EndpointConfig {
+            max_inflight_bytes: Some(36),
+            ..EndpointConfig::default()
+        })
+        .await;
         assert!(h.actor.can_send_more());
         let pn = h.actor.reliability.alloc_pn();
         h.actor.reliability.on_packet_sent(
@@ -4366,7 +4549,7 @@ mod tests {
     #[tokio::test]
     async fn actor_window_growth_does_not_advertise_before_peer_consumes() {
         let cfg = EndpointConfig {
-            max_conn_recv_bytes: 128 * 1024,
+            max_conn_recv_bytes: Some(128 * 1024),
             ack_delay: Duration::from_secs(1),
             ..EndpointConfig::default()
         };
@@ -4420,7 +4603,7 @@ mod tests {
     #[tokio::test]
     async fn actor_recv_window_credits_and_drop_stream() {
         let cfg = EndpointConfig {
-            max_conn_recv_bytes: 12,
+            max_conn_recv_bytes: Some(12),
             ack_delay: Duration::from_secs(1),
             ..EndpointConfig::default()
         };
@@ -4514,7 +4697,7 @@ mod tests {
     #[tokio::test]
     async fn actor_conn_window_enforced_across_streams() {
         let cfg = EndpointConfig {
-            max_conn_recv_bytes: 12,
+            max_conn_recv_bytes: Some(12),
             ack_delay: Duration::from_secs(1),
             ..EndpointConfig::default()
         };
@@ -4824,7 +5007,7 @@ mod tests {
     #[tokio::test]
     async fn actor_stream_budget_respects_small_connection_budget() {
         let config =
-            EndpointConfig { max_send_buffer_bytes: 128 * 1024, ..EndpointConfig::default() };
+            EndpointConfig { max_send_buffer_bytes: Some(128 * 1024), ..EndpointConfig::default() };
         let mut h = make_actor(config).await;
         let _s1 = h.actor.add_stream(1);
         let _s2 = h.actor.add_stream(2);
@@ -4870,7 +5053,7 @@ mod tests {
 
     #[tokio::test]
     async fn actor_window_probe_replies_with_reliable_limits() {
-        let cfg = EndpointConfig { max_conn_recv_bytes: 2048, ..EndpointConfig::default() };
+        let cfg = EndpointConfig { max_conn_recv_bytes: Some(2048), ..EndpointConfig::default() };
         let mut h = make_actor(cfg).await;
         let _s = h.actor.add_stream(1);
         let now = Instant::now();
@@ -4892,5 +5075,67 @@ mod tests {
         let reply = recv_packet(&h.peer).await;
         assert!(reply.frames.contains(&Frame::MaxStreamData { stream_id: 1, max_offset: 2048 }));
         assert!(reply.frames.contains(&Frame::MaxData { max_offset: 2048 }));
+    }
+
+    #[test]
+    fn auto_tune_fast_expand_slow_decay_and_slow_rate_guard() {
+        let t0 = Instant::now();
+        let rtt = Some(Duration::from_millis(100));
+        let share = 76 * 1024 * 1024;
+        let mut at = AutoTuneWindow::new(t0);
+        assert_eq!(at.target(), AUTO_TUNE_BASE_BYTES);
+        assert!(at.next_decay_at().is_none());
+
+        // Slow rate: < 50% of 2 MiB across separate 2*RTT windows must not expand.
+        assert!(!at.record_progress(512 * 1024, t0, rtt, share));
+        assert!(!at.record_progress(512 * 1024, t0 + Duration::from_millis(250), rtt, share));
+        assert_eq!(at.target(), AUTO_TUNE_BASE_BYTES);
+
+        // Fast rate: >= 50% of 2 MiB within one RTT doubles target -> 4 MiB -> 8 MiB.
+        assert!(at.record_progress(1024 * 1024, t0 + Duration::from_millis(300), rtt, share));
+        assert_eq!(at.target(), 4 * 1024 * 1024);
+        assert!(at.next_decay_at().is_some());
+        assert!(at.record_progress(2 * 1024 * 1024, t0 + Duration::from_millis(350), rtt, share));
+        assert_eq!(at.target(), 8 * 1024 * 1024);
+
+        // Gentle decay: 1s low-utilization is streak 1 (no shrink yet); 2nd 1s halves 8 MiB -> 4 MiB.
+        assert!(!at.maybe_decay(t0 + Duration::from_millis(1400), rtt));
+        assert_eq!(at.target(), 8 * 1024 * 1024);
+        assert!(at.maybe_decay(t0 + Duration::from_millis(2500), rtt));
+        assert_eq!(at.target(), 4 * 1024 * 1024);
+        assert!(!at.maybe_decay(t0 + Duration::from_millis(3600), rtt));
+        assert!(at.maybe_decay(t0 + Duration::from_millis(4700), rtt));
+        assert_eq!(at.target(), AUTO_TUNE_BASE_BYTES);
+        assert!(at.next_decay_at().is_none());
+    }
+
+    #[test]
+    fn adaptive_cwnd_growth_guarded_when_app_limited_above_ramp() {
+        let mut rel = ReliabilityState::new(1024 * 1024, 16 * 1024, 64 * 1024 * 1024, Some(3));
+        let t0 = Instant::now();
+        // Send only 10 KiB when cwnd is 1 MiB (inflight_before << cwnd/2) -> adaptive ACK must not inflate cwnd.
+        rel.on_packet_sent(
+            1,
+            t0,
+            vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from(vec![b'a'; 10_000]) }],
+        );
+        let _ = rel.retire_ack_frame((1, &[1]), t0 + Duration::from_millis(50), true);
+        assert_eq!(rel.cwnd_bytes(), 1024 * 1024);
+
+        // When inflight >= cwnd/2, adaptive ACK grows cwnd past 2 MiB up to dynamic max_cwnd_bytes.
+        for pn in 2u64..62 {
+            rel.on_packet_sent(
+                pn,
+                t0 + Duration::from_millis(60),
+                vec![Frame::Stream {
+                    stream_id: 1,
+                    offset: pn * 10_000,
+                    data: Bytes::from(vec![b'b'; 10_000]),
+                }],
+            );
+        }
+        assert!(rel.inflight_bytes() >= rel.cwnd_bytes() / 2);
+        let _ = rel.retire_ack_frame((2, &[2]), t0 + Duration::from_millis(110), true);
+        assert!(rel.cwnd_bytes() > 1024 * 1024);
     }
 }

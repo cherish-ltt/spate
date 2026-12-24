@@ -114,7 +114,11 @@ async fn brutal_pmtu_probe_blackholed_falls_back_and_transfers() {
 async fn brutal_max_inflight_bytes_one_and_exact_chunk_transfers_correctly() {
     timeout(Duration::from_secs(20), async {
         for max_inflight_bytes in [1usize, 256] {
-            let cfg = EndpointConfig { max_chunk_size: 256, max_inflight_bytes, ..quiet_config() };
+            let cfg = EndpointConfig {
+                max_chunk_size: 256,
+                max_inflight_bytes: Some(max_inflight_bytes),
+                ..quiet_config()
+            };
             let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
             let payload = common::make_payload(0xFB02_0000 + max_inflight_bytes as u64, 4000);
             let expected_len = payload.len();
@@ -375,7 +379,7 @@ async fn brutal_late_ack_for_evicted_original_pn_retires_retransmissions() {
 async fn brutal_stream_recv_window_drops_and_recovers_after_read() {
     timeout(Duration::from_secs(10), async {
         let server_cfg = EndpointConfig {
-            max_conn_recv_bytes: 64 * 1024,
+            max_conn_recv_bytes: Some(64 * 1024),
             ack_delay: Duration::from_millis(2),
             ..quiet_config()
         };

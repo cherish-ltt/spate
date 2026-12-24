@@ -130,29 +130,42 @@ pub struct EndpointConfig {
     pub ack_batch_threshold: usize,
     pub initial_cwnd_bytes: usize,
     pub min_cwnd_bytes: usize,
-    pub max_inflight_bytes: usize,
+    /// Optional explicit per-connection in-flight byte / congestion-window ceiling.
+    ///
+    /// When `None` (default), the congestion-window ceiling tracks each connection's dynamic send
+    /// pool share automatically so low-concurrency links can utilize idle pool capacity.
+    pub max_inflight_bytes: Option<usize>,
     pub fast_loss_threshold: Option<u64>,
     pub max_connections: usize,
     pub max_concurrent_streams: usize,
     /// Global send + receive buffer budget shared dynamically across active connections.
     ///
     /// Split into a send pool (`global_buffer_bytes * send_budget_ratio / 100`) and a receive
-    /// pool (the remainder); each pool is divided equally among connections active on that side.
+    /// pool (the remainder); each pool is divided equally among active connections, with a single
+    /// connection capped by `single_conn_budget_ratio` of its pool.
     pub global_buffer_bytes: usize,
     /// Percentage (1..=99) of `global_buffer_bytes` reserved for the send pool.
     pub send_budget_ratio: u8,
-    /// Maximum receive window per connection (per-connection cap for the dynamic receive share).
+    /// Maximum percentage (1..=100) of a unidirectional pool a single connection may claim.
     ///
+    /// Defaults to `60`, leaving 40% headroom for sudden new connections while allowing `>= 2`
+    /// active connections to utilize 100% of the pool.
+    pub single_conn_budget_ratio: u8,
+    /// Optional explicit per-connection receive window cap.
+    ///
+    /// When `None` (default), receive windows auto-tune from `2 MiB` up to the connection's
+    /// dynamic pool share (`pool * single_conn_budget_ratio / 100` for a single connection).
     /// Byte-based, not message-based: it does not bound the number of buffered application
     /// messages or transport chunks. Applications with bounded downstream queues should stop
     /// reading when the queue is full.
-    pub max_conn_recv_bytes: usize,
-    /// Maximum queued plus unacknowledged outbound bytes per connection (per-connection cap
-    /// for the dynamic send share).
+    pub max_conn_recv_bytes: Option<usize>,
+    /// Optional explicit per-connection send buffer cap.
     ///
-    /// Writes wait asynchronously when this budget is exhausted; contiguous acknowledgements
-    /// release budget, and `StopSending` or connection termination releases remaining budget.
-    pub max_send_buffer_bytes: usize,
+    /// When `None` (default), send buffers auto-tune from `2 MiB` up to the connection's dynamic
+    /// pool share. Writes wait asynchronously when this budget is exhausted; contiguous
+    /// acknowledgements release budget, and `StopSending` or connection termination releases
+    /// remaining budget.
+    pub max_send_buffer_bytes: Option<usize>,
     /// Capacity of the endpoint `accept()` queue.
     ///
     /// When full, first packets of new connections are dropped without creating a route or actor.
@@ -180,14 +193,15 @@ impl Default for EndpointConfig {
             ack_batch_threshold: 8,
             initial_cwnd_bytes: 128 * 1024,
             min_cwnd_bytes: 16 * 1024,
-            max_inflight_bytes: 2 * 1024 * 1024,
+            max_inflight_bytes: None,
             fast_loss_threshold: Some(3),
             max_connections: 1_024,
             max_concurrent_streams: 256,
             global_buffer_bytes: 256 * 1024 * 1024,
             send_budget_ratio: 50,
-            max_conn_recv_bytes: 2 * 1024 * 1024,
-            max_send_buffer_bytes: 2 * 1024 * 1024,
+            single_conn_budget_ratio: 60,
+            max_conn_recv_bytes: None,
+            max_send_buffer_bytes: None,
             max_accept_backlog: 1_024,
             idle_timeout: Some(Duration::from_secs(30)),
             log_migrations: false,
@@ -206,21 +220,22 @@ impl EndpointConfig {
         if self.initial_cwnd_bytes == 0
             || self.min_cwnd_bytes == 0
             || self.rto.is_zero()
-            || self.max_inflight_bytes == 0
+            || self.max_inflight_bytes == Some(0)
             || self.ack_batch_threshold == 0
             || self.max_connections == 0
             || self.max_concurrent_streams == 0
             || self.global_buffer_bytes == 0
             || !(1..=99).contains(&self.send_budget_ratio)
-            || self.max_conn_recv_bytes == 0
-            || self.max_send_buffer_bytes == 0
+            || !(1..=100).contains(&self.single_conn_budget_ratio)
+            || self.max_conn_recv_bytes == Some(0)
+            || self.max_send_buffer_bytes == Some(0)
             || self.max_accept_backlog == 0
             || self.idle_timeout.is_some_and(|d| d.is_zero())
         {
             return Err(invalid_input("invalid endpoint configuration limit"));
         }
-        if self.max_send_buffer_bytes < SEND_CONN_FLOOR
-            || self.max_conn_recv_bytes < RECV_CONN_FLOOR
+        if self.max_send_buffer_bytes.is_some_and(|v| v < SEND_CONN_FLOOR)
+            || self.max_conn_recv_bytes.is_some_and(|v| v < RECV_CONN_FLOOR)
         {
             return Err(invalid_input("per-connection send/receive cap must be at least 64 KiB"));
         }
@@ -871,14 +886,15 @@ mod tests {
         assert_eq!(defaults.ack_batch_threshold, 8);
         assert_eq!(defaults.initial_cwnd_bytes, 128 * 1024);
         assert_eq!(defaults.min_cwnd_bytes, 16 * 1024);
-        assert_eq!(defaults.max_inflight_bytes, 2 * 1024 * 1024);
+        assert_eq!(defaults.max_inflight_bytes, None);
         assert_eq!(defaults.fast_loss_threshold, Some(3));
         assert_eq!(defaults.max_connections, 1_024);
         assert_eq!(defaults.max_concurrent_streams, 256);
         assert_eq!(defaults.global_buffer_bytes, 256 * 1024 * 1024);
         assert_eq!(defaults.send_budget_ratio, 50);
-        assert_eq!(defaults.max_conn_recv_bytes, 2 * 1024 * 1024);
-        assert_eq!(defaults.max_send_buffer_bytes, 2 * 1024 * 1024);
+        assert_eq!(defaults.single_conn_budget_ratio, 60);
+        assert_eq!(defaults.max_conn_recv_bytes, None);
+        assert_eq!(defaults.max_send_buffer_bytes, None);
         assert_eq!(defaults.max_accept_backlog, 1_024);
         assert_eq!(defaults.idle_timeout, Some(Duration::from_secs(30)));
         assert!(!defaults.log_migrations);
@@ -888,14 +904,22 @@ mod tests {
             EndpointConfig { initial_cwnd_bytes: 0, ..EndpointConfig::default() },
             EndpointConfig { min_cwnd_bytes: 0, ..EndpointConfig::default() },
             EndpointConfig { rto: Duration::ZERO, ..EndpointConfig::default() },
-            EndpointConfig { max_inflight_bytes: 0, ..EndpointConfig::default() },
+            EndpointConfig { max_inflight_bytes: Some(0), ..EndpointConfig::default() },
             EndpointConfig { ack_batch_threshold: 0, ..EndpointConfig::default() },
             EndpointConfig { max_connections: 0, ..EndpointConfig::default() },
             EndpointConfig { global_buffer_bytes: 0, ..EndpointConfig::default() },
             EndpointConfig { send_budget_ratio: 0, ..EndpointConfig::default() },
             EndpointConfig { send_budget_ratio: 100, ..EndpointConfig::default() },
-            EndpointConfig { max_send_buffer_bytes: 64 * 1024 - 1, ..EndpointConfig::default() },
-            EndpointConfig { max_conn_recv_bytes: 64 * 1024 - 1, ..EndpointConfig::default() },
+            EndpointConfig { single_conn_budget_ratio: 0, ..EndpointConfig::default() },
+            EndpointConfig { single_conn_budget_ratio: 101, ..EndpointConfig::default() },
+            EndpointConfig {
+                max_send_buffer_bytes: Some(64 * 1024 - 1),
+                ..EndpointConfig::default()
+            },
+            EndpointConfig {
+                max_conn_recv_bytes: Some(64 * 1024 - 1),
+                ..EndpointConfig::default()
+            },
             EndpointConfig { global_buffer_bytes: 1024 * 1024, ..EndpointConfig::default() },
             EndpointConfig { idle_timeout: Some(Duration::ZERO), ..EndpointConfig::default() },
         ];
@@ -940,14 +964,16 @@ mod tests {
         assert_eq!(bad_cwnd.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
         // Tightening max_inflight_bytes alone remains valid and clamps cwnd at runtime.
         let tiny_inflight =
-            EndpointConfig { max_inflight_bytes: 1337, ..EndpointConfig::default() };
+            EndpointConfig { max_inflight_bytes: Some(1337), ..EndpointConfig::default() };
         assert!(tiny_inflight.validate().is_ok());
         for cfg in [
             EndpointConfig { max_concurrent_streams: 0, ..EndpointConfig::default() },
             EndpointConfig { global_buffer_bytes: 0, ..EndpointConfig::default() },
             EndpointConfig { send_budget_ratio: 0, ..EndpointConfig::default() },
-            EndpointConfig { max_conn_recv_bytes: 0, ..EndpointConfig::default() },
-            EndpointConfig { max_send_buffer_bytes: 0, ..EndpointConfig::default() },
+            EndpointConfig { single_conn_budget_ratio: 0, ..EndpointConfig::default() },
+            EndpointConfig { single_conn_budget_ratio: 101, ..EndpointConfig::default() },
+            EndpointConfig { max_conn_recv_bytes: Some(0), ..EndpointConfig::default() },
+            EndpointConfig { max_send_buffer_bytes: Some(0), ..EndpointConfig::default() },
             EndpointConfig { max_accept_backlog: 0, ..EndpointConfig::default() },
         ] {
             assert_eq!(cfg.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);

@@ -413,9 +413,10 @@ async fn budget_brutal_four_connections_shared_send_pool_gradual_release() {
     let client_cfg = EndpointConfig {
         global_buffer_bytes: 1024 * 1024,
         send_budget_ratio: 50,
+        single_conn_budget_ratio: 100,
         max_connections: 8,
-        max_send_buffer_bytes: 4 * 1024 * 1024,
-        max_conn_recv_bytes: 4 * 1024 * 1024,
+        max_send_buffer_bytes: Some(4 * 1024 * 1024),
+        max_conn_recv_bytes: Some(4 * 1024 * 1024),
         ..quiet_config()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");
@@ -537,13 +538,14 @@ async fn budget_brutal_multi_stream_send_shares_rebalance() {
     let client_cfg = EndpointConfig {
         global_buffer_bytes: 128 * 1024,
         send_budget_ratio: 50,
+        single_conn_budget_ratio: 100,
         max_connections: 1,
-        max_send_buffer_bytes: 4 * 1024 * 1024,
-        max_conn_recv_bytes: 4 * 1024 * 1024,
+        max_send_buffer_bytes: Some(4 * 1024 * 1024),
+        max_conn_recv_bytes: Some(4 * 1024 * 1024),
         initial_cwnd_bytes: 16 * 1024 * 1024,
         min_cwnd_bytes: 16 * 1024 * 1024,
         fast_loss_threshold: None,
-        max_inflight_bytes: 16 * 1024 * 1024,
+        max_inflight_bytes: Some(16 * 1024 * 1024),
         ack_delay: Duration::from_millis(500),
         ..quiet_config()
     };
@@ -651,8 +653,8 @@ async fn budget_brutal_blocked_writer_wakes_on_close() {
         global_buffer_bytes: 128 * 1024,
         send_budget_ratio: 50,
         max_connections: 1,
-        max_send_buffer_bytes: 64 * 1024,
-        max_conn_recv_bytes: 64 * 1024,
+        max_send_buffer_bytes: Some(64 * 1024),
+        max_conn_recv_bytes: Some(64 * 1024),
         ..quiet_config()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");
@@ -782,9 +784,10 @@ async fn budget_brutal_dropped_connection_releases_shared_pool_share() {
     let client_cfg = EndpointConfig {
         global_buffer_bytes: 512 * 1024,
         send_budget_ratio: 50,
+        single_conn_budget_ratio: 100,
         max_connections: 4,
-        max_send_buffer_bytes: 4 * 1024 * 1024,
-        max_conn_recv_bytes: 4 * 1024 * 1024,
+        max_send_buffer_bytes: Some(4 * 1024 * 1024),
+        max_conn_recv_bytes: Some(4 * 1024 * 1024),
         ..quiet_config()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");

@@ -25,7 +25,7 @@ async fn boundary_config_validation_matrix_and_bind_errors() {
         EndpointConfig {
             initial_cwnd_bytes: 1,
             min_cwnd_bytes: 1,
-            max_inflight_bytes: 1,
+            max_inflight_bytes: Some(1),
             ..EndpointConfig::default()
         },
         EndpointConfig { rto: Duration::from_nanos(1), ..EndpointConfig::default() },
@@ -42,7 +42,7 @@ async fn boundary_config_validation_matrix_and_bind_errors() {
         EndpointConfig { max_chunk_size: MAX_DATAGRAM_SIZE - 34, ..EndpointConfig::default() },
         EndpointConfig { initial_cwnd_bytes: 0, ..EndpointConfig::default() },
         EndpointConfig { min_cwnd_bytes: 0, ..EndpointConfig::default() },
-        EndpointConfig { max_inflight_bytes: 0, ..EndpointConfig::default() },
+        EndpointConfig { max_inflight_bytes: Some(0), ..EndpointConfig::default() },
         EndpointConfig { rto: Duration::ZERO, ..EndpointConfig::default() },
         EndpointConfig { ack_batch_threshold: 0, ..EndpointConfig::default() },
         EndpointConfig { max_connections: 0, ..EndpointConfig::default() },
@@ -50,11 +50,13 @@ async fn boundary_config_validation_matrix_and_bind_errors() {
         EndpointConfig { global_buffer_bytes: 0, ..EndpointConfig::default() },
         EndpointConfig { send_budget_ratio: 0, ..EndpointConfig::default() },
         EndpointConfig { send_budget_ratio: 100, ..EndpointConfig::default() },
-        EndpointConfig { max_send_buffer_bytes: 64 * 1024 - 1, ..EndpointConfig::default() },
-        EndpointConfig { max_conn_recv_bytes: 64 * 1024 - 1, ..EndpointConfig::default() },
+        EndpointConfig { single_conn_budget_ratio: 0, ..EndpointConfig::default() },
+        EndpointConfig { single_conn_budget_ratio: 101, ..EndpointConfig::default() },
+        EndpointConfig { max_send_buffer_bytes: Some(64 * 1024 - 1), ..EndpointConfig::default() },
+        EndpointConfig { max_conn_recv_bytes: Some(64 * 1024 - 1), ..EndpointConfig::default() },
         EndpointConfig { global_buffer_bytes: 1024 * 1024, ..EndpointConfig::default() },
-        EndpointConfig { max_conn_recv_bytes: 0, ..EndpointConfig::default() },
-        EndpointConfig { max_send_buffer_bytes: 0, ..EndpointConfig::default() },
+        EndpointConfig { max_conn_recv_bytes: Some(0), ..EndpointConfig::default() },
+        EndpointConfig { max_send_buffer_bytes: Some(0), ..EndpointConfig::default() },
         EndpointConfig { max_accept_backlog: 0, ..EndpointConfig::default() },
         EndpointConfig { idle_timeout: Some(Duration::ZERO), ..EndpointConfig::default() },
     ];
@@ -88,8 +90,8 @@ async fn boundary_dynamic_budget_exact_thresholds() {
         max_connections: 1,
         global_buffer_bytes: 128 * 1024,
         send_budget_ratio: 50,
-        max_send_buffer_bytes: 64 * 1024,
-        max_conn_recv_bytes: 64 * 1024,
+        max_send_buffer_bytes: Some(64 * 1024),
+        max_conn_recv_bytes: Some(64 * 1024),
         ..EndpointConfig::default()
     };
     base.validate().expect("exact 64 KiB per-pool floor must be valid");

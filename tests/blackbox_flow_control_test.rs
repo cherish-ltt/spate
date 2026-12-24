@@ -64,7 +64,7 @@ fn record_stream_frames(
 
 #[tokio::test]
 async fn flow_control_server_not_reading_bounds_memory_and_recovers() {
-    let server_cfg = EndpointConfig { max_conn_recv_bytes: 64 * 1024, ..quiet_config() };
+    let server_cfg = EndpointConfig { max_conn_recv_bytes: Some(64 * 1024), ..quiet_config() };
     let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg).await.expect("bind server");
     let server_addr = server.local_addr().expect("server addr");
     let client =
@@ -119,7 +119,7 @@ async fn flow_control_server_not_reading_bounds_memory_and_recovers() {
 
 #[tokio::test]
 async fn flow_control_dropped_stream_frees_credits_and_peer_stops() {
-    let server_cfg = EndpointConfig { max_conn_recv_bytes: 64 * 1024, ..quiet_config() };
+    let server_cfg = EndpointConfig { max_conn_recv_bytes: Some(64 * 1024), ..quiet_config() };
     let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg).await.expect("bind server");
     let server_addr = server.local_addr().expect("server addr");
     let client =
@@ -181,7 +181,7 @@ async fn flow_control_dropped_stream_frees_credits_and_peer_stops() {
 
 #[tokio::test]
 async fn flow_control_multi_stream_independent_blocking() {
-    let server_cfg = EndpointConfig { max_conn_recv_bytes: 256 * 1024, ..quiet_config() };
+    let server_cfg = EndpointConfig { max_conn_recv_bytes: Some(256 * 1024), ..quiet_config() };
     let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg).await.expect("bind server");
     let server_addr = server.local_addr().expect("server addr");
     let client =
@@ -261,7 +261,7 @@ async fn flow_control_multi_stream_independent_blocking() {
 
 #[tokio::test]
 async fn flow_control_connection_window_bounds_all_streams_and_recovers() {
-    let server_cfg = EndpointConfig { max_conn_recv_bytes: 80 * 1024, ..quiet_config() };
+    let server_cfg = EndpointConfig { max_conn_recv_bytes: Some(80 * 1024), ..quiet_config() };
     let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg).await.expect("bind server");
     let server_addr = server.local_addr().expect("server addr");
     let client =
@@ -342,7 +342,7 @@ async fn flow_control_connection_window_bounds_all_streams_and_recovers() {
 async fn flow_control_send_buffer_budget_blocks_and_releases_on_ack() {
     let raw = UdpSocket::bind("127.0.0.1:0").await.expect("raw bind");
     let raw_addr = raw.local_addr().expect("raw addr");
-    let client_cfg = EndpointConfig { max_send_buffer_bytes: 128 * 1024, ..quiet_config() };
+    let client_cfg = EndpointConfig { max_send_buffer_bytes: Some(128 * 1024), ..quiet_config() };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");
     let cid = 0xFC07_u64;
     let payload = common::make_payload(0xFC07, 256 * 1024);
@@ -570,7 +570,7 @@ async fn flow_control_single_stream_budget_scales_with_stream_count() {
     let raw_addr = raw.local_addr().expect("raw addr");
     let client = Endpoint::bind_with_config(
         "127.0.0.1:0",
-        EndpointConfig { max_send_buffer_bytes: 1024 * 1024, ..quiet_config() },
+        EndpointConfig { max_send_buffer_bytes: Some(1024 * 1024), ..quiet_config() },
     )
     .await
     .expect("bind client");
@@ -888,9 +888,10 @@ async fn flow_control_shared_send_pool_across_connections_and_idle_wakeup() {
     let client_cfg = EndpointConfig {
         global_buffer_bytes: 1024 * 1024,
         send_budget_ratio: 50,
+        single_conn_budget_ratio: 100,
         max_connections: 4,
-        max_send_buffer_bytes: 4 * 1024 * 1024,
-        max_conn_recv_bytes: 4 * 1024 * 1024,
+        max_send_buffer_bytes: Some(4 * 1024 * 1024),
+        max_conn_recv_bytes: Some(4 * 1024 * 1024),
         ..quiet_config()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");
@@ -1014,9 +1015,10 @@ async fn flow_control_send_budget_downgrade_preserves_buffered_data() {
     let client_cfg = EndpointConfig {
         global_buffer_bytes: 1024 * 1024,
         send_budget_ratio: 50,
+        single_conn_budget_ratio: 100,
         max_connections: 4,
-        max_send_buffer_bytes: 4 * 1024 * 1024,
-        max_conn_recv_bytes: 4 * 1024 * 1024,
+        max_send_buffer_bytes: Some(4 * 1024 * 1024),
+        max_conn_recv_bytes: Some(4 * 1024 * 1024),
         ..quiet_config()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");
@@ -1113,9 +1115,10 @@ async fn flow_control_shared_recv_pool_across_connections_and_idle_wakeup() {
     let server_cfg = EndpointConfig {
         global_buffer_bytes: 1024 * 1024,
         send_budget_ratio: 50,
+        single_conn_budget_ratio: 100,
         max_connections: 4,
-        max_send_buffer_bytes: 4 * 1024 * 1024,
-        max_conn_recv_bytes: 4 * 1024 * 1024,
+        max_send_buffer_bytes: Some(4 * 1024 * 1024),
+        max_conn_recv_bytes: Some(4 * 1024 * 1024),
         ..quiet_config()
     };
     let server = Endpoint::bind_with_config("127.0.0.1:0", server_cfg).await.expect("bind server");

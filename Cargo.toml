@@ -21,6 +21,9 @@ rustc-hash = "2.1.5"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 # 绑定前设置 IPv6 socket 选项（IPV6_V6ONLY）
 socket2 = "0.6.6"
+# Unix 平台批量 UDP 收发系统调用（macOS sendmsg_x/recvmsg_x、Linux sendmmsg/recvmmsg）
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.155"
 
 # 开发依赖
 [dev-dependencies]

@@ -31,6 +31,7 @@ use crate::protocol::{
 use crate::stream::{
     ConnFlowShared, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd, stream_send_limit,
 };
+use crate::udp_batch::{BatchSendItem, RxSlab, UDP_TX_BATCH_MAX, try_send_batch};
 
 const MAX_ACK_PNS_PER_FRAME: usize = 128;
 const MAX_RETX_ALIASES: usize = 4096;
@@ -1031,6 +1032,15 @@ impl SendBudget {
     }
 }
 
+struct PendingTx {
+    pn: u64,
+    stream_id: u64,
+    offset: u64,
+    data: Bytes,
+    header: [u8; 35],
+    is_fin: bool,
+}
+
 #[derive(Debug)]
 enum StreamSendOutcome {
     Frame(Frame, Option<usize>, bool),
@@ -1296,7 +1306,7 @@ struct ConnectionActor {
     streams: FxHashMap<u64, StreamState>,
     closed_streams: FxHashSet<u64>,
     send_buf: BytesMut,
-    recv_slab: BytesMut,
+    recv_rx: RxSlab,
     own_socket: bool,
     flush_waiters: Vec<oneshot::Sender<io::Result<()>>>,
     metrics: Arc<ConnectionMetrics>,
@@ -1396,7 +1406,7 @@ impl ConnectionActor {
             streams: FxHashMap::default(),
             closed_streams: FxHashSet::default(),
             send_buf: BytesMut::new(),
-            recv_slab: BytesMut::new(),
+            recv_rx: RxSlab::new(),
             own_socket: false,
             flush_waiters: Vec::new(),
             metrics: metrics.clone(),
@@ -2089,7 +2099,7 @@ impl ConnectionActor {
                 }
                 recv_res = recv_datagram_into_slab(
                     &self.socket,
-                    &mut self.recv_slab,
+                    &mut self.recv_rx.slab,
                     self.is_connected.then_some(self.peer_addr),
                 ), if self.own_socket => {
                     let Ok(src_addr) = recv_res else {
@@ -2142,7 +2152,7 @@ impl ConnectionActor {
         let mut batch = take_pkt_batch(&self.batch_pool);
         drain_slab_burst(
             &socket,
-            &mut self.recv_slab,
+            &mut self.recv_rx,
             connected.then_some(self.peer_addr),
             src_addr,
             |addr, dg| {
@@ -2599,12 +2609,152 @@ impl ConnectionActor {
     }
 
     async fn drain_ready_streams(&mut self, now: Instant, budget: usize) {
-        for _ in 0..budget {
-            if !self.can_send_more() || !self.can_pace_send(now) {
+        if self.config.outbound_filter.is_some()
+            || !self.pending_max_stream_data.is_empty()
+            || !self.pending_stop_sending.is_empty()
+            || self.pending_max_data
+            || self.reliability.has_pending_acks()
+            || self.pmtu.next_target().is_some()
+        {
+            for _ in 0..budget {
+                if !self.can_send_more() || !self.can_pace_send(now) {
+                    break;
+                }
+                let Some(stream_id) = self.ready_send_streams.pop_front() else { break };
+                self.send_one_from_stream(stream_id, now).await;
+            }
+            return;
+        }
+        self.drain_ready_streams_batched(now, budget).await;
+    }
+
+    async fn drain_ready_streams_batched(&mut self, now: Instant, budget: usize) {
+        let mut queued: Vec<PendingTx> = Vec::with_capacity(budget.min(UDP_TX_BATCH_MAX));
+        let mut inflight_add = 0usize;
+        let cwnd = self.reliability.cwnd_bytes();
+        let srtt = self.reliability.srtt();
+        let max_frames_bytes =
+            (19 + self.pmtu.chunk_size).min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN);
+
+        for _ in 0..budget.min(UDP_TX_BATCH_MAX) {
+            let cur_inflight = self.reliability.inflight_bytes() + inflight_add;
+            if cur_inflight > 0 && cur_inflight >= cwnd {
+                break;
+            }
+            if cur_inflight > 0 && !self.pacer.ready(now, srtt, cwnd) {
                 break;
             }
             let Some(stream_id) = self.ready_send_streams.pop_front() else { break };
-            self.send_one_from_stream(stream_id, now).await;
+            let (frame, armed_probe, is_fin) =
+                match self.next_stream_frame_capped(stream_id, self.pmtu.next_target(), usize::MAX)
+                {
+                    StreamSendOutcome::Frame(f, p, fin) => (f, p, fin),
+                    StreamSendOutcome::Blocked => {
+                        self.sync_flow_probe(Some(now), false);
+                        continue;
+                    },
+                    StreamSendOutcome::Empty => continue,
+                };
+            // Coalesce tiny multi-stream frames or handle PMTU probe via existing single-packet path.
+            if armed_probe.is_some()
+                || (!self.ready_send_streams.is_empty()
+                    && frame.encoded_len() + 20 <= max_frames_bytes)
+            {
+                self.flush_tx_batch(&mut queued, now).await;
+                if armed_probe.is_none()
+                    && !self.ready_send_streams.is_empty()
+                    && frame.encoded_len() + 20 <= max_frames_bytes
+                {
+                    self.send_coalesced_streams((stream_id, frame, is_fin), max_frames_bytes, now)
+                        .await;
+                } else {
+                    self.send_stream_frame_packet(frame, armed_probe, now).await;
+                    if is_fin {
+                        self.retire_if_done(stream_id);
+                    }
+                }
+                inflight_add = 0;
+                continue;
+            }
+            let Frame::Stream { stream_id: sid, offset, data } = frame else { continue };
+            let pn = self.reliability.alloc_pn();
+            let header = stream_wire_header(
+                PacketHeader { cid: self.cid, pn },
+                sid,
+                offset,
+                data.len() as u16,
+            );
+            let wire_len = 35 + data.len();
+            inflight_add += wire_len;
+            self.pacer.on_sent(now, wire_len, srtt, cwnd);
+            queued.push(PendingTx { pn, stream_id: sid, offset, data, header, is_fin });
+        }
+
+        if queued.is_empty() {
+            return;
+        }
+        let is_tail = queued.last().is_some_and(|p| p.is_fin)
+            || (self.ready_send_streams.is_empty()
+                && self.reliability.inflight_len() + queued.len() <= 12);
+        let tail_copies = self.tail_dup_copies(is_tail);
+        let tail_info = (tail_copies > 0).then(|| {
+            let last = queued.last().expect("non-empty");
+            (last.pn, last.stream_id, last.offset, last.data.clone())
+        });
+        self.flush_tx_batch(&mut queued, now).await;
+        if let Some((primary_pn, sid, off, payload)) = tail_info {
+            self.emit_tail_dups((primary_pn, sid, off), &payload, tail_copies, now).await;
+        }
+    }
+
+    async fn flush_tx_batch(&mut self, queued: &mut Vec<PendingTx>, now: Instant) {
+        if queued.is_empty() {
+            return;
+        }
+        let mut idx = 0usize;
+        let total = queued.len();
+        let (mut pkts_sent, mut bytes_sent) = (0u64, 0u64);
+        let mut items = [BatchSendItem { header: [0u8; 35], payload: &[] }; UDP_TX_BATCH_MAX];
+        while idx < total {
+            let n_rem = (total - idx).min(UDP_TX_BATCH_MAX);
+            for (slot, p) in items[..n_rem].iter_mut().zip(&queued[idx..idx + n_rem]) {
+                *slot = BatchSendItem { header: p.header, payload: &p.data };
+            }
+            match try_send_batch(
+                &self.socket,
+                &self.peer_sockaddr,
+                self.is_connected,
+                &items[..n_rem],
+            ) {
+                Ok(n) if n > 0 => {
+                    for p in &queued[idx..idx + n] {
+                        pkts_sent += 1;
+                        bytes_sent += (35 + p.data.len()) as u64;
+                    }
+                    idx += n;
+                },
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if self.socket.writable().await.is_err() {
+                        break;
+                    }
+                },
+                Err(_) => break,
+            }
+        }
+        if pkts_sent > 0 {
+            self.last_activity = now;
+            self.metrics.pkts_sent.fetch_add(pkts_sent, Ordering::Relaxed);
+            self.metrics.bytes_sent.fetch_add(bytes_sent, Ordering::Relaxed);
+        }
+        for p in queued.drain(..) {
+            let wire_len = 35 + p.data.len();
+            let mut frames = self.reliability.frame_vec();
+            frames.push(Frame::Stream { stream_id: p.stream_id, offset: p.offset, data: p.data });
+            self.reliability.insert_inflight(p.pn, now, wire_len, frames);
+            if p.is_fin {
+                self.retire_if_done(p.stream_id);
+            }
         }
     }
 

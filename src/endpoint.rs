@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use crate::budget::{BudgetPool, RECV_CONN_FLOOR, SEND_CONN_FLOOR, broken_pipe, pool_split};
 use crate::connection::{Connection, ConnectionIngress, spawn_connection};
 use crate::protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
+use crate::udp_batch::{RxSlab, try_recv_batch};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 128;
 const DEMUX_SLAB_INIT: usize = 64 * 1024;
@@ -651,8 +652,8 @@ impl DemuxRouter {
         Ok(conn)
     }
 
-    fn drain_slot(&mut self, idx: usize, sock: &UdpSocket, slab: &mut BytesMut, src: SocketAddr) {
-        drain_slab_burst(sock, slab, self.connected_peers[idx], src, |addr, dg| {
+    fn drain_slot(&mut self, idx: usize, sock: &UdpSocket, rx: &mut RxSlab, src: SocketAddr) {
+        drain_slab_burst(sock, rx, self.connected_peers[idx], src, |addr, dg| {
             self.dispatch(idx, addr, dg);
         });
         self.flush();
@@ -689,6 +690,7 @@ pub(crate) async fn recv_datagram_into_slab(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn try_recv_datagram_into_slab(
     socket: &UdpSocket,
     slab: &mut BytesMut,
@@ -703,19 +705,17 @@ pub(crate) fn try_recv_datagram_into_slab(
 
 pub(crate) fn drain_slab_burst(
     socket: &UdpSocket,
-    slab: &mut BytesMut,
+    rx: &mut RxSlab,
     connected_peer: Option<SocketAddr>,
-    mut src_addr: SocketAddr,
+    src_addr: SocketAddr,
     mut on_datagram: impl FnMut(SocketAddr, Bytes),
 ) {
-    for i in 0..64 {
-        on_datagram(src_addr, slab.split().freeze());
-        if i == 63 {
-            break;
-        }
-        match try_recv_datagram_into_slab(socket, slab, connected_peer) {
-            Ok(addr) => src_addr = addr,
-            Err(_) => break,
+    on_datagram(src_addr, rx.slab.split().freeze());
+    let mut rem = 63usize;
+    while rem > 0 {
+        match try_recv_batch(socket, rx, connected_peer, rem, &mut on_datagram) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => rem = rem.saturating_sub(n),
         }
     }
 }
@@ -738,21 +738,21 @@ async fn run_demux(
 ) {
     let mut shutdown_reply = None;
     let [s0, s1] = router.listen_pair();
-    let (mut slab0, mut slab1) = (BytesMut::new(), BytesMut::new());
+    let (mut rx0, mut rx1) = (RxSlab::new(), RxSlab::new());
 
     loop {
         let [c0, c1] = router.connected_peers;
         tokio::select! {
-            res0 = recv_slot(s0.as_ref(), &mut slab0, c0), if s0.is_some() => {
+            res0 = recv_slot(s0.as_ref(), &mut rx0.slab, c0), if s0.is_some() => {
                 let Ok(src) = res0 else { break; };
                 if let Some(sock) = s0.as_ref() {
-                    router.drain_slot(0, sock, &mut slab0, src);
+                    router.drain_slot(0, sock, &mut rx0, src);
                 }
             }
-            res1 = recv_slot(s1.as_ref(), &mut slab1, c1), if s1.is_some() => {
+            res1 = recv_slot(s1.as_ref(), &mut rx1.slab, c1), if s1.is_some() => {
                 let Ok(src) = res1 else { break; };
                 if let Some(sock) = s1.as_ref() {
-                    router.drain_slot(1, sock, &mut slab1, src);
+                    router.drain_slot(1, sock, &mut rx1, src);
                 }
             }
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {

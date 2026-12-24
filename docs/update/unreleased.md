@@ -3,3 +3,9 @@
 > 本文件统一记录尚未发版的改动；每次发布新版本时，将本文件内容整理并入对应 `docs/update/v<版本号>.md`，随后清空本文件。当前已发布版本：`v0.2.2026122315`。
 
 ## 变更记录
+
+- **拥塞窗口重构为按字节管理与轻量 Pacing（Issue #29，commit `f7f0f7e`、`10f69a6`）**：
+  - `ReliabilityState` 底层彻底改为按整包实际发送字节管理拥塞窗口（`cwnd_bytes` / `inflight_bytes`），解决标准公网 MTU（1500B / `1337B` 载荷）下旧版 `max_cwnd = 256` 将在途窗口锁死在 `~334 KiB` 的问题；同步将 `EndpointConfig` 切换为纯字节配置（`initial_cwnd_bytes = 128 KiB`、`min_cwnd_bytes = 16 KiB`、上限统一为 `max_inflight_bytes = 2 MiB`，移除 `max_cwnd`），`ConnectionStats` 改为 `cwnd_bytes`，小 `max_inflight_bytes` 运行时自动钳制并保留 `inflight_bytes == 0` 放行防死锁。
+  - 修复 `retransmit_pns_inner` 中非拥塞丢包恢复的 `.max(self.max_cwnd * 3 / 4)` 反向拉升隐患，改为 `(cwnd_bytes * 15 / 16).max(min_cwnd_bytes)`。
+  - 新增轻量级字节令牌桶 Pacing（`BytePacer`，按 `cwnd_bytes / srtt * 1.25` 平滑发送、`32 KiB` 突发上限、`srtt < 1ms` 自动绕过）并在 `bind_udp_socket` 尝试申请 `2 MiB` 内核收发缓冲，在 OrbStack Debian13 Linux 环境下将 50ms/100ms 公网 MTU 4 MiB 传输重传率从 `63.14%` 降至 `0.66%–3.12%`，吞吐提升至 `8.26–8.45 MiB/s`（50ms）与 `5.01–5.20 MiB/s`（100ms）。
+  - 将 `tests/common/rtt_proxy.rs` 升级为保序 FIFO 延迟代理并支持可选 MTU 上限（`1472B`），在 `tests/blackbox_rtt_test.rs` 新增 4 MiB 公网 MTU 持续传输回归测试（共 6 个测试），并在 `benches/spate_bench.rs` 新增 `spate_rtt_internet_mtu_throughput` 基准组。

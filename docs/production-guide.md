@@ -10,10 +10,9 @@
 | `rto` | `70 ms` | 初始 RTO 与自适应 RTO 上限；未测出 RTT 前按该值指数退避，测得 RTT 后使用计入 `ack_delay` 的自适应 PTO 并配合约 `2×RTT` 的 Tail Loss Probe |
 | `ack_delay` | `5 ms` | 延迟 ACK 合并定时器，同时计入已测 RTT 后的 PTO 基数 |
 | `ack_batch_threshold` | `8` | 累计待确认包数达到阈值后立即发送 ACK |
-| `initial_cwnd` | `64` | 初始拥塞窗口（包数） |
-| `min_cwnd` | `8` | 拥塞恢复下限窗口（包数） |
-| `max_cwnd` | `256` | 最大在途包窗口（按基础 `1337B` 计 `256 * 1337B ≈ 334 KiB`；DPLPMTUD 升至 `4096B` 时约 `1 MiB`，升至最大分片 `9181B` 时由 `max_inflight_bytes = 2 MiB` 兜底，兼顾吞吐与排队可控） |
-| `max_inflight_bytes` | `2 MiB` | 单连接在途字节上限（必须大于 0）；高延迟大带宽链路可按“带宽 × RTT”调大，结合 `max_connections` 评估内存占用 |
+| `initial_cwnd_bytes` | `128 KiB` | 初始拥塞窗口（字节，按整包实际发送字节计）；若大于 `max_inflight_bytes` 则运行时自动钳制 |
+| `min_cwnd_bytes` | `16 KiB` | 拥塞恢复下限窗口（字节）；若大于 `max_inflight_bytes` 则运行时自动钳制 |
+| `max_inflight_bytes` | `2 MiB` | 单连接在途字节上限兼最大拥塞窗口（必须大于 0）；无论公网 `1337B` 小包还是巨帧大包均按字节一致计量；高延迟大带宽链路可按“带宽 × RTT”调大，结合 `max_connections` 评估内存占用 |
 | `fast_loss_threshold` | `Some(3)` | 包序号跳跃快速重传阈值；设为 `None` 可关闭 |
 | `max_connections` | `1_024` | 单 `Endpoint` 允许的最大活跃连接数（防新 CID 洪泛耗尽内存） |
 | `max_concurrent_streams` | `256` | 单连接同时活跃的最大双向流数量 |
@@ -64,7 +63,7 @@
 - `packets_retransmitted`
 - `migrations`
 - `srtt_us`（平滑 RTT，微秒）
-- `cwnd`（当前拥塞窗口）
+- `cwnd_bytes`（当前拥塞窗口，单位：字节）
 - `send_buffered_bytes`（当前占用发送缓冲预算的字节数：已接受但尚未连续确认）
 - `recv_buffered_bytes`（当前已接收但应用尚未读取的字节数）
 
@@ -77,7 +76,7 @@
 - **MTU 选型**：
   - **公网、跨地域专线、容器 Overlay（VXLAN/Flannel）或 PPPoE/VPN 链路**：实际路径 MTU 常在 `1400–1450` 字节，若单包超过路径 MTU 将触发 IP 分片（任意分片丢失即导致整包作废）。默认 `max_chunk_size = 1337` 可保证 IPv4 总包长 `<= 1400B`，免分片通用最稳妥（若走纯 IPv6 公网可收紧至 `1317`）；长流在路径支持时由 RFC 8899 DPLPMTUD 自动升至 `4096 → 8960`，若中间链路丢弃大包则自动拆分重传回 `max_chunk_size` 并停止继续上探，连接迁移自动重置。
   - **同 VPC 内网高速传输**：Linux 云主机网卡 MTU（如 `eth0`）本身可通过 `ip link set dev eth0 mtu <val>` 调整，主流云厂商（AWS Jumbo Frames 9001、阿里云/腾讯云 VPC 内网 1500 或部分支持巨帧实例）在确认全路径支持巨帧后，默认由 DPLPMTUD 自动试探至 `8960` 获取吞吐提升，也可手动将 `max_chunk_size` 调大至 `8192` 固定大包发送。
-- **UDP 缓冲区调优**：若在生产高并发或大 `max_chunk_size` 场景下进一步增大 `max_cwnd`，建议适当调大系统 UDP 接收缓冲区以避免内核队列溢出丢包：
+- **UDP 缓冲区调优**：Spate 在绑定监听 socket 时会自动尝试申请 `2 MiB` 内核收发缓冲（系统上限不足时静默降级）并配合字节级 Pacing 平滑发包；若在生产高并发或超大 `max_inflight_bytes` 场景下仍观测到内核丢包，建议适当调大系统 UDP 接收缓冲区：
 
 - **macOS**：检查 `sysctl net.inet.udp.recvspace` 与 `net.inet.udp.maxdgram`。
 - **Linux**：调整 `net.core.rmem_max`、`net.core.rmem_default`、`net.core.wmem_max` 与 `net.core.netdev_max_backlog`。

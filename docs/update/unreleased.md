@@ -4,6 +4,9 @@
 
 ## 变更记录
 
+- **统一 50% / 70% 丢包基准传输量为 10 MiB（commit `980f5d5`）**：
+  - 将 `benches/spate_bench.rs` 中 `spate_loss_throughput` 的 `50pct`（原 `5 MiB`）与 `70pct`（原 `1 MiB`）统一改为 `10 MiB` 传输量，实测吞吐提升至 **`629.4 MiB/s`**（`15.89 ms`）与 **`491.4 MiB/s`**（`20.35 ms`），同步更新 `README.md` 与 `docs/benchmarks.md`。
+
 - **新增 16 MiB 公网 MTU 大载荷 RTT 基准组并统一 RTT 测试档位为 10–300ms（commit `2570f3f`）**：
   - 将 `benches/spate_bench.rs`、`tests/blackbox_rtt_test.rs` 及 `AGENTS.md` 中的 RTT 测试档位统一调整为 `10 / 50 / 100 / 200 / 300ms`（移除 `400–700ms` 档位）。
   - 在 `benches/spate_bench.rs` 新增长期基准组 `spate_rtt_large_throughput`（16 MiB 单流、公网 1500B MTU / `1472B` UDP 载荷、10–300ms RTT），实测吞吐 `63.39 / 23.99 / 12.87 / 6.81 / 4.57 MiB/s`，并同步更新 `README.md` 性能概览与 `docs/benchmarks.md`。

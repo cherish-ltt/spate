@@ -12,13 +12,15 @@ use tokio::sync::oneshot;
 #[path = "../tests/common/rtt_proxy.rs"]
 mod rtt_proxy;
 
-use rtt_proxy::spawn_rtt_proxy;
+use rtt_proxy::{STANDARD_INTERNET_UDP_PAYLOAD, spawn_rtt_proxy, spawn_rtt_proxy_with_mtu};
 
 const TRANSFER_BYTES: usize = 50 * 1024 * 1024; // 50 MB
 const LOSS_TRANSFER_BYTES: usize = 10 * 1024 * 1024; // 10 MB
 const RTT_CASES_MS: [u64; 9] = [10, 50, 100, 200, 300, 400, 500, 600, 700];
 const RTT_ECHO_BYTES: usize = 3 * 1024;
 const RTT_BULK_BYTES: usize = 128 * 1024;
+const RTT_INTERNET_MTU_BULK_BYTES: usize = 4 * 1024 * 1024;
+const RTT_INTERNET_MTU_CASES_MS: [u64; 2] = [50, 100];
 
 /// Lock-free xorshift64* packet-drop filter for deterministic loss benchmarks.
 fn make_loss_filter(loss_rate: f64, seed: u64) -> OutboundFilter {
@@ -205,6 +207,44 @@ async fn rtt_bulk_once(rtt: Duration) -> usize {
     payload.len()
 }
 
+async fn rtt_internet_mtu_bulk_once(rtt: Duration) -> usize {
+    let cfg = EndpointConfig { log_migrations: false, ..EndpointConfig::default() };
+    let server = Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let proxy =
+        spawn_rtt_proxy_with_mtu(server_addr, rtt, Some(STANDARD_INTERNET_UDP_PAYLOAD)).await;
+    let payload = vec![0x3Du8; RTT_INTERNET_MTU_BULK_BYTES];
+    let expected_len = payload.len();
+
+    let server_task = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap();
+        let mut stream = conn.accept_stream().await.unwrap();
+        let mut total = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        assert_eq!(total, expected_len);
+        (server, conn)
+    });
+
+    let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
+    let conn = client.connect(proxy.addr, 0x5254_5405).await.unwrap();
+    let mut stream = conn.open_stream(1).await.unwrap();
+    stream.write_all(&payload).await.unwrap();
+    stream.finish().await.unwrap();
+    conn.flush().await.unwrap();
+
+    let (_server, _srv_conn) = server_task.await.unwrap();
+    client.close().await;
+    drop((stream, conn, proxy));
+    payload.len()
+}
+
 fn bench_rtt_scenarios(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
 
@@ -230,6 +270,20 @@ fn bench_rtt_scenarios(c: &mut Criterion) {
         });
     }
     bulk.finish();
+
+    let mut internet_bulk = c.benchmark_group("spate_rtt_internet_mtu_throughput");
+    internet_bulk.sample_size(10);
+    internet_bulk.warm_up_time(Duration::from_millis(200));
+    internet_bulk.measurement_time(Duration::from_secs(3));
+    internet_bulk.throughput(Throughput::Bytes(RTT_INTERNET_MTU_BULK_BYTES as u64));
+    for ms in RTT_INTERNET_MTU_CASES_MS {
+        internet_bulk.bench_with_input(
+            BenchmarkId::from_parameter(format!("{ms}ms")),
+            &ms,
+            |b, &ms| b.iter(|| rt.block_on(rtt_internet_mtu_bulk_once(Duration::from_millis(ms)))),
+        );
+    }
+    internet_bulk.finish();
 }
 
 criterion_group!(benches, bench_single_stream_50mb, bench_loss_scenarios, bench_rtt_scenarios);

@@ -88,26 +88,34 @@ async fn main() -> std::io::Result<()> {
 
 ## 性能概览（10–700ms RTT 延迟代理实测，Apple M1 Pro macOS）
 
-性能验收与后续更新以带 RTT 的实测结果为主。以下为 `docs/benchmarks.md` 第 9 节当前默认配置的 release 基准实测（默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD、`initial_cwnd = 64` / `max_cwnd = 256` 窗口、`global_buffer_bytes = 256 MiB` 按 `50%` 拆分为发送/接收池并按活跃连接数动态均分、每连接发送/接收上限 `2 MiB`、`max_inflight_bytes = 2 MiB`、保底 `64 KiB`；每档 10 samples，本地 UDP 延迟代理按 `RTT / 2` 双向注入；波动与多路复用对比见第 9 节）：
+性能验收与后续更新以带 RTT 的实测结果为主。以下为当前默认配置（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD、按字节拥塞窗口 `initial_cwnd_bytes = 128 KiB` / `min_cwnd_bytes = 16 KiB` + 轻量 `BytePacer`、`global_buffer_bytes = 256 MiB` 按 `50%` 拆分为发送/接收池、单连 `60%` 封顶、每连接收发与在途预算默认 `None` 从 `2 MiB` 起步双向按需自扩）的 release 基准实测（每档 10 samples，本地保序 FIFO UDP 延迟代理按 `RTT / 2` 双向注入；详见 [docs/benchmarks.md](docs/benchmarks.md) 第 10–11 节）：
 
 | RTT | `spate_rtt_latency` 中位耗时（3×1KB 回显） | `spate_rtt_throughput` 中位耗时（128 KiB 单向） | `spate_rtt_throughput` 吞吐 |
 | ---: | ---: | ---: | ---: |
-| 10ms | 17.58 ms | 40.60 ms | 3.08 MiB/s |
-| 50ms | 58.35 ms | 134.92 ms | 948.7 KiB/s |
-| 100ms | 105.73 ms | 265.16 ms | 482.7 KiB/s |
-| 200ms | 208.11 ms | 419.38 ms | 305.2 KiB/s |
-| 300ms | 304.95 ms | 653.72 ms | 195.8 KiB/s |
-| 400ms | 411.20 ms | 901.03 ms | 142.1 KiB/s |
-| 500ms | 506.98 ms | 1.1713 s | 109.3 KiB/s |
-| 600ms | 606.95 ms | 1.2199 s | 104.9 KiB/s |
-| 700ms | 706.43 ms | 1.4921 s | 85.8 KiB/s |
+| 10ms | 16.21 ms | 37.65 ms | 3.32 MiB/s |
+| 50ms | 58.33 ms | 123.11 ms | 1.02 MiB/s |
+| 100ms | 108.74 ms | 224.93 ms | 569.1 KiB/s |
+| 200ms | 206.97 ms | 438.74 ms | 291.7 KiB/s |
+| 300ms | 308.70 ms | 646.28 ms | 198.1 KiB/s |
+| 400ms | 407.41 ms | 862.70 ms | 148.4 KiB/s |
+| 500ms | 508.40 ms | 1.0683 s | 119.8 KiB/s |
+| 600ms | 609.76 ms | 1.2801 s | 100.0 KiB/s |
+| 700ms | 709.38 ms | 1.4884 s | 86.0 KiB/s |
 
-> 注：RTT 基准每次迭代包含本地端点创建/关闭与 PMTU 状态推进，不等同于真实公网表现；高 RTT 吞吐档受本地调度与初始重传随机性影响，单次运行间波动可达 10–30%。本次全部 RTT 档与历史保存基线的 Criterion 对比 `p > 0.05`，无统计显著退化；完整方法、10–700ms 黑盒测试延迟与重传数据及新默认配置内存实测见 [docs/benchmarks.md](docs/benchmarks.md)。
+大载荷与公网 1500B MTU 持续传输实测（同机默认配置）：
+
+| 场景 | 中位耗时 | 吞吐量 | 备注 |
+| :--- | ---: | ---: | :--- |
+| 公网 1500B MTU（`1472B` UDP 载荷）4 MiB @ 50ms RTT | 410.53 ms | **9.74 MiB/s** | `spate_rtt_internet_mtu_throughput`（10 samples） |
+| 公网 1500B MTU（`1472B` UDP 载荷）4 MiB @ 100ms RTT | 762.66 ms | **5.24 MiB/s** | 10 次连续实测重传率 `0.54%–4.36%`（中位 `0.66%`） |
+| 单客户端单流 16 MiB @ 50ms RTT（默认弹性池） | ~540–590 ms | **27.07–29.79 MiB/s** | `cwnd_bytes` 自动扩至 `5.9–8.4 MiB`，突破旧 `2 MiB` 上限 |
+
+> 注：RTT 基准每次迭代包含本地端点创建/关闭与 PMTU 状态推进，不等同于真实公网表现；高 RTT 吞吐档受本地调度与初始重传随机性影响，单次运行间存在一定波动。完整方法、Linux（OrbStack）公网 MTU 对照、多路复用、每连接内存与全量回归数据见 [docs/benchmarks.md](docs/benchmarks.md)。
 
 <details>
-<summary>0 RTT 本地回环吞吐（参考，非主要验收）</summary>
+<summary>0 RTT 本地回环吞吐（历史参考，非主要验收）</summary>
 
-默认 `max_chunk_size = 1337` + RFC 8899 DPLPMTUD，`64/256` 窗口，Apple M1 Pro macOS 本地回环（当前默认配置 release 基准实测；测试时系统负载偏高，丢包档波动较大，仅作参考）：
+历史默认配置（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD，`64/256` 窗口）在 Apple M1 Pro macOS 本地回环的 release 基准实测（测试时系统负载偏高，丢包档波动较大，仅作参考）：
 
 | 场景 | 传输量 | 平均耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
 | :--- | :--- | :--- | :--- | :--- |

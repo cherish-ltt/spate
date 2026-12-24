@@ -35,6 +35,8 @@ const MAX_ACK_PNS_PER_FRAME: usize = 128;
 const MAX_RETX_ALIASES: usize = 4096;
 const WRITE_CHANNEL_CAPACITY: usize = 8;
 const FLOW_PROBE_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const PACING_BURST_BYTES: usize = 32 * 1024;
+const PACING_MIN_SRTT: Duration = Duration::from_millis(1);
 const PMTU_MAX_CANDIDATE: usize = MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19;
 const PMTU_PROBE_CANDIDATES: [usize; 2] = [4096, PMTU_MAX_CANDIDATE];
 const PMTU_WARMUP_ACKS: u64 = 2;
@@ -80,6 +82,69 @@ fn put_ack_wire(out: &mut [u8], largest_acked: u64, acked_pns: &[u64]) -> usize 
         out[pos..pos + 8].copy_from_slice(&pn.to_be_bytes());
     }
     11 + acked_pns.len() * 8
+}
+
+#[derive(Debug)]
+struct BytePacer {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl BytePacer {
+    fn new(now: Instant) -> Self {
+        Self { tokens: PACING_BURST_BYTES as f64, last_refill: now }
+    }
+
+    #[inline]
+    fn rate_bps(srtt: Option<Duration>, cwnd_bytes: usize) -> Option<f64> {
+        let srtt = srtt.filter(|&s| s >= PACING_MIN_SRTT)?;
+        let rate = (cwnd_bytes as f64 / srtt.as_secs_f64()) * 1.25;
+        (rate > 1.0).then_some(rate)
+    }
+
+    #[inline]
+    fn refill(&mut self, now: Instant, rate_bps: f64, burst: usize) {
+        let dt = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        if dt > 0.0 {
+            self.tokens = (self.tokens + dt * rate_bps).min(burst as f64);
+            self.last_refill = now;
+        }
+    }
+
+    #[inline]
+    fn ready(&mut self, now: Instant, srtt: Option<Duration>, cwnd_bytes: usize) -> bool {
+        let Some(rate) = Self::rate_bps(srtt, cwnd_bytes) else {
+            return true;
+        };
+        self.refill(now, rate, PACING_BURST_BYTES);
+        self.tokens >= 1.0
+    }
+
+    #[inline]
+    fn on_sent(&mut self, now: Instant, bytes: usize, srtt: Option<Duration>, cwnd_bytes: usize) {
+        let Some(rate) = Self::rate_bps(srtt, cwnd_bytes) else {
+            self.last_refill = now;
+            return;
+        };
+        self.refill(now, rate, PACING_BURST_BYTES);
+        self.tokens -= bytes as f64;
+    }
+
+    #[inline]
+    fn next_ready_at(
+        &mut self,
+        now: Instant,
+        srtt: Option<Duration>,
+        cwnd_bytes: usize,
+    ) -> Option<Instant> {
+        let rate = Self::rate_bps(srtt, cwnd_bytes)?;
+        self.refill(now, rate, PACING_BURST_BYTES);
+        if self.tokens >= 1.0 {
+            return None;
+        }
+        let deficit = 1.0 - self.tokens;
+        Some(now + Duration::from_secs_f64((deficit / rate).max(0.000_05)))
+    }
 }
 
 #[derive(Debug)]
@@ -156,16 +221,17 @@ enum PtoMode {
 #[derive(Debug, Default)]
 pub struct ReliabilityState {
     next_pn: u64,
-    pub inflight_packets: BTreeMap<u64, (Instant, Vec<Frame>)>,
+    pub inflight_packets: BTreeMap<u64, (Instant, usize, Vec<Frame>)>,
+    inflight_bytes: usize,
     pending_mask: u128,
     pending_overflow: Vec<u64>,
     recent_mask: u128,
     largest_received_pn: u64,
     largest_acked_pn: u64,
     recovery_end_pn: u64,
-    cwnd: usize,
-    min_cwnd: usize,
-    max_cwnd: usize,
+    cwnd_bytes: usize,
+    min_cwnd_bytes: usize,
+    max_cwnd_bytes: usize,
     fast_loss_threshold: Option<u64>,
     srtt: Option<Duration>,
     latest_rtt: Option<Duration>,
@@ -175,28 +241,32 @@ pub struct ReliabilityState {
     tlp_probe_done: bool,
     loss_ewma: u32,
     dup_group: FxHashMap<u64, u64>,
-    retx_aliases: FxHashMap<u64, (u64, Instant)>,
+    retx_aliases: FxHashMap<u64, (u64, Instant, usize)>,
     acked_stream_data: Vec<(u64, u64, u64)>,
     frame_pool: Vec<Vec<Frame>>,
     scan_scratch: Vec<u64>,
     group_scratch: Vec<u64>,
 }
 
+fn frames_wire_len(frames: &[Frame]) -> usize {
+    PACKET_HEADER_LEN + frames.iter().map(Frame::encoded_len).sum::<usize>()
+}
+
 impl ReliabilityState {
-    /// Creates a new reliability state machine with the specified window and loss parameters.
+    /// Creates a new reliability state machine with byte-based congestion window parameters.
     pub fn new(
-        initial_cwnd: usize,
-        min_cwnd: usize,
-        max_cwnd: usize,
+        initial_cwnd_bytes: usize,
+        min_cwnd_bytes: usize,
+        max_cwnd_bytes: usize,
         fast_loss_threshold: Option<u64>,
     ) -> Self {
-        let min_cwnd = min_cwnd.max(1);
-        let max_cwnd = max_cwnd.max(min_cwnd);
+        let max_cwnd_bytes = max_cwnd_bytes.max(1);
+        let min_cwnd_bytes = min_cwnd_bytes.clamp(1, max_cwnd_bytes);
         Self {
             next_pn: 1,
-            cwnd: initial_cwnd.clamp(min_cwnd, max_cwnd),
-            min_cwnd,
-            max_cwnd,
+            cwnd_bytes: initial_cwnd_bytes.clamp(min_cwnd_bytes, max_cwnd_bytes),
+            min_cwnd_bytes,
+            max_cwnd_bytes,
             fast_loss_threshold,
             ..Self::default()
         }
@@ -207,14 +277,17 @@ impl ReliabilityState {
         self.next_pn += 1;
         pn
     }
-    pub fn cwnd(&self) -> usize {
-        self.cwnd
+    pub fn cwnd_bytes(&self) -> usize {
+        self.cwnd_bytes
     }
     pub fn inflight_len(&self) -> usize {
         self.inflight_packets.len()
     }
+    pub fn inflight_bytes(&self) -> usize {
+        self.inflight_bytes
+    }
     pub fn can_send(&self) -> bool {
-        self.inflight_packets.len() < self.cwnd
+        self.inflight_bytes == 0 || self.inflight_bytes < self.cwnd_bytes
     }
     #[inline]
     pub fn has_pending_acks(&self) -> bool {
@@ -228,11 +301,36 @@ impl ReliabilityState {
         self.srtt
     }
 
+    #[inline]
+    pub(crate) fn insert_inflight(
+        &mut self,
+        pn: u64,
+        now: Instant,
+        wire_bytes: usize,
+        frames: Vec<Frame>,
+    ) {
+        if let Some((_, old_bytes, old_frames)) =
+            self.inflight_packets.insert(pn, (now, wire_bytes, frames))
+        {
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(old_bytes);
+            self.recycle_frame_vec(old_frames);
+        }
+        self.inflight_bytes = self.inflight_bytes.saturating_add(wire_bytes);
+    }
+
+    #[inline]
+    pub(crate) fn remove_inflight(&mut self, pn: u64) -> Option<(Instant, usize, Vec<Frame>)> {
+        let entry = self.inflight_packets.remove(&pn)?;
+        self.inflight_bytes = self.inflight_bytes.saturating_sub(entry.1);
+        Some(entry)
+    }
+
     /// Records a sent packet into `inflight_packets` if and only if it carries at least one
     /// ack-eliciting frame.
     pub fn on_packet_sent(&mut self, pn: u64, now: Instant, frames: Vec<Frame>) {
         if frames.iter().any(|f| f.is_ack_eliciting()) {
-            self.inflight_packets.insert(pn, (now, frames));
+            let wire_bytes = frames_wire_len(&frames);
+            self.insert_inflight(pn, now, wire_bytes, frames);
         } else {
             self.recycle_frame_vec(frames);
         }
@@ -383,22 +481,23 @@ impl ReliabilityState {
     }
 
     #[inline]
-    fn retire_acked_pn(&mut self, pn: u64) -> Option<Instant> {
-        let (sent_at, retired_frames) =
-            if let Some((sent_at, mut frames)) = self.inflight_packets.remove(&pn) {
-                if !self.dup_group.is_empty()
-                    && let Some(gid) = self.dup_group.remove(&pn)
-                {
-                    self.remove_dup_group(gid, &mut frames, false);
-                }
-                (sent_at, frames)
-            } else if let Some((gid, orig_sent_at)) = self.retx_aliases.remove(&pn) {
-                let mut frames = self.frame_vec();
-                self.remove_dup_group(gid, &mut frames, true);
-                (orig_sent_at, frames)
-            } else {
-                return None;
-            };
+    fn retire_acked_pn(&mut self, pn: u64) -> Option<(Instant, usize)> {
+        let (sent_at, wire_bytes, retired_frames) = if let Some((sent_at, wire_bytes, mut frames)) =
+            self.remove_inflight(pn)
+        {
+            if !self.dup_group.is_empty()
+                && let Some(gid) = self.dup_group.remove(&pn)
+            {
+                self.remove_dup_group(gid, &mut frames, false);
+            }
+            (sent_at, wire_bytes, frames)
+        } else if let Some((gid, orig_sent_at, orig_wire_bytes)) = self.retx_aliases.remove(&pn) {
+            let mut frames = self.frame_vec();
+            self.remove_dup_group(gid, &mut frames, true);
+            (orig_sent_at, orig_wire_bytes, frames)
+        } else {
+            return None;
+        };
         for frame in &retired_frames {
             if let Frame::Stream { stream_id, offset, data } = frame
                 && !data.is_empty()
@@ -407,7 +506,7 @@ impl ReliabilityState {
             }
         }
         self.recycle_frame_vec(retired_frames);
-        Some(sent_at)
+        Some((sent_at, wire_bytes))
     }
 
     /// Retires all siblings in duplicate group `gid`. Sibling frames are copies of the primary
@@ -425,7 +524,7 @@ impl ReliabilityState {
         let mut collected = !collect_frames;
         for sib in siblings.drain(..) {
             self.dup_group.remove(&sib);
-            if let Some((_, mut frames)) = self.inflight_packets.remove(&sib) {
+            if let Some((_, _, mut frames)) = self.remove_inflight(sib) {
                 if !collected {
                     retired_frames.append(&mut frames);
                     collected = true;
@@ -436,7 +535,7 @@ impl ReliabilityState {
         siblings.clear();
         self.group_scratch = siblings;
         if !self.retx_aliases.is_empty() {
-            self.retx_aliases.retain(|_, (g, _)| *g != gid);
+            self.retx_aliases.retain(|_, (g, _, _)| *g != gid);
         }
     }
 
@@ -447,12 +546,13 @@ impl ReliabilityState {
         adaptive: bool,
     ) -> usize {
         self.largest_acked_pn = self.largest_acked_pn.max(largest_acked);
-        let (mut newly_acked, mut best) = (0usize, None::<(u64, Instant)>);
+        let (mut newly_acked, mut acked_bytes, mut best) = (0usize, 0usize, None::<(u64, Instant)>);
         for pn in std::iter::once(largest_acked)
             .chain(acked_pns.iter().copied().filter(|&pn| pn != largest_acked))
         {
-            if let Some(s) = self.retire_acked_pn(pn) {
+            if let Some((s, bytes)) = self.retire_acked_pn(pn) {
                 newly_acked += 1;
+                acked_bytes = acked_bytes.saturating_add(bytes);
                 if pn == largest_acked || best.is_none_or(|(b, _)| b != largest_acked && pn > b) {
                     best = Some((pn, s));
                 }
@@ -465,9 +565,12 @@ impl ReliabilityState {
             (0..newly_acked.min(16)).for_each(|_| self.loss_ewma = (self.loss_ewma * 31) >> 5);
             self.pto_backoff *= u32::from(!adaptive);
             self.tlp_probe_done = false;
-            let growth =
-                if adaptive && !self.is_congested() { newly_acked * 2 } else { newly_acked };
-            self.cwnd = (self.cwnd + growth).min(self.max_cwnd);
+            let growth = if adaptive && !self.is_congested() {
+                acked_bytes.saturating_mul(2)
+            } else {
+                acked_bytes
+            };
+            self.cwnd_bytes = self.cwnd_bytes.saturating_add(growth).min(self.max_cwnd_bytes);
         }
         newly_acked
     }
@@ -491,7 +594,7 @@ impl ReliabilityState {
         if !self
             .inflight_packets
             .first_key_value()
-            .is_some_and(|(&pn, &(sent_at, _))| is_lost(pn, sent_at))
+            .is_some_and(|(&pn, &(sent_at, _, _))| is_lost(pn, sent_at))
         {
             return Vec::new();
         }
@@ -500,7 +603,7 @@ impl ReliabilityState {
         lost_pns.extend(
             self.inflight_packets
                 .iter()
-                .filter(|&(&pn, &(sent_at, _))| is_lost(pn, sent_at))
+                .filter(|&(&pn, &(sent_at, _, _))| is_lost(pn, sent_at))
                 .map(|(&pn, _)| pn),
         );
         let fast_extra = match (adaptive && !self.is_congested(), lost_pns.len(), self.loss_ewma) {
@@ -556,14 +659,14 @@ impl ReliabilityState {
         let Some(tlp) = self.tlp_timeout(ack_delay) else {
             return Vec::new();
         };
-        let Some((&tail_pn, &(sent_at, _))) = self.inflight_packets.last_key_value() else {
+        let Some((&tail_pn, &(sent_at, _, _))) = self.inflight_packets.last_key_value() else {
             return Vec::new();
         };
         if now.saturating_duration_since(sent_at) < tlp {
             return Vec::new();
         }
         let mut stream_frames = self.frame_vec();
-        if let Some((_, frames)) = self.inflight_packets.get(&tail_pn) {
+        if let Some((_, _, frames)) = self.inflight_packets.get(&tail_pn) {
             stream_frames.extend(frames.iter().filter(|f| f.is_ack_eliciting()).cloned());
         }
         self.tlp_probe_done = true;
@@ -574,7 +677,8 @@ impl ReliabilityState {
         let new_pn = self.alloc_pn();
         let mut inflight_frames = self.frame_vec();
         inflight_frames.extend(stream_frames.iter().cloned());
-        self.inflight_packets.insert(new_pn, (now, inflight_frames));
+        let wire_bytes = frames_wire_len(&inflight_frames);
+        self.insert_inflight(new_pn, now, wire_bytes, inflight_frames);
         let gid = *self.dup_group.entry(tail_pn).or_insert(tail_pn);
         self.dup_group.insert(new_pn, gid);
         vec![Packet { header: PacketHeader { cid, pn: new_pn }, frames: stream_frames }]
@@ -603,7 +707,7 @@ impl ReliabilityState {
         expired.extend(
             self.inflight_packets
                 .iter()
-                .filter(|(_, (sent_at, _))| now.saturating_duration_since(*sent_at) >= timeout)
+                .filter(|(_, (sent_at, _, _))| now.saturating_duration_since(*sent_at) >= timeout)
                 .map(|(&pn, _)| pn),
         );
         if expired.is_empty() {
@@ -650,14 +754,15 @@ impl ReliabilityState {
         seen_groups.clear();
         let mut entered_recovery = false;
         for &old_pn in lost_pns {
-            let Some((old_sent_at, mut frames)) = self.inflight_packets.remove(&old_pn) else {
+            let Some((old_sent_at, old_wire_bytes, mut frames)) = self.remove_inflight(old_pn)
+            else {
                 continue;
             };
             let existing_gid = self.dup_group.remove(&old_pn);
             let gid = existing_gid.unwrap_or(old_pn);
             let has_reliable = frames.iter().any(|f| f.is_ack_eliciting());
             if has_reliable && self.retx_aliases.len() < MAX_RETX_ALIASES {
-                self.retx_aliases.insert(old_pn, (gid, old_sent_at));
+                self.retx_aliases.insert(old_pn, (gid, old_sent_at, old_wire_bytes));
             }
             if let Some(g) = existing_gid
                 && seen_groups.contains(&g)
@@ -672,6 +777,7 @@ impl ReliabilityState {
                 self.recycle_frame_vec(frames);
                 continue;
             }
+            let wire_bytes = frames_wire_len(&frames);
             for copy in 0..=extra {
                 let new_pn = self.alloc_pn();
                 let mut packet_frames = self.frame_vec();
@@ -683,7 +789,7 @@ impl ReliabilityState {
                     inflight_frames.extend(frames.iter().cloned());
                     inflight_frames
                 };
-                self.inflight_packets.insert(new_pn, (now, inflight_frames));
+                self.insert_inflight(new_pn, now, wire_bytes, inflight_frames);
                 self.dup_group.insert(new_pn, gid);
                 packets.push(Packet {
                     header: PacketHeader { cid, pn: new_pn },
@@ -698,10 +804,10 @@ impl ReliabilityState {
                 .for_each(|_| self.loss_ewma = ((self.loss_ewma * 31) + 1024) >> 5);
         }
         if entered_recovery && !(adaptive && is_pto) {
-            self.cwnd = if adaptive && !self.is_congested() {
-                (self.cwnd * 15 / 16).max((self.max_cwnd * 3 / 4).max(self.min_cwnd))
+            self.cwnd_bytes = if adaptive && !self.is_congested() {
+                (self.cwnd_bytes * 15 / 16).max(self.min_cwnd_bytes)
             } else {
-                (self.cwnd / 2).max(self.min_cwnd)
+                (self.cwnd_bytes / 2).max(self.min_cwnd_bytes)
             };
             self.recovery_end_pn = self.next_pn.saturating_sub(1);
         }
@@ -818,7 +924,7 @@ pub struct ConnectionStats {
     pub packets_retransmitted: u64,
     pub migrations: u64,
     pub srtt_us: u64,
-    pub cwnd: usize,
+    pub cwnd_bytes: usize,
     /// Bytes currently counted against the connection send buffer budget: accepted but not yet
     /// contiguously acknowledged by the peer.
     pub send_buffered_bytes: usize,
@@ -838,7 +944,7 @@ struct ConnectionMetrics {
     retx: AtomicU64,
     migrations: AtomicU64,
     srtt_us: AtomicU64,
-    cwnd: AtomicUsize,
+    cwnd_bytes: AtomicUsize,
     closed: AtomicBool,
     send_buffered: AtomicUsize,
     recv_buffered: AtomicUsize,
@@ -855,7 +961,7 @@ impl ConnectionMetrics {
             packets_retransmitted: l(&self.retx),
             migrations: l(&self.migrations),
             srtt_us: l(&self.srtt_us),
-            cwnd: self.cwnd.load(Ordering::Relaxed),
+            cwnd_bytes: self.cwnd_bytes.load(Ordering::Relaxed),
             send_buffered_bytes: self.send_buffered.load(Ordering::Relaxed),
             recv_buffered_bytes: self.recv_buffered.load(Ordering::Relaxed),
         }
@@ -1099,6 +1205,7 @@ struct ConnectionActor {
     budget_rx: watch::Receiver<BudgetSnapshot>,
     stream_send_limit: usize,
     retired_recv_credits: FxHashMap<u64, (Arc<StreamShared>, usize)>,
+    pacer: BytePacer,
     config: EndpointConfig,
     is_server: bool,
     is_connected: bool,
@@ -1129,7 +1236,13 @@ impl ConnectionActor {
         let (write_tx, write_rx) = mpsc::channel(WRITE_CHANNEL_CAPACITY);
         let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
         let metrics = Arc::new(ConnectionMetrics::default());
-        metrics.cwnd.store(config.initial_cwnd, Ordering::Relaxed);
+        let reliability = ReliabilityState::new(
+            config.initial_cwnd_bytes,
+            config.min_cwnd_bytes,
+            config.max_inflight_bytes,
+            config.fast_loss_threshold,
+        );
+        metrics.cwnd_bytes.store(reliability.cwnd_bytes(), Ordering::Relaxed);
         let budget_rx = budget_pool.subscribe();
         let initial_send_limit = SEND_CONN_FLOOR.min(config.max_send_buffer_bytes).max(1);
         let initial_recv_window = RECV_CONN_FLOOR.min(config.max_conn_recv_bytes).max(1) as u64;
@@ -1147,12 +1260,7 @@ impl ConnectionActor {
             write_tx,
             write_rx,
             accept_stream_tx,
-            reliability: ReliabilityState::new(
-                config.initial_cwnd,
-                config.min_cwnd,
-                config.max_cwnd,
-                config.fast_loss_threshold,
-            ),
+            reliability,
             streams: FxHashMap::default(),
             closed_streams: FxHashSet::default(),
             send_buf: BytesMut::new(),
@@ -1190,6 +1298,7 @@ impl ConnectionActor {
             budget_rx,
             stream_send_limit: stream_send_limit(initial_send_limit, 0),
             retired_recv_credits: FxHashMap::default(),
+            pacer: BytePacer::new(Instant::now()),
             config,
             is_server,
             is_connected,
@@ -1199,9 +1308,21 @@ impl ConnectionActor {
 
     #[inline]
     fn can_send_more(&self) -> bool {
-        let inflight = self.reliability.inflight_len();
         self.reliability.can_send()
-            && (inflight == 0 || inflight * self.pmtu.chunk_size < self.config.max_inflight_bytes)
+    }
+
+    #[inline]
+    fn can_pace_send(&mut self, now: Instant) -> bool {
+        self.reliability.inflight_bytes() == 0
+            || self.pacer.ready(now, self.reliability.srtt(), self.reliability.cwnd_bytes())
+    }
+
+    #[inline]
+    fn pacing_deadline(&mut self, now: Instant) -> Option<Instant> {
+        if self.ready_send_streams.is_empty() || !self.can_send_more() {
+            return None;
+        }
+        self.pacer.next_ready_at(now, self.reliability.srtt(), self.reliability.cwnd_bytes())
     }
 
     fn sync_flow_metrics(&self) {
@@ -1740,8 +1861,12 @@ impl ConnectionActor {
             }
             self.drain_write_cmds(None);
             self.process_stream_signals();
-            if !self.ready_send_streams.is_empty() && self.can_send_more() {
-                self.drain_ready_streams(Instant::now(), 32).await;
+            let send_now = Instant::now();
+            if !self.ready_send_streams.is_empty()
+                && self.can_send_more()
+                && self.can_pace_send(send_now)
+            {
+                self.drain_ready_streams(send_now, 32).await;
                 self.sync_reliability_metrics();
                 self.maybe_notify_flush_waiters();
             }
@@ -1757,19 +1882,24 @@ impl ConnectionActor {
             }
 
             let ack_delay = self.config.ack_delay;
+            let pacing_deadline = self.pacing_deadline(now);
             let pto_deadline =
-                self.reliability.inflight_packets.first_key_value().map(|(_, (t, _))| {
+                self.reliability.inflight_packets.first_key_value().map(|(_, (t, _, _))| {
                     *t + self.reliability.pto_timeout(self.config.rto, ack_delay)
                 });
             let tlp_deadline = if self.reliability.tlp_probe_done {
                 None
             } else {
                 self.reliability.tlp_timeout(ack_delay).and_then(|tlp| {
-                    self.reliability.inflight_packets.last_key_value().map(|(_, (t, _))| *t + tlp)
+                    self.reliability
+                        .inflight_packets
+                        .last_key_value()
+                        .map(|(_, (t, _, _))| *t + tlp)
                 })
             };
-            let next_deadline = pto_deadline
+            let next_deadline = pacing_deadline
                 .into_iter()
+                .chain(pto_deadline)
                 .chain(tlp_deadline)
                 .chain(self.config.idle_timeout.map(|t| self.last_activity + t))
                 .chain(self.flow_probe_at)
@@ -1842,7 +1972,7 @@ impl ConnectionActor {
                         self.flush_control_frames(Instant::now()).await;
                     }
                 }
-                _ = tokio::task::yield_now(), if !self.ready_send_streams.is_empty() && self.can_send_more() => {}
+                _ = tokio::task::yield_now(), if !self.ready_send_streams.is_empty() && self.can_send_more() && pacing_deadline.is_none() => {}
             }
         }
     }
@@ -2266,7 +2396,7 @@ impl ConnectionActor {
 
     async fn drain_ready_streams(&mut self, now: Instant, budget: usize) {
         for _ in 0..budget {
-            if !self.can_send_more() {
+            if !self.can_send_more() || !self.can_pace_send(now) {
                 break;
             }
             let Some(stream_id) = self.ready_send_streams.pop_front() else { break };
@@ -2432,15 +2562,21 @@ impl ConnectionActor {
                 wire[8..16].copy_from_slice(&dup_pn.to_be_bytes());
                 self.send_slice_raw(&wire[..pos], now, true).await;
             }
-            self.register_tail_dup(pn, dup_pn, now, &frames[..stream_frames_cnt]);
+            self.register_tail_dup((pn, dup_pn), now, pos, &frames[..stream_frames_cnt]);
         }
-        self.reliability.inflight_packets.insert(pn, (now, frames));
+        self.reliability.insert_inflight(pn, now, pos + tlen, frames);
     }
 
-    fn register_tail_dup(&mut self, primary_pn: u64, dup_pn: u64, now: Instant, frames: &[Frame]) {
+    fn register_tail_dup(
+        &mut self,
+        (primary_pn, dup_pn): (u64, u64),
+        now: Instant,
+        wire_bytes: usize,
+        frames: &[Frame],
+    ) {
         let mut df = self.reliability.frame_vec();
         df.extend_from_slice(frames);
-        self.reliability.inflight_packets.insert(dup_pn, (now, df));
+        self.reliability.insert_inflight(dup_pn, now, wire_bytes, df);
         let gid = *self.reliability.dup_group.entry(primary_pn).or_insert(primary_pn);
         self.reliability.dup_group.insert(dup_pn, gid);
     }
@@ -2510,7 +2646,7 @@ impl ConnectionActor {
             let Frame::Stream { data: payload, .. } = inflight[0].clone() else { return };
             self.emit_tail_dups((pn, sid, off), &payload, tail_copies, now).await;
         }
-        self.reliability.inflight_packets.insert(pn, (now, inflight));
+        self.reliability.insert_inflight(pn, now, 35 + dlen + tlen, inflight);
         if let Some(target) = probe_target {
             self.pmtu.probe = Some((pn, target));
             self.pmtu.attempts = self.pmtu.attempts.saturating_add(1);
@@ -2537,7 +2673,12 @@ impl ConnectionActor {
                 let iov = [IoSlice::new(&hdr), IoSlice::new(data)];
                 self.send_iov_wire(&iov, (35 + data.len(), true), now).await;
             }
-            self.register_tail_dup(primary_pn, dup_pn, now, std::slice::from_ref(&frame));
+            self.register_tail_dup(
+                (primary_pn, dup_pn),
+                now,
+                35 + data.len(),
+                std::slice::from_ref(&frame),
+            );
         }
     }
 
@@ -2553,7 +2694,9 @@ impl ConnectionActor {
             self.reliability.recycle_frame_vec(retransmit.frames);
             return;
         }
-        self.reliability.inflight_packets.remove(&retransmit.header.pn);
+        if let Some((_, _, frames)) = self.reliability.remove_inflight(retransmit.header.pn) {
+            self.reliability.recycle_frame_vec(frames);
+        }
         self.pmtu.on_probe_loss(self.reliability.loss_ewma, self.reliability.is_congested());
         let split = self.config.max_chunk_size.max(1);
         for frame in retransmit.frames {
@@ -2660,6 +2803,7 @@ impl ConnectionActor {
         if refresh_activity {
             self.last_activity = now;
         }
+        self.pacer.on_sent(now, wire_len, self.reliability.srtt(), self.reliability.cwnd_bytes());
         self.metrics.pkts_sent.fetch_add(1, Ordering::Relaxed);
         self.metrics.bytes_sent.fetch_add(wire_len as u64, Ordering::Relaxed);
     }
@@ -2730,7 +2874,7 @@ impl ConnectionActor {
     }
 
     fn sync_reliability_metrics(&self) {
-        self.metrics.cwnd.store(self.reliability.cwnd(), Ordering::Relaxed);
+        self.metrics.cwnd_bytes.store(self.reliability.cwnd_bytes(), Ordering::Relaxed);
         if let Some(srtt) = self.reliability.srtt() {
             self.metrics.srtt_us.store(srtt.as_micros() as u64, Ordering::Relaxed);
         }
@@ -2905,12 +3049,12 @@ mod tests {
         );
         assert!(!rel.inflight_packets.contains_key(&pn1));
         assert!(rel.inflight_packets.contains_key(&2));
-        assert_eq!(rel.cwnd(), 8);
+        assert_eq!(rel.cwnd_bytes(), 8);
     }
 
     #[test]
     fn reliability_fast_retransmit_and_epoch_cwnd_recovery() {
-        let mut rel = ReliabilityState::new(16, 4, 32, Some(3));
+        let mut rel = ReliabilityState::new(1000, 100, 4000, Some(3));
         let t0 = Instant::now();
 
         for i in 0..5 {
@@ -2926,15 +3070,18 @@ mod tests {
             );
         }
         assert_eq!(rel.inflight_len(), 5);
+        // Each packet is 16B header + 19B stream header + 10B payload = 45B.
+        assert_eq!(rel.inflight_bytes(), 5 * 45);
 
         // Packet 1 and 2 lost; ACK arrives for 4 and 5 -> largest_acked=5, threshold=3 -> pn<=2 lost
         let retx = rel.on_ack_received(55, 5, &[4], t0 + Duration::from_millis(10));
         assert_eq!(retx.len(), 2);
         assert_eq!(retx[0].header.pn, 6);
         assert_eq!(retx[1].header.pn, 7);
-        // Multiple losses in same epoch halve cwnd only once:
-        // cwnd 16 + 2 newly acked = 18, then halved once -> 9
-        assert_eq!(rel.cwnd(), 9);
+        // Multiple losses in same epoch halve cwnd_bytes only once:
+        // cwnd_bytes 1000 + 2 * 45 = 1090, then halved once -> 545
+        assert_eq!(rel.cwnd_bytes(), 545);
+        assert_eq!(rel.inflight_bytes(), 3 * 45);
     }
 
     #[test]
@@ -3014,7 +3161,7 @@ mod tests {
         assert!(client_stats.bytes_sent >= 11);
         assert!(server_stats.packets_received >= 1);
         assert!(server_stats.bytes_received >= 11);
-        assert!(client_stats.cwnd > 0);
+        assert!(client_stats.cwnd_bytes > 0);
         assert!(!conn.is_closed());
         assert!(!srv_conn.is_closed());
 
@@ -3138,11 +3285,12 @@ mod tests {
     #[test]
     fn reliability_redundant_ack_pto_and_timeout_branches() {
         let mut rel = ReliabilityState::new(16, 4, 32, None);
-        assert_eq!(rel.cwnd(), 16);
+        assert_eq!(rel.cwnd_bytes(), 16);
         assert!(rel.can_send());
         assert_eq!(rel.inflight_len(), 0);
+        assert_eq!(rel.inflight_bytes(), 0);
         assert_eq!(rel.srtt(), None);
-        assert_eq!(rel.inflight_packets.first_key_value().map(|(_, (t, _))| *t), None);
+        assert_eq!(rel.inflight_packets.first_key_value().map(|(_, (t, _, _))| *t), None);
         assert_eq!(
             rel.pto_timeout(Duration::from_millis(300), Duration::ZERO),
             Duration::from_millis(300)
@@ -3240,8 +3388,7 @@ mod tests {
             t0,
             vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"x") }],
         );
-        rel.inflight_packets
-            .insert(999, (t0, vec![Frame::Ack { largest_acked: 0, acked_pns: vec![] }]));
+        rel.insert_inflight(999, t0, 27, vec![Frame::Ack { largest_acked: 0, acked_pns: vec![] }]);
         let retx = rel.collect_pto_retransmissions(2, t0 + pto, pto);
         assert_eq!(retx.len(), 1);
         assert_eq!(retx[0].header.pn, 2);
@@ -3254,18 +3401,20 @@ mod tests {
 
         rel.srtt = Some(Duration::from_millis(100));
         rel.min_rtt = Some(Duration::from_millis(10));
-        let cwnd_before = rel.cwnd();
+        let cwnd_before = rel.cwnd_bytes();
         let expired_pn = *rel.inflight_packets.keys().next().unwrap();
         let retx3 =
             rel.retransmit_pns_inner(3, &[expired_pn, 12345], t0 + pto * 3, (true, true, 0));
         assert_eq!(retx3.len(), 1);
-        assert_eq!(rel.cwnd(), cwnd_before);
+        assert_eq!(rel.cwnd_bytes(), cwnd_before);
 
+        // Non-congested loss shrinks cwnd_bytes to 15/16 and NEVER pulls it upward toward max_cwnd_bytes.
         rel.srtt = Some(Duration::from_millis(10));
         rel.min_rtt = Some(Duration::from_millis(10));
         rel.recovery_end_pn = 0;
-        rel.max_cwnd = 16;
-        rel.cwnd = 16;
+        rel.max_cwnd_bytes = 2 * 1024 * 1024;
+        rel.min_cwnd_bytes = 16 * 1024;
+        rel.cwnd_bytes = 64 * 1024;
         let pn = rel.alloc_pn();
         rel.on_packet_sent(
             pn,
@@ -3274,10 +3423,10 @@ mod tests {
         );
         let retx4 = rel.retransmit_pns_inner(4, &[pn], t0, (true, false, 0));
         assert_eq!(retx4.len(), 1);
-        assert_eq!(rel.cwnd(), 15);
+        assert_eq!(rel.cwnd_bytes(), 64 * 1024 * 15 / 16);
 
-        // ACKing any single PN in a duplicate group retires all siblings and avoids amplification.
-        let mut grp = ReliabilityState::new(16, 4, 32, None);
+        // ACKing any single PN in a duplicate group retires all siblings and zeros inflight_bytes.
+        let mut grp = ReliabilityState::new(16 * 1024, 4 * 1024, 32 * 1024, None);
         let p1 = grp.alloc_pn();
         grp.on_packet_sent(
             p1,
@@ -3289,6 +3438,7 @@ mod tests {
         let dup_retx = grp.collect_pto_retransmissions(9, t0 + pto * 2, pto);
         assert_eq!(dup_retx.len(), 2);
         assert_eq!(grp.inflight_len(), 2);
+        assert_eq!(grp.inflight_bytes(), 2 * 36);
         let (retx_after, newly) = grp.on_ack_inner(
             9,
             (dup_retx[1].header.pn, &[]),
@@ -3298,6 +3448,7 @@ mod tests {
         assert!(retx_after.is_empty());
         assert_eq!(newly, 1);
         assert_eq!(grp.inflight_len(), 0);
+        assert_eq!(grp.inflight_bytes(), 0);
         assert!(grp.dup_group.is_empty());
         assert!(grp.retx_aliases.is_empty());
     }
@@ -3328,6 +3479,7 @@ mod tests {
         assert!(retx_after.is_empty());
         assert_eq!(newly, 1);
         assert_eq!(rel.inflight_len(), 0);
+        assert_eq!(rel.inflight_bytes(), 0);
         assert!(rel.dup_group.is_empty());
         assert!(rel.retx_aliases.is_empty());
         assert_eq!(rel.srtt(), Some(Duration::from_millis(150)));
@@ -3335,7 +3487,7 @@ mod tests {
 
     #[test]
     fn reliability_adaptive_ack_growth_and_time_threshold_loss() {
-        let mut rel = ReliabilityState::new(8, 4, 32, None);
+        let mut rel = ReliabilityState::new(1000, 200, 4000, None);
         let t0 = Instant::now();
         let p0 = rel.alloc_pn();
         rel.on_packet_sent(
@@ -3343,10 +3495,12 @@ mod tests {
             t0,
             vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"a") }],
         );
+        // 16B header + 19B stream header + 1B payload = 36B; non-congested growth = 2 * 36 = 72B.
         let (retx, newly) = rel.on_ack_inner(1, (p0, &[]), t0 + Duration::from_millis(20), true);
         assert!(retx.is_empty());
         assert_eq!(newly, 1);
-        assert_eq!(rel.cwnd(), 10);
+        assert_eq!(rel.cwnd_bytes(), 1072);
+        assert_eq!(rel.inflight_bytes(), 0);
 
         let p1 = rel.alloc_pn();
         rel.on_packet_sent(
@@ -3366,6 +3520,26 @@ mod tests {
         let (retx, newly) = rel.on_ack_inner(2, (999, &[]), t0 + Duration::from_millis(121), true);
         assert!(retx.is_empty());
         assert_eq!(newly, 0);
+    }
+
+    #[test]
+    fn reliability_byte_cwnd_clamps_small_max_and_never_deadlocks() {
+        let mut rel = ReliabilityState::new(128 * 1024, 16 * 1024, 1, None);
+        assert_eq!(rel.cwnd_bytes(), 1);
+        // Even when cwnd_bytes < packet size, inflight_bytes == 0 always allows 1 packet.
+        assert!(rel.can_send());
+        let pn = rel.alloc_pn();
+        rel.on_packet_sent(
+            pn,
+            Instant::now(),
+            vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"hello") }],
+        );
+        assert_eq!(rel.inflight_bytes(), 40);
+        assert!(!rel.can_send());
+        let _ = rel.on_ack_received(1, pn, &[], Instant::now());
+        assert_eq!(rel.inflight_bytes(), 0);
+        assert_eq!(rel.cwnd_bytes(), 1);
+        assert!(rel.can_send());
     }
 
     #[tokio::test]
@@ -3827,9 +4001,9 @@ mod tests {
 
     #[tokio::test]
     async fn actor_can_send_more_respects_max_inflight_bytes() {
-        let mut h = make_actor(EndpointConfig::default()).await;
-        h.actor.pmtu.chunk_size = 1337;
-        h.actor.config.max_inflight_bytes = 1337;
+        let mut h =
+            make_actor(EndpointConfig { max_inflight_bytes: 36, ..EndpointConfig::default() })
+                .await;
         assert!(h.actor.can_send_more());
         let pn = h.actor.reliability.alloc_pn();
         h.actor.reliability.on_packet_sent(
@@ -3837,8 +4011,9 @@ mod tests {
             Instant::now(),
             vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"x") }],
         );
+        // 16B header + 19B stream header + 1B payload = 36B == max_inflight_bytes.
         assert!(!h.actor.can_send_more());
-        h.actor.config.max_inflight_bytes = 1337 * 2;
+        let _ = h.actor.reliability.on_ack_received(1, pn, &[], Instant::now());
         assert!(h.actor.can_send_more());
     }
 
@@ -3954,11 +4129,20 @@ mod tests {
                 Frame::Ack { largest_acked: 0, acked_pns: vec![] },
             ],
         };
-        h.actor.reliability.inflight_packets.insert(50, (now, retx.frames.clone()));
+        h.actor.reliability.insert_inflight(
+            50,
+            now,
+            frames_wire_len(&retx.frames),
+            retx.frames.clone(),
+        );
         h.actor.send_retransmission(retx, now).await;
         assert!(h.actor.pmtu.done);
         assert_eq!(h.actor.pmtu.probe, None);
         assert!(!h.actor.reliability.inflight_packets.contains_key(&50));
+        assert_eq!(
+            h.actor.reliability.inflight_bytes(),
+            h.actor.reliability.inflight_packets.values().map(|(_, b, _)| *b).sum::<usize>()
+        );
         for _ in 0..4 {
             let _ = recv_packet(&h.peer).await;
         }

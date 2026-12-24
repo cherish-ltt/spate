@@ -22,7 +22,12 @@ async fn boundary_config_validation_matrix_and_bind_errors() {
         EndpointConfig::default(),
         EndpointConfig { max_chunk_size: 1, ..EndpointConfig::default() },
         EndpointConfig { max_chunk_size: MAX_DATAGRAM_SIZE - 35, ..EndpointConfig::default() },
-        EndpointConfig { min_cwnd: 1, max_cwnd: 1, ..EndpointConfig::default() },
+        EndpointConfig {
+            initial_cwnd_bytes: 1,
+            min_cwnd_bytes: 1,
+            max_inflight_bytes: 1,
+            ..EndpointConfig::default()
+        },
         EndpointConfig { rto: Duration::from_nanos(1), ..EndpointConfig::default() },
         EndpointConfig { ack_delay: Duration::ZERO, ..EndpointConfig::default() },
         EndpointConfig { fast_loss_threshold: None, ..EndpointConfig::default() },
@@ -35,9 +40,9 @@ async fn boundary_config_validation_matrix_and_bind_errors() {
     let invalid = [
         EndpointConfig { max_chunk_size: 0, ..EndpointConfig::default() },
         EndpointConfig { max_chunk_size: MAX_DATAGRAM_SIZE - 34, ..EndpointConfig::default() },
-        EndpointConfig { min_cwnd: 0, ..EndpointConfig::default() },
-        EndpointConfig { min_cwnd: 129, max_cwnd: 128, ..EndpointConfig::default() },
-        EndpointConfig { max_cwnd: 0, min_cwnd: 0, ..EndpointConfig::default() },
+        EndpointConfig { initial_cwnd_bytes: 0, ..EndpointConfig::default() },
+        EndpointConfig { min_cwnd_bytes: 0, ..EndpointConfig::default() },
+        EndpointConfig { max_inflight_bytes: 0, ..EndpointConfig::default() },
         EndpointConfig { rto: Duration::ZERO, ..EndpointConfig::default() },
         EndpointConfig { ack_batch_threshold: 0, ..EndpointConfig::default() },
         EndpointConfig { max_connections: 0, ..EndpointConfig::default() },

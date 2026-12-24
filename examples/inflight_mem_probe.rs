@@ -25,11 +25,11 @@ async fn run_server(inflight: usize, max_cwnd: usize, chunk: usize, mode: &str, 
     let config = if default_cfg {
         EndpointConfig { log_migrations: false, ..EndpointConfig::default() }
     } else {
+        let cwnd_bytes = max_cwnd.saturating_mul(chunk).max(1);
         EndpointConfig {
             max_chunk_size: chunk,
-            max_cwnd,
-            initial_cwnd: max_cwnd,
-            max_inflight_bytes: inflight,
+            initial_cwnd_bytes: cwnd_bytes.min(inflight),
+            max_inflight_bytes: inflight.min(cwnd_bytes),
             idle_timeout: None,
             log_migrations: false,
             rto: Duration::from_millis(1000),

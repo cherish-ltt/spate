@@ -206,7 +206,7 @@ async fn functional_stats_and_migration_api() {
         assert!(before.packets_received > 0);
         assert!(before.bytes_sent >= 7);
         assert!(before.srtt_us > 0, "srtt should be sampled after flush: {before:?}");
-        assert!(before.cwnd > 0);
+        assert!(before.cwnd_bytes > 0);
 
         let new_addr =
             conn.migrate("127.0.0.1:0".parse().expect("loopback addr")).await.expect("migrate");
@@ -421,9 +421,9 @@ async fn functional_transfer_with_custom_chunk_sizes_and_cwnd_limits() {
         }
 
         let cfg = EndpointConfig {
-            initial_cwnd: 1,
-            min_cwnd: 1,
-            max_cwnd: 1,
+            initial_cwnd_bytes: 1,
+            min_cwnd_bytes: 1,
+            max_inflight_bytes: 1,
             ack_delay: Duration::ZERO,
             fast_loss_threshold: None,
             log_migrations: false,

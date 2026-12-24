@@ -9,8 +9,11 @@ cargo test
 # 运行代码覆盖率检查（要求 >= 80%）
 cargo llvm-cov --fail-under-lines 80
 
-# 运行 Criterion 吞吐基准测试（0%、0.1%、1%、5%、10%、30%、50%、70% 丢包 + 10–700ms RTT 延迟/吞吐组）
+# 运行 Criterion 吞吐基准测试（0%、0.1%、1%、5%、10%、30%、50%、70% 丢包 + 10–300ms RTT 延迟/短流吞吐/公网 MTU 4 MiB & 16 MiB 大载荷吞吐组）
 cargo bench --bench spate_bench
+
+# 单独运行 16 MiB 公网 1500B MTU 大载荷 RTT 吞吐基准（10 / 50 / 100 / 200 / 300ms）
+cargo bench --bench spate_bench -- "spate_rtt_large_throughput" --sample-size 10
 
 # 运行新增黑盒测试（冒烟 / 功能 / 边界 / 并发 / 流控 / 带 RTT / 双栈 / 暴力 / 动态预算暴力 / 动态弹性扩缩容 / 生命周期 / 空闲超时）
 cargo test --test smoke_test --test blackbox_functional_test --test blackbox_boundary_test --test blackbox_concurrency_test --test blackbox_flow_control_test --test blackbox_rtt_test --test blackbox_dualstack_test --test blackbox_brutal_test --test blackbox_budget_brutal_test --test blackbox_elastic_budget_test --test blackbox_lifecycle_test --test blackbox_idle_timeout_test
@@ -18,7 +21,7 @@ cargo test --test smoke_test --test blackbox_functional_test --test blackbox_bou
 # 单独运行全局动态弹性预算与扩缩容黑盒测试（10 个测试：单连 60% 封顶 / 多连均分 / 50ms & 200ms RTT 扩窗 / 收发折半衰减 / 慢读护栏 / 显式 Some 覆盖 / 多流共享 / 突发新连平滑收缩 / 竞争后防陈旧目标瞬跳）
 cargo test --test blackbox_elastic_budget_test -- --nocapture
 
-# 单独运行带 RTT 黑盒测试（10ms–700ms，含 270ms/540ms，查看实测耗时）
+# 单独运行带 RTT 黑盒测试（10 / 50 / 100 / 200 / 300ms，查看实测耗时）
 cargo test --test blackbox_rtt_test -- --nocapture
 
 # 单独运行暴力黑盒测试（PMTU 黑洞回退 / 极小在途上限 / RTO / 连续 TLP / 延迟 ACK / 接收窗口丢弃与恢复）
@@ -612,4 +615,16 @@ Criterion 丢包吞吐实测（当前高负载环境）：`0.1%` 1,281.9 MiB/s�
 | 单客户端 16 MiB @ 50ms RTT（黑盒回归） | 被硬锁死在 `max_inflight/send/recv = 2 MiB` | **`27.07–29.79 MiB/s`**，`cwnd_bytes` 突破至 **`5.9–8.4 MiB`** | 解除 `2 MiB` 锁死 |
 
 - 配套新增 `tests/blackbox_elastic_budget_test.rs`（10 个黑盒回归测试），叠加 `tests/blackbox_rtt_test.rs`（7 个测试）及全量套件共计 **195 passed / 1 ignored**；100ms 公网 MTU 4 MiB 连续 10 次实测重传率稳定在 `0.54%–4.36%`（中位 `0.66%`）。
+
+### 11.1 公网 1500B MTU 大载荷 RTT 吞吐长期基准（`spate_rtt_large_throughput`，16 MiB，10–300ms）
+
+全量 RTT 基准与黑盒测试档位统一收拢为 `10 / 50 / 100 / 200 / 300ms`（不再测 `400–700ms`），并新增 `spate_rtt_large_throughput`（单客户端单流 `16 MiB`，延迟代理限制 `1472B` UDP 载荷以模拟标准公网 1500B MTU，10 samples，Apple M1 Pro macOS release）：
+
+| RTT | 中位耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
+| ---: | ---: | ---: | ---: |
+| 10ms | 252.41 ms | **63.39 MiB/s** | ~507 Mbps |
+| 50ms | 666.95 ms | **23.99 MiB/s** | ~192 Mbps |
+| 100ms | 1.2436 s | **12.87 MiB/s** | ~103 Mbps |
+| 200ms | 2.3502 s | **6.81 MiB/s** | ~54.5 Mbps |
+| 300ms | 3.4986 s | **4.57 MiB/s** | ~36.6 Mbps |
 

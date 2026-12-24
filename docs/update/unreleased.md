@@ -4,6 +4,10 @@
 
 ## 变更记录
 
+- **新增 16 MiB 公网 MTU 大载荷 RTT 基准组并统一 RTT 测试档位为 10–300ms（commit `2570f3f`）**：
+  - 将 `benches/spate_bench.rs`、`tests/blackbox_rtt_test.rs` 及 `AGENTS.md` 中的 RTT 测试档位统一调整为 `10 / 50 / 100 / 200 / 300ms`（移除 `400–700ms` 档位）。
+  - 在 `benches/spate_bench.rs` 新增长期基准组 `spate_rtt_large_throughput`（16 MiB 单流、公网 1500B MTU / `1472B` UDP 载荷、10–300ms RTT），实测吞吐 `63.39 / 23.99 / 12.87 / 6.81 / 4.57 MiB/s`，并同步更新 `README.md` 性能概览与 `docs/benchmarks.md`。
+
 - **全局动态弹性预算与按需自扩（commit `b952137`、`79ef1ee`、`e2cf15d`）**：
   - 将 `EndpointConfig` 的 `max_send_buffer_bytes`、`max_conn_recv_bytes`、`max_inflight_bytes` 重构为 `Option<usize>`（默认 `None` 自动弹性；`Some(n)` 硬封顶），新增 `single_conn_budget_ratio: u8`（默认 `60`，范围 `1..=100`），保持默认 `global_buffer_bytes = 256 MiB`、`send_budget_ratio = 50`。
   - 预算池（`src/budget.rs`）采用「多连接满额均分 `pool / n` + 单连接 `60%` 封顶（留 `40%` 突发热备）」算法，失活合并宽限期升级为 RTT 自适应 `clamp(10ms, 1.5s, 2 × srtt)`。

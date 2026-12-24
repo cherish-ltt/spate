@@ -86,9 +86,21 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-## 性能概览（10–700ms RTT 延迟代理实测，Apple M1 Pro macOS）
+## 性能概览（10–300ms RTT 延迟代理实测，Apple M1 Pro macOS）
 
-性能验收与后续更新以带 RTT 的实测结果为主。以下为当前默认配置（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD、按字节拥塞窗口 `initial_cwnd_bytes = 128 KiB` / `min_cwnd_bytes = 16 KiB` + 轻量 `BytePacer`、`global_buffer_bytes = 256 MiB` 按 `50%` 拆分为发送/接收池、单连 `60%` 封顶、每连接收发与在途预算默认 `None` 从 `2 MiB` 起步双向按需自扩）的 release 基准实测（每档 10 samples，本地保序 FIFO UDP 延迟代理按 `RTT / 2` 双向注入；详见 [docs/benchmarks.md](docs/benchmarks.md) 第 10–11 节）：
+性能验收与后续更新以带 RTT 的实测结果为主（统一覆盖 `10 / 50 / 100 / 200 / 300ms`）。以下为当前默认配置（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD、按字节拥塞窗口 `initial_cwnd_bytes = 128 KiB` / `min_cwnd_bytes = 16 KiB` + 轻量 `BytePacer`、`global_buffer_bytes = 256 MiB` 按 `50%` 拆分为发送/接收池、单连 `60%` 封顶、每连接收发与在途预算默认 `None` 从 `2 MiB` 起步双向按需自扩）的 release 基准实测（每档 10 samples，本地保序 FIFO UDP 延迟代理按 `RTT / 2` 双向注入；详见 [docs/benchmarks.md](docs/benchmarks.md) 第 10–11 节）：
+
+### 大载荷持续传输（`spate_rtt_large_throughput`，16 MiB 单流，公网 1500B MTU / `1472B` UDP 载荷）
+
+| RTT | 中位耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
+| ---: | ---: | ---: | ---: |
+| 10ms | 252.41 ms | **63.39 MiB/s** | ~507 Mbps |
+| 50ms | 666.95 ms | **23.99 MiB/s** | ~192 Mbps |
+| 100ms | 1.2436 s | **12.87 MiB/s** | ~103 Mbps |
+| 200ms | 2.3502 s | **6.81 MiB/s** | ~54.5 Mbps |
+| 300ms | 3.4986 s | **4.57 MiB/s** | ~36.6 Mbps |
+
+### 短流延迟与冷启动吞吐（`spate_rtt_latency` / `spate_rtt_throughput`）
 
 | RTT | `spate_rtt_latency` 中位耗时（3×1KB 回显） | `spate_rtt_throughput` 中位耗时（128 KiB 单向） | `spate_rtt_throughput` 吞吐 |
 | ---: | ---: | ---: | ---: |
@@ -97,20 +109,8 @@ async fn main() -> std::io::Result<()> {
 | 100ms | 108.74 ms | 224.93 ms | 569.1 KiB/s |
 | 200ms | 206.97 ms | 438.74 ms | 291.7 KiB/s |
 | 300ms | 308.70 ms | 646.28 ms | 198.1 KiB/s |
-| 400ms | 407.41 ms | 862.70 ms | 148.4 KiB/s |
-| 500ms | 508.40 ms | 1.0683 s | 119.8 KiB/s |
-| 600ms | 609.76 ms | 1.2801 s | 100.0 KiB/s |
-| 700ms | 709.38 ms | 1.4884 s | 86.0 KiB/s |
 
-大载荷与公网 1500B MTU 持续传输实测（同机默认配置）：
-
-| 场景 | 中位耗时 | 吞吐量 | 备注 |
-| :--- | ---: | ---: | :--- |
-| 公网 1500B MTU（`1472B` UDP 载荷）4 MiB @ 50ms RTT | 410.53 ms | **9.74 MiB/s** | `spate_rtt_internet_mtu_throughput`（10 samples） |
-| 公网 1500B MTU（`1472B` UDP 载荷）4 MiB @ 100ms RTT | 762.66 ms | **5.24 MiB/s** | 10 次连续实测重传率 `0.54%–4.36%`（中位 `0.66%`） |
-| 单客户端单流 16 MiB @ 50ms RTT（默认弹性池） | ~540–590 ms | **27.07–29.79 MiB/s** | `cwnd_bytes` 自动扩至 `5.9–8.4 MiB`，突破旧 `2 MiB` 上限 |
-
-> 注：RTT 基准每次迭代包含本地端点创建/关闭与 PMTU 状态推进，不等同于真实公网表现；高 RTT 吞吐档受本地调度与初始重传随机性影响，单次运行间存在一定波动。完整方法、Linux（OrbStack）公网 MTU 对照、多路复用、每连接内存与全量回归数据见 [docs/benchmarks.md](docs/benchmarks.md)。
+> 注：每次基准迭代均包含本地端点创建/关闭与冷启动慢开始，不等同于真实公网表现；短流 `128 KiB` 耗时受冷连接 `~2×RTT` 物理下限约束，弹性扩容收益主要体现在 `16 MiB` 大载荷持续传输组。完整方法、Linux（OrbStack）公网 MTU 对照、多路复用、每连接内存与全量回归数据见 [docs/benchmarks.md](docs/benchmarks.md)。
 
 <details>
 <summary>0 RTT 本地回环吞吐（历史参考，非主要验收）</summary>

@@ -205,6 +205,15 @@ impl AutoTuneWindow {
         false
     }
 
+    /// Clamps `target` down to `pool_share` (while keeping at least `AUTO_TUNE_BASE_BYTES`) so a
+    /// connection shrunk by peer contention cannot retain an inflated target above its current share.
+    fn clamp_to_share(&mut self, pool_share: usize) {
+        let cap = pool_share.max(AUTO_TUNE_BASE_BYTES);
+        if self.target > cap {
+            self.target = cap;
+        }
+    }
+
     /// Gentle decay: checks every 1s; two consecutive low-utilization periods halve `target`
     /// back down toward `AUTO_TUNE_BASE_BYTES`.
     fn maybe_decay(&mut self, now: Instant, rtt: Option<Duration>) -> bool {
@@ -663,19 +672,24 @@ impl ReliabilityState {
         if let Some((_, sent_at)) = best {
             self.update_rtt(now.saturating_duration_since(sent_at));
         }
+        // Guardrail: in adaptive mode, avoid over-growing cwnd when congested or when an
+        // application-limited slow flow is barely using its window (above initial ramp-up).
+        let cwnd_utilized =
+            !adaptive || self.cwnd_bytes <= 256 * 1024 || inflight_before >= self.cwnd_bytes / 2;
         if newly_acked > 0 {
             (0..newly_acked.min(16)).for_each(|_| self.loss_ewma = (self.loss_ewma * 31) >> 5);
             self.pto_backoff *= u32::from(!adaptive);
             self.tlp_probe_done = false;
-            // Guardrail: in adaptive mode, only grow cwnd when the connection is actually
-            // utilizing at least half its window (or still in initial ramp-up <= 256 KiB),
-            // preventing application/link-limited slow flows from inflating cwnd unboundedly.
-            let cwnd_utilized = !adaptive
-                || self.cwnd_bytes <= 256 * 1024
-                || inflight_before >= self.cwnd_bytes / 2;
             if cwnd_utilized {
                 let growth = if adaptive && !self.is_congested() {
-                    acked_bytes.saturating_mul(2)
+                    if self.cwnd_bytes < AUTO_TUNE_BASE_BYTES {
+                        acked_bytes.saturating_mul(2)
+                    } else {
+                        // Above 2 MiB base, transition from exponential 3x/RTT to gentle
+                        // congestion-avoidance growth (~+1 MSS/RTT equivalent) so breaking past
+                        // 2 MiB does not burst-overflow kernel UDP receive buffers on WAN links.
+                        (acked_bytes / 4).max(1)
+                    }
                 } else {
                     acked_bytes
                 };
@@ -1489,15 +1503,18 @@ impl ConnectionActor {
         if freed == 0 {
             return;
         }
+        let now = Instant::now();
         self.conn_bytes_read = self.conn_bytes_read.saturating_add(freed);
         self.conn_unread_bytes = self.conn_unread_bytes.saturating_sub(freed as usize);
         let recv_share = self.recv_pool_share();
-        if self.recv_auto_tune.record_progress(
+        let expanded = self.recv_auto_tune.record_progress(
             freed as usize,
-            Instant::now(),
+            now,
             self.reliability.srtt(),
             recv_share,
-        ) {
+        );
+        let decayed = self.recv_auto_tune.maybe_decay(now, self.reliability.srtt());
+        if expanded || decayed {
             self.apply_budget_snapshot();
         }
         self.refresh_recv_advertisements();
@@ -2226,6 +2243,9 @@ impl ConnectionActor {
 
     fn apply_budget_snapshot(&mut self) {
         let send_share = self.send_pool_share();
+        if self.send_active {
+            self.send_auto_tune.clamp_to_share(send_share);
+        }
         let send_limit = if self.send_active {
             send_share.min(self.send_auto_tune.target()).max(1)
         } else {
@@ -2240,6 +2260,9 @@ impl ConnectionActor {
         self.reliability.set_max_cwnd_bytes(max_cwnd);
 
         let recv_share = self.recv_pool_share();
+        if self.recv_active {
+            self.recv_auto_tune.clamp_to_share(recv_share);
+        }
         let recv_window = if self.recv_active {
             recv_share.min(self.recv_auto_tune.target()).max(1)
         } else {

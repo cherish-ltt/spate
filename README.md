@@ -50,7 +50,7 @@ cargo bench --bench spate_bench
 
 ```toml
 [dependencies]
-spate-udp = "0.2"
+spate-udp = "0.3"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -142,6 +142,7 @@ async fn main() -> std::io::Result<()> {
 <summary>版本更新日志</summary>
 
 - [docs/update/unreleased.md](docs/update/unreleased.md) — 未发布改动记录
+- [docs/update/v0.3.2026122406.md](docs/update/v0.3.2026122406.md) — 版本更新日志与发版说明（`v0.3.2026122406`）
 - [docs/update/v0.2.2026122315.md](docs/update/v0.2.2026122315.md) — 版本更新日志与发版说明（`v0.2.2026122315`）
 - [docs/update/v0.2.2026122208.md](docs/update/v0.2.2026122208.md) — 版本更新日志与发版说明（`v0.2.2026122208`）
 - [docs/update/v0.2.202612220710.md](docs/update/v0.2.202612220710.md) — 版本更新日志与发版说明（`v0.2.202612220710`）

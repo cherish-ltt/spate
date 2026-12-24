@@ -1,19 +1,19 @@
-# 黑盒测试报告（`spate-udp` v0.2.2026122315 默认配置、动态预算与流控）
+# 黑盒测试报告（`spate-udp` v0.3.2026122406 按字节窗口与动态弹性预算）
 
-本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本版本在冻结默认配置参数的前提下完成出站零拷贝合包、单跳无锁分用、寄存器位图 ACK 与同步原语内聚优化，并包含 Linux CI 动态预算重平衡测试去抖动修复；同时保留 `tests/blackbox_flow_control_test.rs` 12 个流控/资源上限测试、`tests/blackbox_lifecycle_test.rs` 13 个生命周期测试、`tests/blackbox_idle_timeout_test.rs` 4 个空闲超时测试及 Issue #1/#2/#11/#23/#25 回归测试。
+本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本版本完成按字节拥塞窗口 + 轻量 `BytePacer`、全局动态弹性预算与双向 `AutoTuneWindow` 自动扩缩容，新增 `tests/blackbox_elastic_budget_test.rs` 10 个扩缩容黑盒回归测试，并将带 RTT 黑盒档位统一收敛为 `10 / 50 / 100 / 200 / 300ms`。
 
 ## 1. 测试概况
 
 | 项目 | 值 |
 | :--- | :--- |
-| 被测版本 | `spate-udp` `0.2.2026122315` |
-| 基线 Commit | `7e11e2e`（`main`） |
+| 被测版本 | `spate-udp` `0.3.2026122406` |
+| 基线 Commit | `7e1a96f`（`main`） |
 | 测试环境 | Apple M1 Pro（8 逻辑核，16 GiB），macOS 27.2.1（26B131，arm64） |
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`EndpointStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **178/178 通过**（`1 ignored`）；黑盒 89/89 通过（含边界 12/12、流控 12/12、带 RTT 5/5、双栈 14/14、暴力 6/6、动态预算暴力 5/5、生命周期 13/13、空闲超时 4/4）；Issue #1/#2/#11/#23/#25 回归 16/16 通过；限时压测 1/1 通过（历史实测，0 错误） |
-| 覆盖率 | `cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80 -- --test-threads=1` 通过：行覆盖率 **98.21%**（`connection.rs` 98.55%、`endpoint.rs` 97.35%、`stream.rs` 97.31%、`protocol.rs` 99.44%、`budget.rs` 92.50%） |
+| 结果 | 默认套件 **195/195 通过**（`1 ignored`）+ `3/3 doctest`；黑盒 103/103 通过（含边界 12/12、流控 12/12、带 RTT 7/7、动态弹性扩缩容 10/10、双栈 14/14、暴力 6/6、动态预算暴力 5/5、生命周期 13/13、空闲超时 4/4）；Issue #1/#2/#11/#23/#25 回归 16/16 通过；限时压测 1/1 通过（历史实测，0 错误） |
+| 覆盖率 | `cargo llvm-cov --fail-under-lines 80 --summary-only` 通过：行覆盖率 **98.25%**（`connection.rs` 98.52%、`endpoint.rs` 97.49%、`stream.rs` 97.31%、`protocol.rs` 99.44%、`budget.rs` 96.55%） |
 
 ## 2. 新增测试文件与运行命令
 

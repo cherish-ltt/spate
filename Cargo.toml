@@ -1,6 +1,6 @@
 [package]
 name = "spate-udp"
-version = "0.2.2026122315"
+version = "0.3.2026122406"
 edition = "2024"
 rust-version = "1.100.1"
 authors = ["All spate Contributor"]

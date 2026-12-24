@@ -651,8 +651,8 @@ async fn lifecycle_blocked_writer_wakes_when_endpoint_drops() {
 async fn lifecycle_stats_initial_transfer_and_closed_state() {
     timeout(common::IO_TIMEOUT, async {
         let cfg = quiet_config(Some(Duration::from_secs(10)));
-        let initial_cwnd = cfg.initial_cwnd;
-        let min_cwnd = cfg.min_cwnd;
+        let initial_cwnd_bytes = cfg.initial_cwnd_bytes;
+        let min_cwnd_bytes = cfg.min_cwnd_bytes;
         let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
         let conn = client.connect(addr, 0xE109).await.expect("connect");
         let initial = conn.stats();
@@ -663,7 +663,7 @@ async fn lifecycle_stats_initial_transfer_and_closed_state() {
         assert_eq!(initial.packets_retransmitted, 0);
         assert_eq!(initial.migrations, 0);
         assert_eq!(initial.srtt_us, 0);
-        assert_eq!(initial.cwnd, initial_cwnd);
+        assert_eq!(initial.cwnd_bytes, initial_cwnd_bytes);
         assert_eq!(initial.send_buffered_bytes, 0);
         assert_eq!(initial.recv_buffered_bytes, 0);
 
@@ -690,7 +690,7 @@ async fn lifecycle_stats_initial_transfer_and_closed_state() {
         assert!(active.bytes_sent >= payload.len() as u64);
         assert!(active.bytes_received > 0);
         assert!(active.srtt_us > 0);
-        assert!(active.cwnd >= min_cwnd);
+        assert!(active.cwnd_bytes >= min_cwnd_bytes);
         assert_eq!(active.send_buffered_bytes, 0);
         assert_eq!(active.recv_buffered_bytes, 0);
         assert_eq!(server.stats().active_connections, 1);

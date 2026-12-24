@@ -569,3 +569,28 @@ Criterion 丢包吞吐实测（当前高负载环境）：`0.1%` 1,281.9 MiB/s�
 | `main`（`a00e052`） | 0.06 | 2.91 | 2.91 | 3.31 | 3.45 | 3.50 | 3.53 | 4.71 | 2.15 | 2.13 |
 | 优化后（`c5cd451`） | **0.05** | **2.91** | **2.92** | **3.18** | **3.33** | **3.41** | **3.36** | **4.02** | **2.13** | **2.13** |
 
+## 10. 按字节拥塞窗口与公网 1500B MTU 实测（Issue #29）
+
+### 10.1 改动摘要
+
+- 拥塞窗口底层彻底改为按整包实际发送字节管理（`initial_cwnd_bytes = 128 KiB`、`min_cwnd_bytes = 16 KiB`、上限统一为 `max_inflight_bytes = 2 MiB`，移除 `max_cwnd`），`ConnectionStats` 改为 `cwnd_bytes`。
+- 修复非拥塞丢包恢复反向拉升窗口的问题，改为 `(cwnd_bytes * 15 / 16).max(min_cwnd_bytes)`。
+- 新增轻量级字节令牌桶 Pacing（`BytePacer`，`32 KiB` 突发、`cwnd_bytes / srtt * 1.25`、`srtt < 1ms` 自动绕过）并在 `bind_udp_socket` 尝试申请 `2 MiB` 内核收发缓冲。
+- `tests/common/rtt_proxy.rs` 升级为保序 FIFO 延迟代理并支持可选 `1472B` UDP 载荷上限；`tests/blackbox_rtt_test.rs` 新增 `rtt_internet_mtu_sustained_bulk_utilizes_default_inflight_budget`（共 6 个测试）；`benches/spate_bench.rs` 新增 `spate_rtt_internet_mtu_throughput`（4 MiB @ 50ms / 100ms）。
+
+### 10.2 OrbStack Debian13（Linux arm64，默认 `rmem_default = 224 KiB`）同条件 A/B 实测对照
+
+同环境复用保序 FIFO 延迟代理 + `1472B` UDP 载荷上限（模拟标准公网 1500B MTU），`release` 构建：
+
+| 场景 | 旧版（`main` `da41176`，`max_cwnd=256`） | 新版（按字节窗口 + 32 KiB Pacing + 2 MiB 缓冲） | 变化 |
+| :--- | ---: | ---: | :--- |
+| 公网 1500B MTU 4 MiB @ 50ms RTT | `3.94 MiB/s`（`1.015 s`，重传 `13.96%` / 508 包，窗口封顶 `250` 包 ≈ `326 KiB`） | **`7.74–8.45 MiB/s`**（`473–517 ms`，重传 **`0.76%–3.42%`** / 24–111 包，`cwnd_bytes = 2 MiB`） | 吞吐 **`+96% ~ +114%`**，重传率大幅下降 |
+| 公网 1500B MTU 4 MiB @ 100ms RTT | `2.12 MiB/s`（`1.891 s`，重传 `15.17%` / 561 包，窗口封顶 `256` 包 ≈ `334 KiB`） | **`5.01–5.20 MiB/s`**（`769–798 ms`，重传 **`0.66%–3.12%`** / 21–101 包，`cwnd_bytes = 2 MiB`） | 吞吐 **`+136% ~ +145%`**，重传率大幅下降 |
+| 128 KiB 批量 @ 10ms / 50ms / 100ms RTT | `29.08 / 112.50 / 213.99 ms`（重传 `0 / 0 / 1`） | `32.75 / 115.38 / 222.01 ms`（重传 `0 / 0 / 1`） | 基本持平（同重传数） |
+| 128 KiB 批量 @ 300ms / 500ms / 700ms RTT | `614.75 / 1015.77 / 1419.21 ms`（重传 `5 / 5 / 7`） | `644.80 / 1068.63 / 1487.64 ms`（重传 `5 / 5 / 7`） | 约 `+4.8%` 耗时（受 `32 KiB` 平滑发包节拍影响，均远低于上限） |
+
+> 注：中途仅放开字节窗口但未加 Pacing / 套接字缓冲优化时，Linux 默认 `224 KiB` UDP 接收队列在 50ms 4 MiB 下被突发打爆（吞吐跌至 `3.57 MiB/s`，重传率 `63.14%`）；加入 `32 KiB` 字节令牌桶 Pacing 与 `2 MiB` 套接字缓冲后彻底消除突发雪崩。
+
+- 同环境全量 `tests/blackbox_rtt_test.rs` 6/6 通过：10/50ms 回显与 128 KiB 批量均 0 重传，100–700ms 重传 `1–7` 包，200ms Tail Loss Probe 恢复 `639.77 ms`（上限 `750 ms`），10–700ms 256 KiB 流控窗口更新全部通过。
+- 宿主机全量验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features`（180 passed / 1 ignored）、`cargo test --doc --all-features`（3 passed）全部通过。
+

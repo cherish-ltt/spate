@@ -32,7 +32,7 @@ async fn smoke_basic_stream_roundtrip_and_graceful_close() {
     assert!(stats.packets_sent > 0);
     assert!(stats.packets_received > 0);
     assert!(stats.bytes_sent >= b"smoke payload".len() as u64);
-    assert!(stats.cwnd > 0);
+    assert!(stats.cwnd_bytes > 0);
 
     conn.close(0, b"done".as_slice()).await.expect("close connection");
     assert!(conn.is_closed());

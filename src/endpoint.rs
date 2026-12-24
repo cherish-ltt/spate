@@ -128,9 +128,8 @@ pub struct EndpointConfig {
     pub rto: Duration,
     pub ack_delay: Duration,
     pub ack_batch_threshold: usize,
-    pub initial_cwnd: usize,
-    pub min_cwnd: usize,
-    pub max_cwnd: usize,
+    pub initial_cwnd_bytes: usize,
+    pub min_cwnd_bytes: usize,
     pub max_inflight_bytes: usize,
     pub fast_loss_threshold: Option<u64>,
     pub max_connections: usize,
@@ -179,9 +178,8 @@ impl Default for EndpointConfig {
             rto: Duration::from_millis(70),
             ack_delay: Duration::from_millis(5),
             ack_batch_threshold: 8,
-            initial_cwnd: 64,
-            min_cwnd: 8,
-            max_cwnd: 256,
+            initial_cwnd_bytes: 128 * 1024,
+            min_cwnd_bytes: 16 * 1024,
             max_inflight_bytes: 2 * 1024 * 1024,
             fast_loss_threshold: Some(3),
             max_connections: 1_024,
@@ -205,8 +203,8 @@ impl EndpointConfig {
         if !(1..=max_payload).contains(&self.max_chunk_size) {
             return Err(invalid_input(format!("max_chunk_size must be in 1..={max_payload}")));
         }
-        if self.min_cwnd == 0
-            || self.max_cwnd < self.min_cwnd
+        if self.initial_cwnd_bytes == 0
+            || self.min_cwnd_bytes == 0
             || self.rto.is_zero()
             || self.max_inflight_bytes == 0
             || self.ack_batch_threshold == 0
@@ -403,12 +401,16 @@ fn validate_listen_addrs(
     Ok((v4, v6))
 }
 
+const UDP_SOCKET_BUFFER_TARGET: usize = 2 * 1024 * 1024;
+
 fn bind_udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
     let domain = if addr.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
+    let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER_TARGET);
+    let _ = socket.set_send_buffer_size(UDP_SOCKET_BUFFER_TARGET);
     socket.bind(&SockAddr::from(addr))?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())
@@ -867,9 +869,8 @@ mod tests {
         assert_eq!(defaults.rto, Duration::from_millis(70));
         assert_eq!(defaults.ack_delay, Duration::from_millis(5));
         assert_eq!(defaults.ack_batch_threshold, 8);
-        assert_eq!(defaults.initial_cwnd, 64);
-        assert_eq!(defaults.min_cwnd, 8);
-        assert_eq!(defaults.max_cwnd, 256);
+        assert_eq!(defaults.initial_cwnd_bytes, 128 * 1024);
+        assert_eq!(defaults.min_cwnd_bytes, 16 * 1024);
         assert_eq!(defaults.max_inflight_bytes, 2 * 1024 * 1024);
         assert_eq!(defaults.fast_loss_threshold, Some(3));
         assert_eq!(defaults.max_connections, 1_024);
@@ -884,7 +885,8 @@ mod tests {
         assert!(defaults.outbound_filter.is_none());
         let invalid_cases = [
             EndpointConfig { max_chunk_size: 0, ..EndpointConfig::default() },
-            EndpointConfig { min_cwnd: 0, ..EndpointConfig::default() },
+            EndpointConfig { initial_cwnd_bytes: 0, ..EndpointConfig::default() },
+            EndpointConfig { min_cwnd_bytes: 0, ..EndpointConfig::default() },
             EndpointConfig { rto: Duration::ZERO, ..EndpointConfig::default() },
             EndpointConfig { max_inflight_bytes: 0, ..EndpointConfig::default() },
             EndpointConfig { ack_batch_threshold: 0, ..EndpointConfig::default() },
@@ -934,8 +936,12 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("max_chunk_size must be in 1..="));
 
-        let bad_cwnd = EndpointConfig { min_cwnd: 10, max_cwnd: 5, ..EndpointConfig::default() };
+        let bad_cwnd = EndpointConfig { min_cwnd_bytes: 0, ..EndpointConfig::default() };
         assert_eq!(bad_cwnd.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // Tightening max_inflight_bytes alone remains valid and clamps cwnd at runtime.
+        let tiny_inflight =
+            EndpointConfig { max_inflight_bytes: 1337, ..EndpointConfig::default() };
+        assert!(tiny_inflight.validate().is_ok());
         for cfg in [
             EndpointConfig { max_concurrent_streams: 0, ..EndpointConfig::default() },
             EndpointConfig { global_buffer_bytes: 0, ..EndpointConfig::default() },

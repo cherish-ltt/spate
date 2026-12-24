@@ -363,12 +363,12 @@ impl RawBudgetPeer {
             let st = self.state.lock().expect("peer state");
             let stats = conn.stats();
             panic!(
-                "timed out waiting for {what}: send_buffered={} pkts_sent={} pkts_recv={} retx={} cwnd={} {}",
+                "timed out waiting for {what}: send_buffered={} pkts_sent={} pkts_recv={} retx={} cwnd_bytes={} {}",
                 stats.send_buffered_bytes,
                 stats.packets_sent,
                 stats.packets_received,
                 stats.packets_retransmitted,
-                stats.cwnd,
+                stats.cwnd_bytes,
                 st.summary()
             );
         }
@@ -540,9 +540,8 @@ async fn budget_brutal_multi_stream_send_shares_rebalance() {
         max_connections: 1,
         max_send_buffer_bytes: 4 * 1024 * 1024,
         max_conn_recv_bytes: 4 * 1024 * 1024,
-        initial_cwnd: 2048,
-        min_cwnd: 2048,
-        max_cwnd: 2048,
+        initial_cwnd_bytes: 16 * 1024 * 1024,
+        min_cwnd_bytes: 16 * 1024 * 1024,
         fast_loss_threshold: None,
         max_inflight_bytes: 16 * 1024 * 1024,
         ack_delay: Duration::from_millis(500),

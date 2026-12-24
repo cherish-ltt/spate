@@ -8,7 +8,7 @@ use spate_udp::{Endpoint, EndpointConfig, Frame, OutboundFilter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
-use common::rtt_proxy::spawn_rtt_proxy;
+use common::rtt_proxy::{STANDARD_INTERNET_UDP_PAYLOAD, spawn_rtt_proxy, spawn_rtt_proxy_with_mtu};
 
 const RTT_CASES_MS: [u64; 11] = [10, 50, 100, 200, 270, 300, 400, 500, 540, 600, 700];
 const MESSAGE_COUNT: usize = 3;
@@ -350,6 +350,76 @@ async fn rtt_flow_control_window_updates_complete_within_bounds() {
         assert!(
             elapsed <= bound,
             "RTT {ms}ms flow-control transfer took {elapsed:?}, expected <= {bound:?}"
+        );
+        server.close().await;
+        client.close().await;
+        drop((srv_conn, stream, proxy));
+    }
+}
+
+const INTERNET_MTU_BULK_BYTES: usize = 4 * 1024 * 1024;
+
+#[tokio::test]
+async fn rtt_internet_mtu_sustained_bulk_utilizes_default_inflight_budget() {
+    for (ms, min_mib_s) in [(50u64, 7.0_f64), (100u64, 4.0_f64)] {
+        let rtt = Duration::from_millis(ms);
+        let cfg = test_config();
+        let server =
+            Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.expect("bind server");
+        let server_addr = server.local_addr().expect("server local addr");
+        let proxy =
+            spawn_rtt_proxy_with_mtu(server_addr, rtt, Some(STANDARD_INTERNET_UDP_PAYLOAD)).await;
+        let payload = common::make_payload(0x5254_5600 + ms, INTERNET_MTU_BULK_BYTES);
+        let expected = payload.clone();
+
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.expect("server accept");
+            let mut stream = conn.accept_stream().await.expect("server accept stream");
+            let mut received = Vec::with_capacity(INTERNET_MTU_BULK_BYTES);
+            stream.read_to_end(&mut received).await.expect("server read bulk");
+            (server, conn, received)
+        });
+
+        let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
+        let conn = client.connect(proxy.addr, 0x5254_5600 + ms).await.expect("client connect");
+        let mut stream = conn.open_stream(1).await.expect("open stream");
+
+        let start = Instant::now();
+        stream.write_all(&payload).await.expect("client write bulk");
+        stream.finish().await.expect("client finish bulk");
+        conn.flush().await.expect("client flush bulk");
+        let elapsed = start.elapsed();
+
+        let stats = conn.stats();
+        let (server, srv_conn, received) = timeout(common::IO_TIMEOUT, server_task)
+            .await
+            .expect("server task timed out")
+            .expect("server task panicked");
+        assert_eq!(received, expected, "RTT {ms}ms internet-MTU payload mismatch");
+
+        let mib_s = (INTERNET_MTU_BULK_BYTES as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
+        let retx_pct = if stats.packets_sent > 0 {
+            (stats.packets_retransmitted as f64 / stats.packets_sent as f64) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "RTT {ms}ms internet-MTU 4MiB: elapsed={elapsed:?}, throughput={mib_s:.2} MiB/s, pkts={}, retx={} ({retx_pct:.2}%), cwnd_bytes={}",
+            stats.packets_sent, stats.packets_retransmitted, stats.cwnd_bytes
+        );
+        assert!(
+            mib_s >= min_mib_s,
+            "RTT {ms}ms internet-MTU throughput {mib_s:.2} MiB/s < {min_mib_s:.2} MiB/s (cwnd_bytes={})",
+            stats.cwnd_bytes
+        );
+        assert!(
+            stats.cwnd_bytes > 512 * 1024,
+            "RTT {ms}ms cwnd_bytes {} failed to grow past legacy ~334 KiB cap",
+            stats.cwnd_bytes
+        );
+        assert!(
+            retx_pct <= 10.0,
+            "RTT {ms}ms internet-MTU retransmission rate {retx_pct:.2}% exceeded 10%"
         );
         server.close().await;
         client.close().await;

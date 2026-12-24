@@ -88,7 +88,7 @@ async fn main() -> std::io::Result<()> {
 
 ## 性能概览（10–300ms RTT 延迟代理实测，Apple M1 Pro macOS）
 
-性能验收与后续更新以带 RTT 的实测结果为主（统一覆盖 `10 / 50 / 100 / 200 / 300ms`）。以下为当前默认配置（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD、按字节拥塞窗口 `initial_cwnd_bytes = 128 KiB` / `min_cwnd_bytes = 16 KiB` + 轻量 `BytePacer`、`global_buffer_bytes = 256 MiB` 按 `50%` 拆分为发送/接收池、单连 `60%` 封顶、每连接收发与在途预算默认 `None` 从 `2 MiB` 起步双向按需自扩）的 release 基准实测（每档 10 samples，本地保序 FIFO UDP 延迟代理按 `RTT / 2` 双向注入；详见 [docs/benchmarks.md](docs/benchmarks.md) 第 10–11 节）：
+性能验收与后续更新以带 RTT 的实测结果为主（统一覆盖 `10 / 50 / 100 / 200 / 300ms`）。以下为当前默认配置（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD、按字节拥塞窗口 `initial_cwnd_bytes = 128 KiB` / `min_cwnd_bytes = 16 KiB` + 轻量 `BytePacer`、`global_buffer_bytes = 256 MiB` 按 `50%` 拆分为发送/接收池、单连 `60%` 封顶、每连接收发与在途预算默认 `None` 从 `2 MiB` 起步双向按需自扩）的 release 基准实测（每档 10 samples，本地保序 FIFO UDP 延迟代理按 `RTT / 2` 双向注入；详见 [docs/benchmarks.md](docs/benchmarks.md) 第 2–3 节）：
 
 ### 大载荷持续传输（`spate_rtt_large_throughput`，16 MiB 单流，公网 1500B MTU / `1472B` UDP 载荷）
 
@@ -110,23 +110,23 @@ async fn main() -> std::io::Result<()> {
 | 200ms | 206.97 ms | 438.74 ms | 291.7 KiB/s |
 | 300ms | 308.70 ms | 646.28 ms | 198.1 KiB/s |
 
-> 注：每次基准迭代均包含本地端点创建/关闭与冷启动慢开始，不等同于真实公网表现；短流 `128 KiB` 耗时受冷连接 `~2×RTT` 物理下限约束，弹性扩容收益主要体现在 `16 MiB` 大载荷持续传输组。完整方法、Linux（OrbStack）公网 MTU 对照、多路复用、每连接内存与全量回归数据见 [docs/benchmarks.md](docs/benchmarks.md)。
+> 注：每次基准迭代均包含本地端点创建/关闭与冷启动慢开始，不等同于真实公网表现；短流 `128 KiB` 耗时受冷连接 `~2×RTT` 物理下限约束，弹性扩容收益主要体现在 `16 MiB` 大载荷持续传输组。完整方法、Linux（OrbStack）公网 MTU 对照、每连接内存与全量测试覆盖矩阵见 [docs/benchmarks.md](docs/benchmarks.md)。
 
 <details>
-<summary>0 RTT 本地回环吞吐（历史参考，非主要验收）</summary>
+<summary>0 RTT 本地回环吞吐（参考，非主要验收）</summary>
 
-历史默认配置（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD，`64/256` 窗口）在 Apple M1 Pro macOS 本地回环的 release 基准实测（测试时系统负载偏高，丢包档波动较大，仅作参考）：
+当前默认配置（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD、按字节拥塞窗口 + 全局动态弹性池）在 Apple M1 Pro macOS 本地回环的 release 基准实测（10 samples，仅作参考）：
 
-| 场景 | 传输量 | 平均耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
+| 场景 | 传输量 | 中位耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
 | :--- | :--- | :--- | :--- | :--- |
-| 无丢包基准 | 50 MiB | 35.21 ms | **1,419.8 MiB/s (`1.39 GiB/s`)** | ~11,358 Mbps |
-| `0.1%` 丢包 | 10 MiB | 7.62 ms | **1,312.7 MiB/s (`1.28 GiB/s`)** | ~10,502 Mbps |
-| `1%` 丢包 | 10 MiB | 8.16 ms | **1,225.9 MiB/s (`1.20 GiB/s`)** | ~9,807 Mbps |
-| `5%` 丢包 | 10 MiB | 9.67 ms | **1,034.3 MiB/s (`1.01 GiB/s`)** | ~8,274 Mbps |
-| `10%` 丢包 | 10 MiB | 13.25 ms | **754.9 MiB/s** | ~6,039 Mbps |
-| `30%` 丢包 | 10 MiB | 25.12 ms | **398.1 MiB/s** | ~3,185 Mbps |
-| `50%` 丢包 | 5 MiB | 18.01 ms | **277.7 MiB/s** | ~2,222 Mbps |
-| `70%` 丢包 | 1 MiB | 24.32 ms | **41.1 MiB/s** | ~329 Mbps |
+| 无丢包基准 | 50 MiB | 37.63 ms | **1,328.8 MiB/s (`1.30 GiB/s`)** | ~10,631 Mbps |
+| `0.1%` 丢包 | 10 MiB | 8.19 ms | **1,221.2 MiB/s (`1.19 GiB/s`)** | ~9,770 Mbps |
+| `1%` 丢包 | 10 MiB | 8.45 ms | **1,183.4 MiB/s (`1.16 GiB/s`)** | ~9,468 Mbps |
+| `5%` 丢包 | 10 MiB | 9.81 ms | **1,019.5 MiB/s (`1.00 GiB/s`)** | ~8,156 Mbps |
+| `10%` 丢包 | 10 MiB | 11.93 ms | **838.3 MiB/s** | ~6,707 Mbps |
+| `30%` 丢包 | 10 MiB | 14.36 ms | **696.2 MiB/s** | ~5,570 Mbps |
+| `50%` 丢包 | 5 MiB | 10.49 ms | **476.5 MiB/s** | ~3,812 Mbps |
+| `70%` 丢包 | 1 MiB | 9.01 ms | **111.0 MiB/s** | ~888 Mbps |
 
 </details>
 

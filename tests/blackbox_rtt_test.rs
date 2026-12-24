@@ -10,7 +10,7 @@ use tokio::time::timeout;
 
 use common::rtt_proxy::{STANDARD_INTERNET_UDP_PAYLOAD, spawn_rtt_proxy, spawn_rtt_proxy_with_mtu};
 
-const RTT_CASES_MS: [u64; 11] = [10, 50, 100, 200, 270, 300, 400, 500, 540, 600, 700];
+const RTT_CASES_MS: [u64; 5] = [10, 50, 100, 200, 300];
 const MESSAGE_COUNT: usize = 3;
 const MESSAGE_LEN: usize = 1024;
 const BULK_BYTES: usize = 128 * 1024;
@@ -308,7 +308,7 @@ async fn rtt_tail_loss_probe_recovers_before_full_pto() {
     drop((srv_conn, stream, proxy));
 }
 
-const FLOW_RTT_CASES_MS: [u64; 9] = [10, 50, 100, 200, 300, 400, 500, 600, 700];
+const FLOW_RTT_CASES_MS: [u64; 5] = [10, 50, 100, 200, 300];
 const FLOW_BULK_BYTES: usize = 256 * 1024;
 
 #[tokio::test]

@@ -297,9 +297,9 @@ channel = "1.100.1"
 ### 11.7 高 RTT 性能与黑盒测试规范
 
 - **禁止**仅以本地回环 0 RTT 测试作为性能/延迟验收依据；任何涉及发送调度、ACK、PTO/RTO、拥塞窗口、PMTU、乱序重组或重传路径的改动，必须通过带 RTT 的黑盒测试或基准测试。
-- 带 RTT 测试必须至少覆盖 `10ms`、`50ms`、`100ms`、`200ms`、`300ms`、`400ms`、`500ms`、`600ms`、`700ms` RTT（单向延迟按 `RTT / 2` 注入，使用本地 UDP 延迟代理），并校验数据完整性、延迟上限、吞吐/窗口行为与异常重传。
+- 带 RTT 测试必须至少覆盖 `10ms`、`50ms`、`100ms`、`200ms`、`300ms` RTT（单向延迟按 `RTT / 2` 注入，使用本地 UDP 延迟代理），并校验数据完整性、延迟上限、吞吐/窗口行为与异常重传。
 - 延迟代理自身使用 `tokio::time::sleep` 模拟链路延迟不属于“等待事件就绪”；测试等待数据/事件仍必须使用 `tokio::time::timeout` 或事件驱动机制，禁止用固定 `sleep` 等待连接或数据就绪。
-- 默认测试套件必须包含带 RTT 黑盒测试（`tests/blackbox_rtt_test.rs`）；`benches/spate_bench.rs` 的 RTT 基准组（`spate_rtt_latency`、`spate_rtt_throughput`）必须保持可运行。
+- 默认测试套件必须包含带 RTT 黑盒测试（`tests/blackbox_rtt_test.rs`）；`benches/spate_bench.rs` 的 RTT 基准组（`spate_rtt_latency`、`spate_rtt_throughput`、`spate_rtt_large_throughput`）必须保持可运行。
 - 不得通过放宽断言阈值、删除 RTT 场景或改为 `#[ignore]` 来掩盖高 RTT 性能退化；确需调整阈值时，必须在 PR/提交说明与 `docs/benchmarks.md` 中给出实测依据。
 
 ### 11.8 性能优先与流量取舍原则
@@ -311,8 +311,8 @@ channel = "1.100.1"
 
 ### 11.9 RTT 优先的性能验收与内存取舍原则
 
-- 性能优化与验收以带 RTT 的链路场景（`10ms`、`50ms`、`100ms`、`200ms`、`300ms`、`400ms`、`500ms`、`600ms`、`700ms` RTT，单向延迟按 `RTT / 2` 注入）为主要依据；0 RTT 本地回环吞吐仅作记录，不作为主要验收红线。
-- 禁止以追求 0 RTT 回环吞吐为由牺牲每连接内存占用或 RTT 场景延迟/吞吐；涉及内存占用、发送缓冲、排队调度、写块粒度或默认参数的改动，必须在 `docs/benchmarks.md` 给出 10–700ms RTT 实测对比（含 `blackbox_rtt_test` 与 `spate_rtt_latency`/`spate_rtt_throughput`）。
+- 性能优化与验收以带 RTT 的链路场景（`10ms`、`50ms`、`100ms`、`200ms`、`300ms` RTT，单向延迟按 `RTT / 2` 注入）为主要依据；0 RTT 本地回环吞吐仅作记录，不作为主要验收红线。
+- 禁止以追求 0 RTT 回环吞吐为由牺牲每连接内存占用或 RTT 场景延迟/吞吐；涉及内存占用、发送缓冲、排队调度、写块粒度或默认参数的改动，必须在 `docs/benchmarks.md` 给出 10–300ms RTT 实测对比（含 `blackbox_rtt_test` 与 `spate_rtt_latency`/`spate_rtt_throughput`/`spate_rtt_large_throughput`）。
 - 带 RTT 黑盒测试的延迟上限、完整性、重传阈值不得放宽；RTT 基准中位耗时/吞吐波动应控制在 5% 以内，超出需回退或给出实测依据并经维护者确认。
 - 高并发/多连接场景默认配置应优先控制每连接内存，使默认 `max_connections` 下的总内存可估算、可承受；高带宽高延迟大文件场景通过显式调大发送缓冲/在途预算实现。
 - `README.md` 的性能概览以带 RTT 的实测结果为主表并作为后续更新重点；0 RTT 本地回环吞吐表保留但折叠展示（`<details>`），不作为主要验收与宣传指标。

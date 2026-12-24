@@ -21,8 +21,8 @@ pub(crate) enum StreamWriteCmd {
 }
 
 const STREAM_WRITE_BLOCK: usize = 256 * 1024;
-const SMALL_WRITE_MAX: usize = 256;
-const SMALL_WRITE_SLAB: usize = 1024;
+const SMALL_WRITE_MAX: usize = 2048;
+const SMALL_WRITE_SLAB: usize = 16 * 1024;
 
 /// Connection-wide shared flow-control state referenced by [`ConnectionActor`] and [`Stream`]s.
 #[derive(Debug)]

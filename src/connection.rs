@@ -31,6 +31,7 @@ use crate::protocol::{
 use crate::stream::{
     ConnFlowShared, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd, stream_send_limit,
 };
+use crate::udp_batch::{BatchSendItem, RxSlab, UDP_TX_BATCH_MAX, try_send_batch};
 
 const MAX_ACK_PNS_PER_FRAME: usize = 128;
 const MAX_RETX_ALIASES: usize = 4096;
@@ -1031,6 +1032,15 @@ impl SendBudget {
     }
 }
 
+struct PendingTx {
+    pn: u64,
+    stream_id: u64,
+    offset: u64,
+    data: Bytes,
+    header: [u8; 35],
+    is_fin: bool,
+}
+
 #[derive(Debug)]
 enum StreamSendOutcome {
     Frame(Frame, Option<usize>, bool),
@@ -1296,7 +1306,10 @@ struct ConnectionActor {
     streams: FxHashMap<u64, StreamState>,
     closed_streams: FxHashSet<u64>,
     send_buf: BytesMut,
-    recv_slab: BytesMut,
+    merge_slab: BytesMut,
+    tx_batch: Vec<PendingTx>,
+    eof_scratch: Vec<u64>,
+    recv_rx: RxSlab,
     own_socket: bool,
     flush_waiters: Vec<oneshot::Sender<io::Result<()>>>,
     metrics: Arc<ConnectionMetrics>,
@@ -1396,7 +1409,10 @@ impl ConnectionActor {
             streams: FxHashMap::default(),
             closed_streams: FxHashSet::default(),
             send_buf: BytesMut::new(),
-            recv_slab: BytesMut::new(),
+            merge_slab: BytesMut::new(),
+            tx_batch: Vec::new(),
+            eof_scratch: Vec::new(),
+            recv_rx: RxSlab::new(),
             own_socket: false,
             flush_waiters: Vec::new(),
             metrics: metrics.clone(),
@@ -1868,7 +1884,8 @@ impl ConnectionActor {
     }
 
     async fn handle_pkt_batch(&mut self, batch: PktBatch, ack_timer_armed: &mut bool) -> bool {
-        let mut eof_streams = Vec::new();
+        let mut eof_streams = std::mem::take(&mut self.eof_scratch);
+        eof_streams.clear();
         let (mut saw_ooo, mut saw_ack, mut peer_closed, mut pending, mut handled) =
             (false, false, false, Some(batch), 0usize);
         let (mut recv_pkts, mut recv_bytes) = (0u64, 0u64);
@@ -1913,7 +1930,11 @@ impl ConnectionActor {
                 *ack_timer_armed = false;
             }
         }
-        eof_streams.into_iter().for_each(|sid| self.retire_if_done(sid));
+        for &sid in &eof_streams {
+            self.retire_if_done(sid);
+        }
+        eof_streams.clear();
+        self.eof_scratch = eof_streams;
         self.flush_control_frames(now).await;
         self.sync_flow_metrics();
         self.sync_reliability_metrics();
@@ -1949,9 +1970,7 @@ impl ConnectionActor {
             } else {
                 retransmit
             };
-            for pkt in pkts {
-                self.send_retransmission(pkt, now).await;
-            }
+            self.send_retransmissions_batch(pkts, now).await;
             self.sync_reliability_metrics();
         }
         false
@@ -2089,7 +2108,7 @@ impl ConnectionActor {
                 }
                 recv_res = recv_datagram_into_slab(
                     &self.socket,
-                    &mut self.recv_slab,
+                    &mut self.recv_rx.slab,
                     self.is_connected.then_some(self.peer_addr),
                 ), if self.own_socket => {
                     let Ok(src_addr) = recv_res else {
@@ -2142,7 +2161,7 @@ impl ConnectionActor {
         let mut batch = take_pkt_batch(&self.batch_pool);
         drain_slab_burst(
             &socket,
-            &mut self.recv_slab,
+            &mut self.recv_rx,
             connected.then_some(self.peer_addr),
             src_addr,
             |addr, dg| {
@@ -2350,9 +2369,8 @@ impl ConnectionActor {
 
     async fn finish_batch_acks(&mut self, now: Instant) {
         self.release_acked_send_budget();
-        for pkt in self.reliability.collect_fast_retransmissions(self.cid, now, true) {
-            self.send_retransmission(pkt, now).await;
-        }
+        let pkts = self.reliability.collect_fast_retransmissions(self.cid, now, true);
+        self.send_retransmissions_batch(pkts, now).await;
     }
 
     fn handle_incoming_datagram(
@@ -2363,6 +2381,26 @@ impl ConnectionActor {
     ) -> (bool, bool, bool, usize) {
         let InboundDatagram { src_addr, socket_idx, connected, datagram: mut buf } = inbound;
         let dg_len = buf.len();
+        // Single-pass zero-rescan fast path for single-frame Stream datagrams (most bulk traffic).
+        if dg_len >= 35 && buf[16] == FRAME_TYPE_STREAM {
+            let flen = u16::from_be_bytes([buf[33], buf[34]]) as usize;
+            if dg_len == 35 + flen {
+                self.last_activity = now;
+                let pn = u64::from_be_bytes(buf[8..16].try_into().expect("8B"));
+                let stream_id = u64::from_be_bytes(buf[17..25].try_into().expect("8B"));
+                let offset = u64::from_be_bytes(buf[25..33].try_into().expect("8B"));
+                buf.advance(35);
+                let (eof, dropped) = self.handle_stream_frame(stream_id, offset, buf);
+                if eof {
+                    eof_streams.push(stream_id);
+                }
+                if pn >= self.reliability.largest_received_pn {
+                    self.update_peer_route(socket_idx, connected, src_addr);
+                }
+                let saw_ooo = !dropped && self.reliability.on_ack_eliciting_received(pn);
+                return (saw_ooo, false, false, dg_len);
+            }
+        }
         let Ok(ack_only) = Packet::validate_scan(&buf) else {
             return (false, false, false, 0);
         };
@@ -2574,7 +2612,11 @@ impl ConnectionActor {
         true
     }
 
-    fn pop_stream_chunk(queue: &mut VecDeque<Bytes>, limit: usize) -> Bytes {
+    fn pop_stream_chunk(
+        queue: &mut VecDeque<Bytes>,
+        merge_slab: &mut BytesMut,
+        limit: usize,
+    ) -> Bytes {
         let mut front = queue.pop_front().expect("send_queue non-empty");
         if front.len() >= limit || queue.is_empty() {
             if front.len() > limit {
@@ -2582,29 +2624,198 @@ impl ConnectionActor {
             }
             return front;
         }
-        let mut merged = BytesMut::with_capacity(limit);
-        merged.extend_from_slice(&front);
-        while merged.len() < limit
+        if merge_slab.capacity() < limit {
+            *merge_slab = BytesMut::with_capacity(limit.max(16 * 1024));
+        }
+        merge_slab.extend_from_slice(&front);
+        while merge_slab.len() < limit
             && let Some(next) = queue.pop_front()
         {
-            let need = limit - merged.len();
+            let need = limit - merge_slab.len();
             if next.len() > need {
-                merged.extend_from_slice(&next[..need]);
+                merge_slab.extend_from_slice(&next[..need]);
                 queue.push_front(next.slice(need..));
                 break;
             }
-            merged.extend_from_slice(&next);
+            merge_slab.extend_from_slice(&next);
         }
-        merged.freeze()
+        merge_slab.split().freeze()
     }
 
     async fn drain_ready_streams(&mut self, now: Instant, budget: usize) {
-        for _ in 0..budget {
-            if !self.can_send_more() || !self.can_pace_send(now) {
+        if !self.pending_max_stream_data.is_empty()
+            || !self.pending_stop_sending.is_empty()
+            || self.pending_max_data
+            || self.reliability.has_pending_acks()
+            || self.pmtu.next_target().is_some()
+        {
+            for _ in 0..budget {
+                if !self.can_send_more() || !self.can_pace_send(now) {
+                    break;
+                }
+                let Some(stream_id) = self.ready_send_streams.pop_front() else { break };
+                self.send_one_from_stream(stream_id, now).await;
+            }
+            return;
+        }
+        self.drain_ready_streams_batched(now, budget).await;
+    }
+
+    async fn drain_ready_streams_batched(&mut self, now: Instant, budget: usize) {
+        let mut queued = std::mem::take(&mut self.tx_batch);
+        queued.clear();
+        let mut inflight_add = 0usize;
+        let cwnd = self.reliability.cwnd_bytes();
+        let srtt = self.reliability.srtt();
+        let max_frames_bytes =
+            (19 + self.pmtu.chunk_size).min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN);
+
+        for _ in 0..budget.min(UDP_TX_BATCH_MAX) {
+            let cur_inflight = self.reliability.inflight_bytes() + inflight_add;
+            if cur_inflight > 0 && cur_inflight >= cwnd {
+                break;
+            }
+            if cur_inflight > 0 && !self.pacer.ready(now, srtt, cwnd) {
                 break;
             }
             let Some(stream_id) = self.ready_send_streams.pop_front() else { break };
-            self.send_one_from_stream(stream_id, now).await;
+            let (frame, armed_probe, is_fin) =
+                match self.next_stream_frame_capped(stream_id, self.pmtu.next_target(), usize::MAX)
+                {
+                    StreamSendOutcome::Frame(f, p, fin) => (f, p, fin),
+                    StreamSendOutcome::Blocked => {
+                        self.sync_flow_probe(Some(now), false);
+                        continue;
+                    },
+                    StreamSendOutcome::Empty => continue,
+                };
+            // Coalesce tiny multi-stream frames or handle PMTU probe via existing single-packet path.
+            if armed_probe.is_some()
+                || (!self.ready_send_streams.is_empty()
+                    && frame.encoded_len() + 20 <= max_frames_bytes)
+            {
+                self.flush_tx_batch(&mut queued, now).await;
+                if armed_probe.is_none()
+                    && !self.ready_send_streams.is_empty()
+                    && frame.encoded_len() + 20 <= max_frames_bytes
+                {
+                    self.send_coalesced_streams((stream_id, frame, is_fin), max_frames_bytes, now)
+                        .await;
+                } else {
+                    self.send_stream_frame_packet(frame, armed_probe, now).await;
+                    if is_fin {
+                        self.retire_if_done(stream_id);
+                    }
+                }
+                inflight_add = 0;
+                continue;
+            }
+            let Frame::Stream { stream_id: sid, offset, data } = frame else { continue };
+            let pn = self.reliability.alloc_pn();
+            let header = stream_wire_header(
+                PacketHeader { cid: self.cid, pn },
+                sid,
+                offset,
+                data.len() as u16,
+            );
+            let wire_len = 35 + data.len();
+            inflight_add += wire_len;
+            self.pacer.on_sent(now, wire_len, srtt, cwnd);
+            queued.push(PendingTx { pn, stream_id: sid, offset, data, header, is_fin });
+        }
+
+        if queued.is_empty() {
+            self.tx_batch = queued;
+            return;
+        }
+        let is_tail = queued.last().is_some_and(|p| p.is_fin)
+            || (self.ready_send_streams.is_empty()
+                && self.reliability.inflight_len() + queued.len() <= 12);
+        let tail_copies = self.tail_dup_copies(is_tail);
+        let tail_info = (tail_copies > 0).then(|| {
+            let last = queued.last().expect("non-empty");
+            (last.pn, last.stream_id, last.offset, last.data.clone())
+        });
+        self.flush_tx_batch(&mut queued, now).await;
+        self.tx_batch = queued;
+        if let Some((primary_pn, sid, off, payload)) = tail_info {
+            self.emit_tail_dups((primary_pn, sid, off), &payload, tail_copies, now).await;
+        }
+    }
+
+    async fn send_batch_wire(&self, items: &[BatchSendItem<'_>]) -> (u64, u64) {
+        let mut idx = 0usize;
+        let total = items.len();
+        let (mut pkts_sent, mut bytes_sent) = (0u64, 0u64);
+        while idx < total {
+            let n_rem = (total - idx).min(UDP_TX_BATCH_MAX);
+            match try_send_batch(
+                &self.socket,
+                &self.peer_sockaddr,
+                self.is_connected,
+                &items[idx..idx + n_rem],
+            ) {
+                Ok(n) if n > 0 => {
+                    for item in &items[idx..idx + n] {
+                        pkts_sent += 1;
+                        bytes_sent += (35 + item.payload.len()) as u64;
+                    }
+                    idx += n;
+                },
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if self.socket.writable().await.is_err() {
+                        break;
+                    }
+                },
+                Err(_) => break,
+            }
+        }
+        (pkts_sent, bytes_sent)
+    }
+
+    async fn flush_tx_batch(&mut self, queued: &mut Vec<PendingTx>, now: Instant) {
+        if queued.is_empty() {
+            return;
+        }
+        let mut items = [BatchSendItem { header: [0u8; 35], payload: &[] }; UDP_TX_BATCH_MAX];
+        let mut send_count = 0usize;
+        if self.config.outbound_filter.is_some() {
+            let mut allowed = [false; UDP_TX_BATCH_MAX];
+            for (i, p) in queued.iter().enumerate() {
+                let frame = Frame::Stream {
+                    stream_id: p.stream_id,
+                    offset: p.offset,
+                    data: p.data.clone(),
+                };
+                allowed[i] = self.filter_allows_pkt(p.pn, std::slice::from_ref(&frame), &[]);
+            }
+            for (i, p) in queued.iter().enumerate() {
+                if allowed[i] {
+                    items[send_count] = BatchSendItem { header: p.header, payload: &p.data };
+                    send_count += 1;
+                }
+            }
+        } else {
+            for (slot, p) in items[..queued.len()].iter_mut().zip(queued.iter()) {
+                *slot = BatchSendItem { header: p.header, payload: &p.data };
+            }
+            send_count = queued.len();
+        }
+        let (pkts_sent, bytes_sent) = self.send_batch_wire(&items[..send_count]).await;
+        if pkts_sent > 0 {
+            self.last_activity = now;
+            self.metrics.pkts_sent.fetch_add(pkts_sent, Ordering::Relaxed);
+            self.metrics.bytes_sent.fetch_add(bytes_sent, Ordering::Relaxed);
+        }
+        for p in queued.drain(..) {
+            let wire_len = 35 + p.data.len();
+            let mut frames = self.reliability.frame_vec();
+            frames.push(Frame::Stream { stream_id: p.stream_id, offset: p.offset, data: p.data });
+            self.reliability.insert_inflight(p.pn, now, wire_len, frames);
+            if p.is_fin {
+                self.retire_if_done(p.stream_id);
+            }
         }
     }
 
@@ -2630,7 +2841,7 @@ impl ConnectionActor {
             let probe_target = probe_target.filter(|&t| state.queued_bytes >= t);
             let limit = probe_target.unwrap_or(self.pmtu.chunk_size).max(1);
             let limit = limit.min(avail as usize).min(max_data_cap).max(1);
-            let data = Self::pop_stream_chunk(&mut state.send_queue, limit);
+            let data = Self::pop_stream_chunk(&mut state.send_queue, &mut self.merge_slab, limit);
             state.queued_bytes = state.queued_bytes.saturating_sub(data.len());
             let armed_probe = probe_target.filter(|&t| data.len() == t);
             let offset = state.send_offset;
@@ -2883,6 +3094,65 @@ impl ConnectionActor {
                 35 + data.len(),
                 std::slice::from_ref(&frame),
             );
+        }
+    }
+
+    async fn send_retransmissions_batch(&mut self, pkts: Vec<Packet>, now: Instant) {
+        if pkts.is_empty() {
+            return;
+        }
+        let base = self.pmtu.chunk_size.max(1);
+        let mut batch_pkts: Vec<Packet> = Vec::new();
+        for pkt in pkts {
+            let single_fits = matches!(
+                pkt.frames.as_slice(),
+                [Frame::Stream { data, .. }] if data.len() <= base && data.len() <= u16::MAX as usize
+            );
+            if single_fits {
+                let allowed =
+                    self.config.outbound_filter.as_ref().is_none_or(|f| f(&pkt, self.peer_addr));
+                self.metrics.retx.fetch_add(1, Ordering::Relaxed);
+                if allowed {
+                    batch_pkts.push(pkt);
+                    if batch_pkts.len() == UDP_TX_BATCH_MAX {
+                        self.flush_retx_batch(&mut batch_pkts, now).await;
+                    }
+                } else {
+                    self.reliability.recycle_frame_vec(pkt.frames);
+                }
+            } else {
+                self.flush_retx_batch(&mut batch_pkts, now).await;
+                self.send_retransmission(pkt, now).await;
+            }
+        }
+        self.flush_retx_batch(&mut batch_pkts, now).await;
+    }
+
+    async fn flush_retx_batch(&mut self, batch: &mut Vec<Packet>, now: Instant) {
+        if batch.is_empty() {
+            return;
+        }
+        let mut items = [BatchSendItem { header: [0u8; 35], payload: &[] }; UDP_TX_BATCH_MAX];
+        let mut count = 0usize;
+        for pkt in batch.iter() {
+            if let [Frame::Stream { stream_id, offset, data }] = pkt.frames.as_slice() {
+                items[count] = BatchSendItem {
+                    header: stream_wire_header(pkt.header, *stream_id, *offset, data.len() as u16),
+                    payload: data,
+                };
+                count += 1;
+            }
+        }
+        let (pkts_sent, bytes_sent) = self.send_batch_wire(&items[..count]).await;
+        if pkts_sent > 0 {
+            let srtt = self.reliability.srtt();
+            let cwnd = self.reliability.cwnd_bytes();
+            self.pacer.on_sent(now, bytes_sent as usize, srtt, cwnd);
+            self.metrics.pkts_sent.fetch_add(pkts_sent, Ordering::Relaxed);
+            self.metrics.bytes_sent.fetch_add(bytes_sent, Ordering::Relaxed);
+        }
+        for pkt in batch.drain(..) {
+            self.reliability.recycle_frame_vec(pkt.frames);
         }
     }
 
@@ -4234,13 +4504,17 @@ mod tests {
             Bytes::from_static(b"efgh"),
             Bytes::from_static(b"ijklmnop"),
         ]);
-        assert_eq!(&ConnectionActor::pop_stream_chunk(&mut q, 6)[..], b"abcdef");
+        let mut merge_slab = BytesMut::new();
+        assert_eq!(&ConnectionActor::pop_stream_chunk(&mut q, &mut merge_slab, 6)[..], b"abcdef");
         assert_eq!(q.len(), 2);
-        assert_eq!(&ConnectionActor::pop_stream_chunk(&mut q, 10)[..], b"ghijklmnop");
+        assert_eq!(
+            &ConnectionActor::pop_stream_chunk(&mut q, &mut merge_slab, 10)[..],
+            b"ghijklmnop"
+        );
         assert!(q.is_empty());
 
         let mut q2 = VecDeque::from([Bytes::from_static(b"abcdef")]);
-        assert_eq!(&ConnectionActor::pop_stream_chunk(&mut q2, 2)[..], b"ab");
+        assert_eq!(&ConnectionActor::pop_stream_chunk(&mut q2, &mut merge_slab, 2)[..], b"ab");
         assert_eq!(&q2[0][..], b"cdef");
 
         h.actor.enqueue_write_cmd(StreamWriteCmd::Data {

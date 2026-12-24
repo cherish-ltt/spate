@@ -209,6 +209,7 @@ pub mod protocol;
 /// Async stream handles ([`Stream`]) and out-of-order reassembly buffer
 /// ([`StreamRecvBuffer`](stream::StreamRecvBuffer)).
 pub mod stream;
+mod udp_batch;
 
 pub use connection::{Connection, ConnectionStats};
 pub use endpoint::{Endpoint, EndpointConfig, EndpointStats, OutboundFilter};

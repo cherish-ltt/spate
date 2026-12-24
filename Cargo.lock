@@ -635,6 +635,7 @@ version = "0.3.2026122406"
 dependencies = [
  "bytes",
  "criterion",
+ "libc",
  "rand",
  "rustc-hash",
  "sha2",

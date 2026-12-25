@@ -89,7 +89,7 @@ async fn main() -> std::io::Result<()> {
 
 ## 性能概览（10–300ms RTT 延迟代理实测，Apple M1 Pro macOS）
 
-性能验收与后续更新以带 RTT 的实测结果为主（统一覆盖 `10 / 50 / 100 / 200 / 300ms`）。下表为 macOS 既有实测，连接保活与关闭通知的 Linux 对照及未通过的 10ms 大流指标见 [基准报告 §2.5](docs/benchmarks.md#25-连接保活与关闭通知对照)。测试使用默认配置和 release 构建，每档取 10 个样本，由本地保序 FIFO UDP 延迟代理按 `RTT / 2` 双向注入延迟。
+性能验收与后续更新以带 RTT 的实测结果为主（统一覆盖 `10 / 50 / 100 / 200 / 300ms`）。下表为 macOS 既有实测。保活默认关闭时，Linux 10ms、16 MiB 大流的独占复测耗时中位数变化为 +1.29%；初测波动及复核口径见[基准报告 §2.5](docs/benchmarks.md#25-连接保活与关闭通知对照)。测试使用默认配置和 release 构建，每档取 10 个样本，由本地保序 FIFO UDP 延迟代理按 `RTT / 2` 双向注入延迟。
 
 ### 大载荷持续传输（`spate_rtt_large_throughput`，16 MiB 单流，公网 1500B MTU / `1472B` UDP 载荷）
 

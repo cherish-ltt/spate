@@ -6,7 +6,7 @@
 
 - **关闭通知**：新增 `Connection::closed().await`、`Connection::close_reason()` 和非穷尽枚举 `CloseInfo`。同一连接的多个等待者和事后查询共享首次关闭原因；区分本端/对端关闭（保留错误码与原始原因字节）、空闲超时、端点关闭、致命接收错误与任务异常停止（commit `439a59e`、`f58426a`）。
 
-- **空闲保活**：新增 `EndpointConfig::keep_alive_interval`，默认 `None`。只在空闲且无可靠帧在途时重发已通告的 `MaxData`，不扩窗，兼容 `v0.3.x` 线协议。间隔须为正且短于已配置的 `idle_timeout`；探测和重传本身不延长本端空闲时限。下游全字段字面量或穷举解构需适配新字段。见[生产指南](../production-guide.md#空闲保活与关闭诊断)和[性能对照](../benchmarks.md#25-连接保活与关闭通知对照)（commit `03032c8`、`f58426a`）。
+- **空闲保活**：新增 `EndpointConfig::keep_alive_interval`，默认 `None`。只在空闲且无可靠帧在途时重发已通告的 `MaxData`，不扩窗，兼容 `v0.3.x` 线协议。间隔须为正且短于已配置的 `idle_timeout`；探测和重传本身不延长本端空闲时限。下游全字段字面量或穷举解构需适配新字段。默认关闭保活时，10ms RTT、16 MiB 公网 MTU 的独占复测耗时中位数变化 +1.29%，未发现稳定回退。见[生产指南](../production-guide.md#空闲保活与关闭诊断)、[性能对照](../benchmarks.md#25-连接保活与关闭通知对照)与[组合测试](../benchmarks.md#6-测试套件与代码覆盖率)（commit `03032c8`、`f58426a`、`5070fff`）。
 
 - **流读写分离**：新增 `Stream::into_split(self) -> (RecvStream, SendStream)`，两半可移交不同任务，拆分不分配内存、不增加读写互斥锁。丢弃读半部释放未读额度并请求对端停止发送；丢弃写半部在已提交数据后自动补发 FIN，显式 `finish()` 可检查提交错误。保留原 `Stream` API、帧格式与默认参数（commit `75ee0ac`）。
 

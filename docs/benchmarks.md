@@ -4,7 +4,7 @@
 
 ## 1. 测试环境与当前默认配置
 
-- **本机环境**：Apple M1 Pro（arm64）、macOS、`rustc 1.100.1`、Tokio 多线程运行时、`release` / `bench` profile。
+- **版本与环境**：当前工具链为 Rust `1.101.0`，升级对照见[§2.8](#28-rust-工具链与函数级优化)。§2.1、§2.2、§3.1 和 §4 保留 Apple M1 Pro（arm64）、macOS、`rustc 1.100.1` 的既有实测，不将其标作新版数据。Criterion 使用 Tokio 多线程运行时和 `bench` profile。
 - **默认传输配置**：
   - `max_chunk_size = 1337`（安全起步）+ RFC 8899 DPLPMTUD（支持巨帧路径自动升至 `4096 / 9181B`）；
   - 按字节拥塞窗口：`initial_cwnd_bytes = 128 KiB`、`min_cwnd_bytes = 16 KiB` + 轻量 `BytePacer`（`32 KiB` 突发，`srtt < 1ms` 自动绕过）；
@@ -142,6 +142,31 @@ A 为 `77e63c6`，B 为 `75ee0ac` 的实现。使用同一台 4 vCPU 虚拟机�
 - Linux `blackbox_rtt_test` 首轮两版均 7/7。回显和 128 KiB 分别交叉复测 32 次/版，全部通过；10/50/100/200/300ms 各档耗时中位数差异均小于 1.4%，最大重传包数分别为 0/0/1/3/5。
 - **额外复测失败**：完整套件各追加 4 轮，A 有 1 轮的 50ms 单连接弹性窗口未超过 2 MiB，B 均通过。单独交叉运行 `rtt_single_client_elastic_pool_breaks_legacy_2mib_cap` 各 32 次，A 有 6 次、B 有 7 次未通过 `cwnd_bytes > 2 MiB`，数据校验均通过。含失败样本的吞吐中位数为 `12.55 → 12.805 MiB/s`。该场景不限制公网 MTU，与上表不同；未改断言或传输参数。
 
+### 2.8 Rust 工具链与函数级优化
+
+**结论：升级到 Rust `1.101.0`，不保留 `#[optimize]` 标注。** `speed` 没有改变两个 Linux 可执行文件的指令段；`size` 缩小了三个函数，却增大了示例的指令段，且 10ms 大流吞吐存在回退风险。
+
+2026-12-25，在 OrbStack Debian 13 arm64（4 vCPU、独立网络命名空间）串行比较四组构建。**O** 为主线 `1e59906`（Rust `1.100.1`），**A** 为 `3b60c05`（Rust `1.101.0`，无标注），**H** 和 **S** 分别只在 A 上增加 `speed` 或 `size`。保持 `Cargo.lock`、默认参数、基准和 FIFO 代理不变。4 MiB 和 16 MiB 均限制 UDP 载荷 ≤ 1472 B。
+
+| 场景 | RTT | 样本/组 | O（ms） | A（ms） | H（ms） | S（ms） |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 MiB | 10ms | 50 | 726.03 | 632.55 | 605.20 | 672.22 |
+| 16 MiB | 50ms | 50 | 1346.73 | 1336.76 | 1321.48 | 1285.79 |
+| 16 MiB | 100ms | 10 | 1828.47 | 1878.05 | 1856.95 | 1820.20 |
+| 16 MiB | 200ms | 10 | 2594.79 | 2687.79 | 2612.21 | 2635.76 |
+| 16 MiB | 300ms | 10 | 3608.34 | 3515.66 | 3510.14 | 3440.89 |
+| 4 MiB | 50ms | 50 | 526.53 | 495.17 | 493.74 | 493.19 |
+| 4 MiB | 100ms | 10 | 793.03 | 793.22 | 790.86 | 795.16 |
+| 50 MiB 回环 | 0ms | 10 | 23.62 | 23.52 | 23.55 | 23.20 |
+
+- **口径**：`cargo bench --bench spate_bench -- '^(spate_rtt_|spate_throughput/)' --sample-size 10 --noplot` 对应的 18 项。先按 O、A、H、S 各测一轮；10ms 回显、10ms 128 KiB、50ms 4 MiB、10/50ms 16 MiB 另按 `OASH AHOS HSAO SOHA` 交错复测。每轮取 10 个样本，含首轮、不剔除离群值，汇总 `sample.json` 的 `times / iters` 取中位数。
+- **工具链**：O → A 的 17 项 RTT 中，最大耗时增幅为 200ms 16 MiB 的 **+3.58%**（吞吐 −3.46%）。回显和 128 KiB 各五档耗时变化均在 ±2.6% 内。10ms 16 MiB 和 50ms 4 MiB 的正向波动超过 5%，另按 `OAAO AOOA` 单独复核各 40 个样本/版，分别为 `663.76 → 662.95`、`508.19 → 516.13` ms；计入上表后各 90 个样本的变化为 −6.95%、−2.62%。前者仍超过 5% 波动范围，不据此宣称加速。
+- **选点**：一次单独插桩的 `blackbox_rtt_test` 中，`handle_incoming_datagram` 和 `next_stream_frame_capped` 分别执行 10631 和 9743 次。单帧快路径绕开通用编解码，`Packet::encode` / `decode_bytes` 仅 57 / 6 次。`ProtocolError` 的错误格式化未触发，含迁移日志的 `update_peer_route` 却执行了 10052 次。实验没有给通用编解码和错误格式化加速，也没有将整个路由更新函数标成冷路径。
+- **热路径 H**：对 `handle_incoming_datagram`、`next_stream_frame_capped`、`Frame::encoded_len`、`Packet::validate_scan`、`try_send_batch_linux`、`try_recv_batch_linux`、`on_ack_eliciting_received`、`retire_ack_frame` 加 `#[optimize(speed)]`。用 `objcopy` 提取 `spate_bench` 和 release 示例 `inflight_mem_probe` 的 `.text`，两者各自与 A 逐字节相同（2557276 / 1002960 B），不能把耗时差异归因于指令优化。
+- **冷路径 S**：在 `EndpointConfig::validate`、`terminate_actor` 和 `send_close_packet` 上加 `#[optimize(size)]`。`nm -S -C` 测得三者在示例中的符号大小（最后一项取异步体）分别为 `792 → 736`、`796 → 684`、`3924 → 3488` B。基准 `.text` 减少 8360 B，但示例增加 3992 B，示例 `strip` 后仍为 1446736 B；三处单独标注时示例 `.text` 分别增加 28 / 100 / 3868 B。macOS arm64 同一示例的 `__text` 则仅减少 128 B。10ms 16 MiB 首轮 S 快于 A，交错复测方向反转，汇总耗时 **+6.27%**（`25.29 → 23.80 MiB/s`，−5.90%），不满足保留条件。
+
+独立黑盒、完整测试及覆盖率结果见[§6](#6-测试套件与代码覆盖率)。
+
 ## 3. 带 RTT 黑盒测试实测
 
 ### 3.1 macOS 既有记录（`tests/blackbox_rtt_test.rs`，7/7 通过，2.14s）
@@ -207,6 +232,19 @@ A 为 `77e63c6`，B 为 `75ee0ac` 的实现。使用同一台 4 vCPU 虚拟机�
 | 黑洞在途限额 512 KiB / 2 MiB（`blackhole`） | 193.1 / 194.1 MiB | 190.5 / 191.6 MiB | **2.98 / 2.99 MiB** |
 
 ## 6. 测试套件与代码覆盖率
+
+**Rust 1.101.0（`3b60c05`，无函数级标注）**：macOS arm64 与隔离 Linux arm64 的格式、全目标 Clippy（`-D warnings`）、编译及独立文档测试 4/4 均通过。未改传输代码、测试或断言。
+
+- **macOS**：`cargo test --workspace --all-features` 首次在 100ms 4 MiB 的重传率 `476/3616 = 13.16%` 超过 `10%` 时中止，原命令复跑 **217 通过、0 失败、1 忽略**（82 单元、131 集成、4 文档；默认忽略限时压测）。`prek run --all-files` 通过。`cargo llvm-cov --fail-under-lines 80 --summary-only` 行覆盖率 **98.30%**（7163 行中 122 行未覆盖），函数 98.88%，区域 98.17%。LLVM 提示 `78 functions have mismatched data`；单线程 `--dump` 结果相同，去重为 7 个符号的零哈希记录。
+- **Linux**：全量 `--no-fail-fast` 为 **216 通过、1 失败、1 忽略**，其中 RTT 7/7，多流 `cwnd_bytes = 2097152` 未超过 2 MiB。默认全量和覆盖率也曾在弹性预算套件因该断言、`burst conn timeout` 中止。按旧版与升级版 `OAAO` 单独交替运行该套件，四轮均为 8/10，同两项失败；各轮独立网络命名空间的 UDP `RcvbufErrors` 为 47872–62619。两版都能复现，不能据此认定由工具链升级引起，Linux 覆盖率未通过验证。
+- **独立 RTT 黑盒**：按[§2.8](#28-rust-工具链与函数级优化)四组各测一次及四轮交错复测，O 和 A 另各测四轮。下表统计完整套件全部通过的轮数，以及包含失败轮次的 4 MiB 吞吐中位数。50ms 未达标时该用例提前退出，100ms 有效观测数依次为 7 / 9 / 5 / 4。弹性窗口用例为 50ms 16 MiB，**不限公网 MTU**，不同于 §2.8 的同载荷基准。
+
+| 构建 | 7/7 轮数 | 50 / 100ms（MiB/s） | 失败项 |
+| :--- | ---: | ---: | :--- |
+| O：1.100.1 | 5/9 | 8.05 / 5.17 | 3 次弹性窗口未超过 2 MiB，2 次 50ms 吞吐低于 7 MiB/s |
+| A：1.101.0 | 6/9 | 8.00 / 5.17 | 2 次弹性窗口未超过 2 MiB，1 次 100ms 重传率 13.62% |
+| H：`speed` | 5/5 | 8.01 / 5.17 | 无 |
+| S：`size` | 3/5 | 7.39 / 5.23 | 1 次弹性窗口未超过 2 MiB，1 次 50ms 吞吐 6.75 MiB/s |
 
 **组合版 `eb57375`**（主干 `48b54df` 的流读写分离、无锁遥测 + 连接生命周期改动）：`cargo test --workspace --all-features --no-fail-fast` 在 macOS 复跑和隔离 Linux 全量均为 **217 passed, 0 failed, 1 ignored**，含 82 个单元测试、131 个集成测试和 4 个 doctest；限时阶梯压测默认忽略。
 

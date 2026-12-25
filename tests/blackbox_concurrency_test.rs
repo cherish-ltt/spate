@@ -356,6 +356,8 @@ async fn concurrency_max_connections_enforced_and_released_after_close() {
             "max_connections=1 must reject new CIDs while the route is alive"
         );
 
+        assert_eq!(server.stats().connections_accepted, 1);
+        assert_eq!(server.stats().connections_rejected, 1);
         conn.close(0, b"free slot".as_slice()).await.expect("close first connection");
         assert!(
             timeout(common::IO_TIMEOUT, srv_conn.accept_stream())
@@ -371,6 +373,8 @@ async fn concurrency_max_connections_enforced_and_released_after_close() {
             .expect("accept after release timeout")
             .expect("server should accept after the closed route is purged");
         assert_eq!(accepted.cid(), 0xA002);
+        assert_eq!(server.stats().connections_accepted, 2);
+        assert_eq!(server.stats().connections_rejected, 1);
         let mut accepted_stream =
             accepted.accept_stream().await.expect("accept stream after release");
         let mut blocked = [0u8; 7];

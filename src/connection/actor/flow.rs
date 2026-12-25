@@ -160,6 +160,8 @@ impl ConnectionActor {
         } else {
             self.emit_control_batch(frames, now).await;
         }
+        // 只发送可靠控制帧时可能没有后续数据批次。
+        self.sync_inflight_bytes();
     }
 
     pub(super) fn process_stream_credits(&mut self) {

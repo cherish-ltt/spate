@@ -48,6 +48,7 @@ async fn actor_pmtu_and_fast_retransmission_paths() {
     };
     feed_datagram(&mut h.actor, peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0).await;
     assert_eq!(h.actor.pmtu.chunk_size, PMTU_MAX_CANDIDATE);
+    assert_eq!(h.actor.metrics.snapshot().pmtu_chunk_size, PMTU_MAX_CANDIDATE);
     assert!(h.actor.pmtu.done);
 
     // Ack processing triggers fast retransmission of skipped packets.
@@ -128,6 +129,27 @@ async fn actor_pmtu_separates_probe_from_normal_frames_and_backs_off() {
     pmtu.on_probe_loss(0, false);
     assert!(pmtu.done);
     assert_eq!(pmtu.next_target(), None);
+}
+
+#[tokio::test]
+async fn actor_stats_track_wire_bytes_and_minimum_rtt() {
+    let mut h = make_actor(EndpointConfig::default()).await;
+    let actor = &mut h.actor;
+    let mut now = Instant::now();
+    for (rtt_us, expected_min) in [(1500, 1500), (800, 800), (2200, 800)] {
+        let pn = actor.reliability.alloc_pn();
+        let frame = Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"x") };
+        actor.reliability.on_packet_sent(pn, now, vec![frame]);
+        actor.sync_reliability_metrics();
+        assert_eq!(actor.metrics.snapshot().inflight_bytes, 16 + 19 + 1);
+
+        now += Duration::from_micros(rtt_us);
+        actor.reliability.on_ack_received(actor.cid, pn, &[], now);
+        actor.sync_reliability_metrics();
+        let stats = actor.metrics.snapshot();
+        assert_eq!(stats.inflight_bytes, 0);
+        assert_eq!(stats.min_rtt_us, expected_min);
+    }
 }
 
 #[tokio::test]

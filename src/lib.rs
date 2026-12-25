@@ -18,11 +18,12 @@
 //!   and `BTreeMap<u64, Bytes>` stream reassembly with per-stream and per-connection byte receive
 //!   windows and backpressure.
 //! - **RFC 8899 DPLPMTUD**: Starts safely within standard Internet MTUs (`max_chunk_size = 1337`
-//!   by default) and probes upward to `4096` / `8960` bytes when supported by the path.
+//!   by default) and probes upward to `4096` / `9181` bytes when supported by the path.
 //! - **Connected-UDP Client Fast Path**: First outbound [`Endpoint::connect`] connects the client
 //!   UDP socket to bypass per-packet kernel route lookups.
 //! - **CID-Based Connection Migration & Telemetry**: 64-bit connection IDs survive client address
-//!   or socket changes via [`Connection::migrate`], alongside lock-free [`ConnectionStats`].
+//!   or socket changes via [`Connection::migrate`], alongside lock-free [`ConnectionStats`] /
+//!   [`EndpointStats`].
 //!
 //! # Quick Start
 //!

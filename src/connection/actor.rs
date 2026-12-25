@@ -256,7 +256,9 @@ impl ConnectionActor {
             initial_max_cwnd,
             config.fast_loss_threshold,
         );
+        let pmtu = PmtuState::new(config.max_chunk_size);
         metrics.cwnd_bytes.store(reliability.cwnd_bytes(), Ordering::Relaxed);
+        metrics.pmtu_chunk_size.store(pmtu.chunk_size, Ordering::Relaxed);
         let budget_rx = budget_pool.subscribe();
         let actor = Self {
             cid,
@@ -284,7 +286,7 @@ impl ConnectionActor {
             flush_waiters: Vec::new(),
             metrics: metrics.clone(),
             last_activity: now,
-            pmtu: PmtuState::new(config.max_chunk_size),
+            pmtu,
             ready_send_streams: VecDeque::new(),
             pending_max_stream_data: BTreeSet::new(),
             pending_stop_sending: BTreeSet::new(),
@@ -572,7 +574,7 @@ impl ConnectionActor {
                 self.is_connected = new_socket.connect(self.peer_addr).await.is_ok();
                 self.own_socket = true;
                 self.socket = new_socket;
-                self.pmtu.reset(self.config.max_chunk_size);
+                self.reset_pmtu();
                 let _ = reply.send(Ok(()));
             },
             ConnCmd::Flush { reply } => {
@@ -601,6 +603,7 @@ impl ConnectionActor {
         self.update_stream_limits();
         let shared = StreamShared::new(self.stream_send_limit, self.conn_flow.clone());
         self.streams.insert(stream_id, StreamState::new(app_tx, shared.clone()));
+        self.metrics.active_streams.store(self.streams.len(), Ordering::Relaxed);
         self.pending_max_stream_data.insert(stream_id);
         Stream::new(stream_id, app_rx, self.write_tx.clone(), shared)
     }
@@ -621,6 +624,7 @@ impl ConnectionActor {
         let Some(mut state) = self.streams.remove(&stream_id) else {
             return;
         };
+        self.metrics.active_streams.store(self.streams.len(), Ordering::Relaxed);
         self.conn_ooo_bytes = self.conn_ooo_bytes.saturating_sub(state.recv_buf.ooo_bytes());
         self.closed_streams.insert(stream_id);
         self.ready_send_streams.retain(|&id| id != stream_id);
@@ -642,10 +646,23 @@ impl ConnectionActor {
         self.sync_flow_metrics();
     }
 
+    fn reset_pmtu(&mut self) {
+        self.pmtu.reset(self.config.max_chunk_size);
+        self.metrics.pmtu_chunk_size.store(self.pmtu.chunk_size, Ordering::Relaxed);
+    }
+
+    fn sync_inflight_bytes(&self) {
+        self.metrics.inflight_bytes.store(self.reliability.inflight_bytes(), Ordering::Relaxed);
+    }
+
     fn sync_reliability_metrics(&self) {
+        self.sync_inflight_bytes();
         self.metrics.cwnd_bytes.store(self.reliability.cwnd_bytes(), Ordering::Relaxed);
         if let Some(srtt) = self.reliability.srtt() {
             self.metrics.srtt_us.store(srtt.as_micros() as u64, Ordering::Relaxed);
+        }
+        if let Some(min_rtt) = self.reliability.min_rtt() {
+            self.metrics.min_rtt_us.store(min_rtt.as_micros() as u64, Ordering::Relaxed);
         }
         self.sync_flow_metrics();
     }

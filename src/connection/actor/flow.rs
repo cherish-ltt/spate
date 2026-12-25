@@ -1,0 +1,540 @@
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use rustc_hash::FxHashMap;
+
+use super::{ConnectionActor, StreamState};
+use crate::budget::{
+    AUTO_TUNE_BASE_BYTES, RECV_CONN_FLOOR, RECV_STREAM_FLOOR, SEND_CONN_FLOOR, conn_pool_share,
+    idle_coalesce_delay,
+};
+use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN};
+use crate::stream::stream_send_limit;
+
+pub(super) const FLOW_PROBE_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+fn sync_activity_side(
+    active: &mut bool,
+    idle_at: &mut Option<Instant>,
+    now_active: bool,
+    now: Instant,
+    coalesce: Duration,
+) -> i8 {
+    if now_active {
+        *idle_at = None;
+        if !*active {
+            *active = true;
+            return 1;
+        }
+        0
+    } else if *active {
+        match *idle_at {
+            None => *idle_at = Some(now + coalesce),
+            Some(at) if now >= at => {
+                *idle_at = None;
+                *active = false;
+                return -1;
+            },
+            Some(_) => {},
+        }
+        0
+    } else {
+        0
+    }
+}
+
+impl ConnectionActor {
+    pub(super) fn sync_flow_metrics(&self) {
+        self.metrics.send_buffered.store(self.send_buffered_bytes, Ordering::Relaxed);
+        self.metrics.recv_buffered.store(self.conn_unread_bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn release_conn_budget(&self, bytes: usize) {
+        if bytes > 0 && !self.conn_flow.conn_budget.is_closed() {
+            self.conn_flow.conn_budget.release(bytes);
+        }
+    }
+
+    fn recv_stream_window(&self, active_streams: usize) -> u64 {
+        let floor = (RECV_STREAM_FLOOR as u64).min(self.recv_conn_window.max(1));
+        let share = self.recv_conn_window / (active_streams.max(1) as u64);
+        share.max(floor).max(1)
+    }
+
+    pub(super) fn refresh_recv_advertisements(&mut self) {
+        let conn_window = self.recv_conn_window;
+        let conn_threshold = (conn_window / 8).max(1);
+        let new_conn_limit = self.conn_bytes_read.saturating_add(conn_window);
+        if new_conn_limit > self.sent_max_data
+            && (self.conn_bytes_recvd >= self.sent_max_data
+                || self.conn_bytes_read.saturating_sub(self.conn_adv_read) >= conn_threshold)
+        {
+            self.pending_max_data = true;
+        }
+        let stream_window = self.recv_stream_window(self.active_recv_streams);
+        let stream_threshold = (stream_window / 8).max(1);
+        for (&stream_id, state) in &self.streams {
+            if !state.recv_stopped
+                && state.bytes_read.saturating_add(stream_window) > state.sent_max_stream_data
+                && (state.recv_end >= state.sent_max_stream_data
+                    || state.bytes_read.saturating_sub(state.adv_read) >= stream_threshold)
+            {
+                self.pending_max_stream_data.insert(stream_id);
+            }
+        }
+    }
+
+    fn credit_connection_window(&mut self, freed: u64) {
+        if freed == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.conn_bytes_read = self.conn_bytes_read.saturating_add(freed);
+        self.conn_unread_bytes = self.conn_unread_bytes.saturating_sub(freed as usize);
+        let recv_share = self.recv_pool_share();
+        let expanded = self.recv_auto_tune.record_progress(
+            freed as usize,
+            now,
+            self.reliability.srtt(),
+            recv_share,
+        );
+        let decayed = self.recv_auto_tune.maybe_decay(now, self.reliability.srtt());
+        if expanded || decayed {
+            self.apply_budget_snapshot();
+        }
+        self.refresh_recv_advertisements();
+        self.sync_flow_metrics();
+    }
+
+    pub(super) fn pop_pending_control_frame(&mut self) -> Option<Frame> {
+        loop {
+            if let Some(stream_id) = self.pending_max_stream_data.pop_first() {
+                let window = self.recv_stream_window(self.active_recv_streams);
+                if let Some(state) = self.streams.get_mut(&stream_id) {
+                    let limit =
+                        state.sent_max_stream_data.max(state.bytes_read.saturating_add(window));
+                    state.sent_max_stream_data = limit;
+                    state.adv_read = state.bytes_read;
+                    return Some(Frame::MaxStreamData { stream_id, max_offset: limit });
+                }
+                continue;
+            }
+            if let Some(stream_id) = self.pending_stop_sending.pop_first() {
+                return Some(Frame::StopSending { stream_id });
+            }
+            if self.pending_max_data {
+                self.pending_max_data = false;
+                let limit = self
+                    .sent_max_data
+                    .max(self.conn_bytes_read.saturating_add(self.recv_conn_window));
+                self.sent_max_data = limit;
+                self.conn_adv_read = self.conn_bytes_read;
+                return Some(Frame::MaxData { max_offset: limit });
+            }
+            return None;
+        }
+    }
+
+    pub(super) async fn flush_control_frames(&mut self, now: Instant) {
+        if self.pending_max_stream_data.is_empty()
+            && self.pending_stop_sending.is_empty()
+            && !self.pending_max_data
+        {
+            return;
+        }
+        let budget = (19 + self.pmtu.chunk_size.max(1)).min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN);
+        let mut frames = self.reliability.frame_vec();
+        let mut used = 0usize;
+        while let Some(frame) = self.pop_pending_control_frame() {
+            let len = frame.encoded_len();
+            if !frames.is_empty() && used + len > budget {
+                let batch = std::mem::replace(&mut frames, self.reliability.frame_vec());
+                self.emit_control_batch(batch, now).await;
+                used = 0;
+            }
+            used += len;
+            frames.push(frame);
+        }
+        if frames.is_empty() {
+            self.reliability.recycle_frame_vec(frames);
+        } else {
+            self.emit_control_batch(frames, now).await;
+        }
+    }
+
+    pub(super) fn process_stream_credits(&mut self) {
+        self.conn_flow.credits_dirty.store(false, Ordering::Release);
+        let mut freed_total: u64 = 0;
+        let mut became_idle = 0usize;
+        for state in self.streams.values_mut() {
+            if state.recv_stopped {
+                continue;
+            }
+            let pending = state.shared.read_credits.swap(0, Ordering::AcqRel);
+            if pending == 0 {
+                continue;
+            }
+            let before_unread = state.recv_end.saturating_sub(state.bytes_read);
+            state.bytes_read = state.bytes_read.saturating_add(pending);
+            let after_unread = state.recv_end.saturating_sub(state.bytes_read);
+            if before_unread > 0 && after_unread == 0 {
+                became_idle += 1;
+            }
+            freed_total = freed_total.saturating_add(pending);
+        }
+        self.active_recv_streams = self.active_recv_streams.saturating_sub(became_idle);
+        if !self.retired_recv_credits.is_empty() {
+            freed_total = freed_total.saturating_add(self.reap_retired_credits());
+        }
+        self.credit_connection_window(freed_total);
+    }
+
+    fn reap_retired_credits(&mut self) -> u64 {
+        let (mut freed, mut became_idle) = (0u64, 0usize);
+        self.retired_recv_credits.retain(|_, (shared, unread)| {
+            let pending = shared.read_credits.swap(0, Ordering::AcqRel) as usize;
+            let mut released = pending.min(*unread);
+            *unread -= released;
+            if shared.handle_dropped.load(Ordering::Acquire) > 0 {
+                released = released.saturating_add(*unread);
+                *unread = 0;
+            }
+            freed = freed.saturating_add(released as u64);
+            became_idle += usize::from(*unread == 0);
+            *unread > 0
+        });
+        self.active_recv_streams = self.active_recv_streams.saturating_sub(became_idle);
+        freed
+    }
+
+    pub(super) fn process_dropped_streams(&mut self) {
+        self.drain_write_cmds(None);
+        let chan_empty = self.write_rx.is_empty();
+        let ids: Vec<u64> = self
+            .streams
+            .iter()
+            .filter_map(|(&id, state)| {
+                let ds = state.shared.handle_dropped.load(Ordering::Acquire);
+                (ds > 0
+                    && (!state.recv_stopped || (ds == 2 && !state.fin_sent && !state.fin_queued)))
+                    .then_some(id)
+            })
+            .collect();
+        let mut deferred = false;
+        for stream_id in ids {
+            deferred |= self.stop_receiving_stream(stream_id, chan_empty);
+            self.retire_if_done(stream_id);
+        }
+        if deferred {
+            self.conn_flow.dropped_dirty.store(true, Ordering::Release);
+        }
+        if !self.retired_recv_credits.is_empty() {
+            self.process_stream_credits();
+        }
+        self.update_stream_limits();
+    }
+
+    fn stop_receiving_stream(&mut self, stream_id: u64, chan_empty: bool) -> bool {
+        let Some(state) = self.streams.get_mut(&stream_id) else {
+            return false;
+        };
+        let ds = state.shared.handle_dropped.load(Ordering::Acquire);
+        let mut unread = 0usize;
+        if !state.recv_stopped {
+            unread = state.recv_end.saturating_sub(state.bytes_read) as usize;
+            self.active_recv_streams =
+                self.active_recv_streams.saturating_sub(usize::from(unread > 0));
+            state.bytes_read = state.recv_end;
+            state.recv_stopped = true;
+            let cleared_ooo = state.recv_buf.ooo_bytes();
+            state.recv_buf.clear();
+            state.app_tx = None;
+            self.conn_ooo_bytes = self.conn_ooo_bytes.saturating_sub(cleared_ooo);
+            self.pending_max_stream_data.remove(&stream_id);
+            self.pending_stop_sending.insert(stream_id);
+        }
+        let mut deferred = false;
+        if ds == 2 && !state.fin_sent && !state.fin_queued {
+            if chan_empty {
+                state.fin_queued = true;
+                state.enqueue_ready(stream_id, &mut self.ready_send_streams);
+                state.shared.handle_dropped.store(1, Ordering::Release);
+            } else {
+                deferred = true;
+            }
+        }
+        self.credit_connection_window(unread as u64);
+        deferred
+    }
+
+    fn record_stream_ack(&mut self, stream_id: u64, offset: u64, len: u64) -> usize {
+        if let Some(state) = self.streams.get_mut(&stream_id) {
+            return state
+                .send_budget
+                .as_mut()
+                .map_or(0, |budget| budget.record_ack(offset, len) as usize);
+        }
+        if let Some(budget) = self.orphan_budgets.get_mut(&stream_id) {
+            let delta = budget.record_ack(offset, len) as usize;
+            if budget.acked_offset >= budget.written_end {
+                self.orphan_budgets.remove(&stream_id);
+            }
+            return delta;
+        }
+        0
+    }
+
+    pub(super) fn release_acked_send_budget(&mut self) {
+        let mut acked = std::mem::take(&mut self.reliability.acked_stream_data);
+        if acked.is_empty() {
+            self.reliability.acked_stream_data = acked;
+            return;
+        }
+        acked.sort_unstable_by_key(|&(sid, off, _)| (sid, off));
+        let (mut freed_total, mut cur) = (0usize, None::<(u64, usize)>);
+        let flush_sid = |streams: &FxHashMap<u64, StreamState>, (sid, delta): (u64, usize)| {
+            if delta > 0
+                && let Some(st) = streams.get(&sid)
+                && !st.shared.budget.is_closed()
+            {
+                st.shared.release_stream(delta);
+            }
+        };
+        for &(sid, off, len) in &acked {
+            let delta = self.record_stream_ack(sid, off, len);
+            freed_total += delta;
+            match &mut cur {
+                Some((csid, acc)) if *csid == sid => *acc += delta,
+                Some(prev) => {
+                    flush_sid(&self.streams, *prev);
+                    *prev = (sid, delta);
+                },
+                None => cur = Some((sid, delta)),
+            }
+        }
+        if let Some(last) = cur {
+            flush_sid(&self.streams, last);
+        }
+        acked.clear();
+        self.reliability.acked_stream_data = acked;
+        if freed_total > 0 {
+            self.release_conn_budget(freed_total);
+            self.send_buffered_bytes = self.send_buffered_bytes.saturating_sub(freed_total);
+            let send_share = self.send_pool_share();
+            if self.send_auto_tune.record_progress(
+                freed_total,
+                Instant::now(),
+                self.reliability.srtt(),
+                send_share,
+            ) {
+                self.apply_budget_snapshot();
+            }
+            self.update_stream_limits();
+            self.sync_flow_metrics();
+        }
+    }
+
+    pub(super) fn handle_max_stream_data(&mut self, stream_id: u64, max_offset: u64) {
+        let Some(state) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        if max_offset <= state.peer_max_stream_data {
+            return;
+        }
+        state.peer_max_stream_data = max_offset;
+        if state.peer_blocked {
+            state.peer_blocked = false;
+            self.blocked_send_streams.remove(&stream_id);
+            state.enqueue_ready(stream_id, &mut self.ready_send_streams);
+        }
+        self.sync_flow_probe(None, true);
+    }
+
+    pub(super) fn handle_max_data(&mut self, max_offset: u64) {
+        if max_offset <= self.peer_max_data {
+            return;
+        }
+        self.peer_max_data = max_offset;
+        let (streams, ready) = (&mut self.streams, &mut self.ready_send_streams);
+        self.blocked_send_streams.retain(|&stream_id| {
+            let Some(state) = streams.get_mut(&stream_id) else {
+                return false;
+            };
+            if state.peer_max_stream_data <= state.send_offset {
+                return true;
+            }
+            state.peer_blocked = false;
+            state.enqueue_ready(stream_id, ready);
+            false
+        });
+        self.sync_flow_probe(None, true);
+    }
+
+    pub(super) fn handle_stop_sending(&mut self, stream_id: u64) {
+        let Some(state) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        if state.stopped_by_peer {
+            return;
+        }
+        state.stopped_by_peer = true;
+        state.shared.stopped.store(true, Ordering::Release);
+        state.shared.close_stream_budget();
+        state.send_queue.clear();
+        state.queued_bytes = 0;
+        state.peer_blocked = false;
+        state.fin_queued = false;
+        state.fin_sent = true;
+        state.in_ready_queue = false;
+        let remaining =
+            state.send_budget.take().map_or(0, |b| b.written_end.saturating_sub(b.acked_offset))
+                as usize;
+        self.ready_send_streams.retain(|&id| id != stream_id);
+        self.blocked_send_streams.remove(&stream_id);
+        if remaining > 0 {
+            self.release_conn_budget(remaining);
+            self.send_buffered_bytes = self.send_buffered_bytes.saturating_sub(remaining);
+        }
+        self.update_stream_limits();
+        self.sync_flow_metrics();
+        self.sync_flow_probe(None, false);
+    }
+
+    pub(super) fn handle_window_probe(&mut self, stream_id: u64) {
+        self.process_stream_credits();
+        if self.streams.contains_key(&stream_id) {
+            self.pending_max_stream_data.insert(stream_id);
+        }
+        self.pending_max_data = true;
+    }
+
+    pub(super) fn sync_flow_probe(&mut self, now: Option<Instant>, reset: bool) {
+        if self.blocked_send_streams.is_empty() {
+            self.flow_probe_at = None;
+            self.flow_probe_backoff = Duration::ZERO;
+        } else if reset || self.flow_probe_at.is_none() {
+            let initial = self
+                .reliability
+                .pto_timeout(self.config.rto, self.config.ack_delay)
+                .min(FLOW_PROBE_MAX_BACKOFF);
+            self.flow_probe_backoff = initial;
+            self.flow_probe_at = Some(now.unwrap_or_else(Instant::now) + initial);
+        }
+    }
+
+    pub(super) async fn send_flow_probe(&mut self, now: Instant) {
+        let Some(stream_id) = self.blocked_send_streams.iter().next().copied() else {
+            self.sync_flow_probe(None, false);
+            return;
+        };
+        self.emit_single_frame(Frame::WindowProbe { stream_id }, now, false).await;
+        let next = self
+            .flow_probe_backoff
+            .saturating_mul(2)
+            .min(FLOW_PROBE_MAX_BACKOFF)
+            .max(Duration::from_millis(1));
+        self.flow_probe_backoff = next;
+        self.flow_probe_at = Some(now + next);
+    }
+
+    pub(super) fn update_stream_limits(&mut self) {
+        let limit =
+            stream_send_limit(self.conn_flow.conn_budget.limit(), self.conn_flow.active_streams());
+        if limit != self.stream_send_limit {
+            self.stream_send_limit = limit;
+            for state in self.streams.values() {
+                state.shared.budget.set_limit(limit);
+            }
+        }
+    }
+
+    fn send_pool_share(&self) -> usize {
+        let s = self.budget_pool.snapshot();
+        conn_pool_share(
+            self.send_active,
+            (s.send_pool, s.send_active_conns, s.single_conn_ratio),
+            SEND_CONN_FLOOR,
+            self.config.max_send_buffer_bytes,
+        )
+    }
+
+    fn recv_pool_share(&self) -> usize {
+        let s = self.budget_pool.snapshot();
+        conn_pool_share(
+            self.recv_active,
+            (s.recv_pool, s.recv_active_conns, s.single_conn_ratio),
+            RECV_CONN_FLOOR,
+            self.config.max_conn_recv_bytes,
+        )
+    }
+
+    pub(super) fn maybe_decay_auto_tune(&mut self, now: Instant) {
+        let srtt = self.reliability.srtt();
+        let decayed =
+            self.send_auto_tune.maybe_decay(now, srtt) | self.recv_auto_tune.maybe_decay(now, srtt);
+        if decayed {
+            self.apply_budget_snapshot();
+        }
+    }
+
+    pub(super) fn apply_budget_snapshot(&mut self) {
+        let send_share = self.send_pool_share();
+        if self.send_active {
+            self.send_auto_tune.clamp_to_share(send_share);
+        }
+        let send_limit = if self.send_active {
+            send_share.min(self.send_auto_tune.target()).max(1)
+        } else {
+            send_share
+        };
+        self.conn_flow.conn_budget.set_limit(send_limit);
+        let max_cwnd = match self.config.max_inflight_bytes {
+            Some(cap) => cap,
+            None if self.send_active => send_limit,
+            None => send_limit.max(AUTO_TUNE_BASE_BYTES),
+        };
+        self.reliability.set_max_cwnd_bytes(max_cwnd);
+
+        let recv_share = self.recv_pool_share();
+        if self.recv_active {
+            self.recv_auto_tune.clamp_to_share(recv_share);
+        }
+        let recv_window = if self.recv_active {
+            recv_share.min(self.recv_auto_tune.target()).max(1)
+        } else {
+            recv_share
+        } as u64;
+        let changed = self.recv_conn_window != recv_window;
+        self.recv_conn_window = recv_window;
+        self.update_stream_limits();
+        if changed {
+            self.refresh_recv_advertisements();
+        }
+    }
+
+    pub(super) fn maybe_sync_budget_activity(&mut self) {
+        let now = Instant::now();
+        let conn_budget = &self.conn_flow.conn_budget;
+        let send_now = !conn_budget.is_closed() && conn_budget.used() > 0;
+        let recv_now = self.conn_unread_bytes > 0;
+        let coalesce = idle_coalesce_delay(self.reliability.srtt());
+        let send_delta = sync_activity_side(
+            &mut self.send_active,
+            &mut self.send_idle_at,
+            send_now,
+            now,
+            coalesce,
+        );
+        let recv_delta = sync_activity_side(
+            &mut self.recv_active,
+            &mut self.recv_idle_at,
+            recv_now,
+            now,
+            coalesce,
+        );
+        if send_delta != 0 || recv_delta != 0 {
+            self.budget_pool.set_active(send_delta, recv_delta);
+            self.apply_budget_snapshot();
+        }
+    }
+}

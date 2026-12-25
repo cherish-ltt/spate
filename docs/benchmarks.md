@@ -208,7 +208,7 @@ A 为 `77e63c6`，B 为 `75ee0ac` 的实现。使用同一台 4 vCPU 虚拟机�
 
 ## 6. 测试套件与代码覆盖率
 
-**当前组合版**（主干 `48b54df` 的流读写分离、无锁遥测 + 连接生命周期改动）：`cargo test --workspace --all-features --no-fail-fast` 在 macOS 复跑和隔离 Linux 全量均为 **217 passed, 0 failed, 1 ignored**，含 82 个单元测试、131 个集成测试和 4 个 doctest；限时阶梯压测默认忽略。
+**组合版 `eb57375`**（主干 `48b54df` 的流读写分离、无锁遥测 + 连接生命周期改动）：`cargo test --workspace --all-features --no-fail-fast` 在 macOS 复跑和隔离 Linux 全量均为 **217 passed, 0 failed, 1 ignored**，含 82 个单元测试、131 个集成测试和 4 个 doctest；限时阶梯压测默认忽略。
 
 - **生命周期与遥测**：两平台保活、关闭原因、生命周期和流拆分四个集成套件均为 27/27。单元测试还验证了单个保活探测计入 25 个在途字节、关闭末批 ACK 的 RTT 仍可查询；已关闭连接的在途字节与活跃流数归零。
 - **macOS**：首次全量 216 通过、1 失败、1 忽略，100ms 公网 MTU 4 MiB 重传 `392/3531 = 11.10%`，超过 `10%`。单独运行 `48b54df` 和组合版的 RTT 套件各一次，均为 7/7，该档重传 `0.66% → 1.51%`。未改运行参数或阈值，全量复跑通过；单独文档测试 4/4，不重复计数。
@@ -271,7 +271,8 @@ cargo test --workspace --all-features
 cargo test --doc --all-features
 cargo llvm-cov --fail-under-lines 80 --summary-only
 
-# 保活与关闭通知
+# 保活与关闭通知：含在途字节与关闭末批 RTT 的 Actor 单元回归
+cargo test --lib connection::actor::test_cases::lifecycle
 cargo test --test blackbox_keep_alive_test --test blackbox_lifecycle_test --test repro_close_reason
 
 # 流拆分：Actor 单元回归及真实 UDP 黑盒

@@ -26,7 +26,7 @@
 ## 核心特性（参考 QUIC 设计）
 
 - **可靠 UDP 与消除重传歧义**：Packet Number（`PN`）严格单调递增且永不复用，配合 RFC 9002 风格 EWMA RTT/RTO 自适应重传（默认激进 `rto = 70ms`，允许以更多流量换取更快恢复）、时间阈值丢包检测与包序号阈值快速重传。
-- **Stream 多路复用（消除队头阻塞）**：单连接内并发多条独立 `Stream`（实现 `tokio::io::AsyncRead` / `AsyncWrite`），单条流乱序仅影响自身重组缓冲区；乱序缓冲使用 `BTreeMap<u64, Bytes>` 零拷贝存储。
+- **Stream 多路复用与全双工读写**：单连接内并发多条独立 `Stream`（实现 `tokio::io::AsyncRead` / `AsyncWrite`），乱序只影响本流的 `BTreeMap<u64, Bytes>` 重组缓冲。`let (recv, send) = stream.into_split();` 可将同一条流的读写交给不同任务，无需额外的互斥锁；[关闭语义](docs/architecture.md)按方向独立。
 - **Connected UDP 快速路径**：客户端单对端首次 `connect()` 后自动关联对应监听地址族的 `UdpSocket::connect()`，通过 `try_send` / `recv_buf` 跳过逐包内核路由查找；服务端保持无连接收发以支持多客户端与连接迁移。
 - **IPv4 / IPv6 双栈统一监听**：单个 `Endpoint` 可同时监听一个 IPv4 与一个 IPv6 地址（如 `Endpoint::bind(["127.0.0.1:0", "[::1]:0"])`），共用连接表、`accept` 队列与限额；IPv6 监听强制 `IPV6_V6ONLY=1`，回包走收到报文的 ingress socket，支持跨地址族迁移。详见 [docs/production-guide.md](docs/production-guide.md)。
 - **RFC 8899 DPLPMTUD**：基于标准 `Stream` 帧探测路径 MTU，默认 `1337B` 安全起步，路径支持时自动升至 `4096 / 9181B`；普通数据帧严格不超过当前安全分片，探测失败按已确认包数指数退避并拆片回退，连接迁移时重置。

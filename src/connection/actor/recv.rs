@@ -221,7 +221,7 @@ impl ConnectionActor {
                 FRAME_TYPE_STOP_SENDING => {
                     is_ack_eliciting = true;
                     let stream_id = buf.get_u64();
-                    self.handle_stop_sending(stream_id);
+                    data_dropped |= !self.handle_stop_sending(stream_id);
                 },
                 FRAME_TYPE_WINDOW_PROBE => {
                     let stream_id = buf.get_u64();
@@ -241,8 +241,12 @@ impl ConnectionActor {
     }
 
     fn handle_stream_frame(&mut self, stream_id: u64, offset: u64, data: Bytes) -> (bool, bool) {
+        let Some(end) = offset.checked_add(data.len() as u64) else {
+            return (false, true);
+        };
         if !self.streams.contains_key(&stream_id) {
-            if self.closed_streams.contains(&stream_id) {
+            if self.closed_streams.contains_key(&stream_id) {
+                self.credit_discarded_data(stream_id, end);
                 return (false, false);
             }
             if self.streams.len() >= self.config.max_concurrent_streams {
@@ -251,9 +255,6 @@ impl ConnectionActor {
             let stream = self.add_stream(stream_id);
             let _ = self.accept_stream_tx.send(stream);
         }
-        let Some(end) = offset.checked_add(data.len() as u64) else {
-            return (false, true);
-        };
         let (eof, peer_filled_window) = {
             let state = self.streams.get_mut(&stream_id).expect("stream present");
             let (stream_end, bytes_read, recv_stopped) =
@@ -262,7 +263,9 @@ impl ConnectionActor {
                 if data.is_empty() {
                     state.peer_fin_seen = true;
                 }
-                return (state.recv_buf.is_eof() || state.peer_fin_seen, false);
+                let eof = state.recv_buf.is_eof() || state.peer_fin_seen;
+                self.credit_discarded_data(stream_id, end);
+                return (eof, false);
             }
             let stream_unread = stream_end.saturating_sub(bytes_read);
             let active = if stream_unread == 0 {

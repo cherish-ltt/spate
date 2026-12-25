@@ -6,6 +6,7 @@ use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, Packet, PacketHeader};
 mod flow;
 mod lifecycle;
 mod send;
+mod split;
 
 impl ConnectionActor {
     fn enqueue_write_cmd(&mut self, cmd: StreamWriteCmd) {

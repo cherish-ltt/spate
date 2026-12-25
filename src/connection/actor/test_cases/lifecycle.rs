@@ -187,7 +187,7 @@ async fn actor_incoming_packets_migration_streams_and_close() {
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"hi");
 
-    h.actor.closed_streams.insert(1);
+    h.actor.closed_streams.insert(1, u64::MAX);
     let pkt = Packet {
         header: PacketHeader { cid: 7, pn: 2 },
         frames: vec![Frame::Stream { stream_id: 1, offset: 2, data: Bytes::from_static(b"x") }],
@@ -247,7 +247,7 @@ async fn actor_incoming_packets_migration_streams_and_close() {
     h.actor.streams.get_mut(&1).unwrap().recv_buf.insert(2, Bytes::new());
     h.actor.retire_if_done(1);
     assert!(!h.actor.streams.contains_key(&1));
-    assert!(h.actor.closed_streams.contains(&1));
+    assert!(h.actor.closed_streams.contains_key(&1));
     h.actor.retire_if_done(999);
 }
 

@@ -18,11 +18,12 @@
 //!   and `BTreeMap<u64, Bytes>` stream reassembly with per-stream and per-connection byte receive
 //!   windows and backpressure.
 //! - **RFC 8899 DPLPMTUD**: Starts safely within standard Internet MTUs (`max_chunk_size = 1337`
-//!   by default) and probes upward to `4096` / `8960` bytes when supported by the path.
+//!   by default) and probes upward to `4096` / `9181` bytes when supported by the path.
 //! - **Connected-UDP Client Fast Path**: First outbound [`Endpoint::connect`] connects the client
 //!   UDP socket to bypass per-packet kernel route lookups.
 //! - **CID-Based Connection Migration & Telemetry**: 64-bit connection IDs survive client address
-//!   or socket changes via [`Connection::migrate`], alongside lock-free [`ConnectionStats`].
+//!   or socket changes via [`Connection::migrate`], alongside lock-free [`ConnectionStats`] /
+//!   [`EndpointStats`].
 //!
 //! # Quick Start
 //!
@@ -69,6 +70,45 @@
 //! > client needs to talk to multiple distinct remote servers simultaneously, create a separate
 //! > [`Endpoint`] per remote peer.
 //!
+//! # 同一条流的并发读写
+//!
+//! [`Stream::into_split`] 按读、写顺序返回 [`RecvStream`] 和 [`SendStream`]，可分别移到
+//! 不同任务，不需要用互斥锁包裹整条流。丢弃读半部会请求对端停止发送；丢弃写半部
+//! 会自动补发 FIN。显式调用 [`SendStream::finish`] 可检查提交错误，等待对端确认
+//! 则用 [`Connection::flush`]。使用半部期间仍需持有连接和端点。
+//!
+//! ```rust
+//! use spate_udp::{Endpoint, RecvStream, SendStream};
+//! use tokio::io::{AsyncReadExt, AsyncWriteExt};
+//!
+//! #[tokio::main(flavor = "current_thread")]
+//! async fn main() -> std::io::Result<()> {
+//!     let server = Endpoint::bind("127.0.0.1:0").await?;
+//!     let client = Endpoint::bind("127.0.0.1:0").await?;
+//!     let conn = client.connect(server.local_addr()?, 1002).await?;
+//!     let (mut recv, mut send): (RecvStream, SendStream) = conn.open_stream(1).await?.into_split();
+//!     let writer = tokio::spawn(async move {
+//!         send.write_all(b"ping").await?;
+//!         send.finish().await
+//!     });
+//!
+//!     let peer = server.accept().await.unwrap();
+//!     let mut stream = peer.accept_stream().await.unwrap();
+//!     let mut reply = Vec::new();
+//!     let echo = async {
+//!         let mut request = Vec::new();
+//!         stream.read_to_end(&mut request).await?;
+//!         stream.write_all(&request).await?;
+//!         stream.finish().await
+//!     };
+//!     tokio::try_join!(recv.read_to_end(&mut reply), echo)?;
+//!     writer.await.unwrap()?;
+//!     tokio::try_join!(conn.flush(), peer.flush())?;
+//!     assert_eq!(reply, b"ping");
+//!     Ok(())
+//! }
+//! ```
+//!
 //! # Custom Configuration & Multiplexed Streams
 //!
 //! Tune transport limits with [`EndpointConfig`], open multiple concurrent streams on a single
@@ -77,7 +117,7 @@
 //! ```rust
 //! use std::time::Duration;
 //!
-//! use spate_udp::{Endpoint, EndpointConfig};
+//! use spate_udp::{CloseInfo, Endpoint, EndpointConfig};
 //! use tokio::io::{AsyncReadExt, AsyncWriteExt};
 //!
 //! #[tokio::main]
@@ -85,6 +125,7 @@
 //!     let cfg = EndpointConfig {
 //!         max_chunk_size: 1337,
 //!         idle_timeout: Some(Duration::from_secs(10)),
+//!         keep_alive_interval: Some(Duration::from_secs(3)),
 //!         log_migrations: false,
 //!         ..EndpointConfig::default()
 //!     };
@@ -123,7 +164,11 @@
 //!     assert!(stats.packets_sent > 0);
 //!     assert!(stats.bytes_sent > 0);
 //!
+//!     assert_eq!(conn.close_reason(), None);
 //!     conn.close(0, b"ok".as_slice()).await?;
+//!     let info = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await.unwrap();
+//!     assert!(matches!(info, CloseInfo::Local { error_code: 0, .. }));
+//!     assert_eq!(conn.close_reason(), Some(info));
 //!     client.close().await;
 //!
 //!     let (server, _srv_conn, _srv_streams, results) = server_task.await.unwrap();
@@ -206,12 +251,12 @@ pub mod connection;
 pub mod endpoint;
 /// Zero-copy binary wire codec ([`Packet`], [`PacketHeader`], [`Frame`], and [`ProtocolError`]).
 pub mod protocol;
-/// Async stream handles ([`Stream`]) and out-of-order reassembly buffer
-/// ([`StreamRecvBuffer`](stream::StreamRecvBuffer)).
+/// 双向流 [`Stream`]、自有读写半部 [`RecvStream`] / [`SendStream`] 和乱序重组缓冲
+/// [`StreamRecvBuffer`](stream::StreamRecvBuffer)。
 pub mod stream;
 mod udp_batch;
 
-pub use connection::{Connection, ConnectionStats};
+pub use connection::{CloseInfo, Connection, ConnectionStats};
 pub use endpoint::{Endpoint, EndpointConfig, EndpointStats, OutboundFilter};
 pub use protocol::{Frame, Packet, PacketHeader, ProtocolError};
-pub use stream::Stream;
+pub use stream::{RecvStream, SendStream, Stream};

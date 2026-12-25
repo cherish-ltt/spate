@@ -26,14 +26,16 @@
 ## 核心特性（参考 QUIC 设计）
 
 - **可靠 UDP 与消除重传歧义**：Packet Number（`PN`）严格单调递增且永不复用，配合 RFC 9002 风格 EWMA RTT/RTO 自适应重传（默认激进 `rto = 70ms`，允许以更多流量换取更快恢复）、时间阈值丢包检测与包序号阈值快速重传。
-- **Stream 多路复用（消除队头阻塞）**：单连接内并发多条独立 `Stream`（实现 `tokio::io::AsyncRead` / `AsyncWrite`），单条流乱序仅影响自身重组缓冲区；乱序缓冲使用 `BTreeMap<u64, Bytes>` 零拷贝存储。
+- **Stream 多路复用与全双工读写**：单连接内并发多条独立 `Stream`（实现 `tokio::io::AsyncRead` / `AsyncWrite`），乱序只影响本流的 `BTreeMap<u64, Bytes>` 重组缓冲。`let (recv, send) = stream.into_split();` 可将同一条流的读写交给不同任务，无需额外的互斥锁；[关闭语义](docs/architecture.md)按方向独立。
 - **Connected UDP 快速路径**：客户端单对端首次 `connect()` 后自动关联对应监听地址族的 `UdpSocket::connect()`，通过 `try_send` / `recv_buf` 跳过逐包内核路由查找；服务端保持无连接收发以支持多客户端与连接迁移。
 - **IPv4 / IPv6 双栈统一监听**：单个 `Endpoint` 可同时监听一个 IPv4 与一个 IPv6 地址（如 `Endpoint::bind(["127.0.0.1:0", "[::1]:0"])`），共用连接表、`accept` 队列与限额；IPv6 监听强制 `IPV6_V6ONLY=1`，回包走收到报文的 ingress socket，支持跨地址族迁移。详见 [docs/production-guide.md](docs/production-guide.md)。
 - **RFC 8899 DPLPMTUD**：基于标准 `Stream` 帧探测路径 MTU，默认 `1337B` 安全起步，路径支持时自动升至 `4096 / 9181B`；普通数据帧严格不超过当前安全分片，探测失败按已确认包数指数退避并拆片回退，连接迁移时重置。
 - **高丢包快恢复**：动态惰性 PTO 定时器、约 `2×RTT` 的 Tail Loss Probe、冗余 ACK 历史、非拥塞随机丢包下温和收敛 `cwnd` 与尾部冗余；单连接在途字节上限 `max_inflight_bytes` 默认 `None`（随动态发送缓冲自动弹性突破，亦可显式设硬封顶）。
 - **CID 无状态连接迁移**：基于 64 位 Connection ID（`CID`）路由，客户端切换端口或网络后服务端自动更新对端地址与 ingress socket，传输无缝继续。
-- **全局动态弹性流控与内存有界**：`global_buffer_bytes`（默认 `256 MiB`）按 `send_budget_ratio`（默认 `50%`）拆分为发送池与接收池，多连接按活跃连接数满额均分，单连接最高占单向池 `single_conn_budget_ratio`（默认 `60%`，保留 `40%` 突发热备）；每连接 `max_send_buffer_bytes` / `max_conn_recv_bytes` / `max_inflight_bytes` 默认均为 `None`（收发双向从 `2 MiB` 起步按真实吞吐快扩慢缩，单连接/单流在低并发下可自动突破至池子 `60%` 上限，慢连接自动压在 `2 MiB` 且连续低利用温和折半回落，保底 `64 KiB`；需要强控单连接上限时可显式传 `Some(...)`）。连接内每流按活跃流数均分连接预算与接收窗口（发送流保底 `16 KiB`，接收流保底 `64 KiB`，单条活跃流独享连接 `100%`）。失活宽限期随链路 RTT 自适应（`max(10ms, 2×srtt)`，上限 `1.5s`）；配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测，超窗帧严格丢弃且不回 ACK，由发送端可靠重传恢复。配合 `max_accept_backlog`（默认 `1024`）、`max_connections = 1024` 与 `max_concurrent_streams`（默认 `256`），避免慢消费者或无人 `accept` 时内存无界增长。线协议扩展不兼容旧版对端。
-- **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、动态接收窗口与发送预算、空闲超时、`ConnectionClose` 优雅关闭与无锁原子指标 `ConnectionStats` / `EndpointStats`；超窗帧丢弃且不回 ACK，由发送端可靠重传恢复。
+- **空闲保活与关闭通知**：`keep_alive_interval` 默认关闭，单端开启即可复用 `v0.3.x` 的 `MaxData` 探测对端。多个任务可用 `conn.closed().await` 等待关闭，或用 `conn.close_reason()` 查询首次关闭原因。见[配置与诊断示例](docs/production-guide.md#空闲保活与关闭诊断)。
+- **全局动态弹性流控与内存有界**：`global_buffer_bytes`（默认 `256 MiB`）按 `send_budget_ratio`（默认 `50%`）拆分为发送池与接收池，多连接按活跃连接数满额均分，单连接最高占单向池 `single_conn_budget_ratio`（默认 `60%`，保留 `40%` 突发热备）；每连接 `max_send_buffer_bytes` / `max_conn_recv_bytes` / `max_inflight_bytes` 默认均为 `None`（收发双向从 `2 MiB` 起步按真实吞吐快扩慢缩，单连接/单流在低并发下可自动突破至池子 `60%` 上限，慢连接自动压在 `2 MiB` 且连续低利用温和折半回落，保底 `64 KiB`；需要强控单连接上限时可显式传 `Some(...)`）。连接内每流按活跃流数均分连接预算与接收窗口（发送流保底 `16 KiB`，接收流保底 `64 KiB`，单条活跃流独享连接 `100%`）。失活宽限期随链路 RTT 自适应（`max(10ms, 2×srtt)`，上限 `1.5s`）；配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测，超窗帧严格丢弃且不回 ACK，由发送端可靠重传恢复。配合 `max_accept_backlog`（默认 `1024`）、`max_connections = 1024` 与 `max_concurrent_streams`（默认 `256`），避免慢消费者或无人 `accept` 时内存无界增长。要求对端支持上述流控帧。
+- **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、动态接收窗口与发送预算、空闲超时和 `ConnectionClose` 优雅关闭；超窗帧丢弃且不回 ACK，由发送端可靠重传恢复。
+- **[无锁遥测](docs/production-guide.md#3-实时遥测)**：`ConnectionStats` 可查看活跃流数、在途字节、当前分块上限和最小 RTT；`EndpointStats` 可查看入站连接准入数与因容量不足被拒的尝试次数。
 
 ## 构建与运行
 
@@ -88,7 +90,7 @@ async fn main() -> std::io::Result<()> {
 
 ## 性能概览（10–300ms RTT 延迟代理实测，Apple M1 Pro macOS）
 
-性能验收与后续更新以带 RTT 的实测结果为主（统一覆盖 `10 / 50 / 100 / 200 / 300ms`）。以下为当前默认配置（`max_chunk_size = 1337` + RFC 8899 DPLPMTUD、按字节拥塞窗口 `initial_cwnd_bytes = 128 KiB` / `min_cwnd_bytes = 16 KiB` + 轻量 `BytePacer`、`global_buffer_bytes = 256 MiB` 按 `50%` 拆分为发送/接收池、单连 `60%` 封顶、每连接收发与在途预算默认 `None` 从 `2 MiB` 起步双向按需自扩）的 release 基准实测（每档 10 samples，本地保序 FIFO UDP 延迟代理按 `RTT / 2` 双向注入；详见 [docs/benchmarks.md](docs/benchmarks.md) 第 2–3 节）：
+性能验收与后续更新以带 RTT 的实测结果为主（统一覆盖 `10 / 50 / 100 / 200 / 300ms`）。下表为 macOS 既有实测。保活默认关闭时，Linux 10ms、16 MiB 大流的独占复测耗时中位数变化为 +1.29%；初测波动及复核口径见[基准报告 §2.5](docs/benchmarks.md#25-连接保活与关闭通知对照)。测试使用默认配置和 release 构建，每档取 10 个样本，由本地保序 FIFO UDP 延迟代理按 `RTT / 2` 双向注入延迟。
 
 ### 大载荷持续传输（`spate_rtt_large_throughput`，16 MiB 单流，公网 1500B MTU / `1472B` UDP 载荷）
 
@@ -133,7 +135,7 @@ async fn main() -> std::io::Result<()> {
 ## 补充文档
 
 - [docs/protocol.md](docs/protocol.md) — 线缆协议格式、帧定义及与 QUIC（RFC 9000）的对照说明
-- [docs/architecture.md](docs/architecture.md) — 并发架构、可靠性状态机与连接迁移流程
+- [docs/architecture.md](docs/architecture.md) — 并发架构、连接模块分工、可靠性状态机与连接迁移流程
 - [docs/production-guide.md](docs/production-guide.md) — 生产配置项、DoS 资源限额、监控指标与系统调优
 - [docs/benchmarks.md](docs/benchmarks.md) — 基准测试复现方法、全量实测数据与调优演进
 - [docs/blackbox-testing.md](docs/blackbox-testing.md) — 黑盒测试覆盖矩阵、缺陷复现与限时阶梯压测实测

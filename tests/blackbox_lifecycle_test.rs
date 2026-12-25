@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use spate_udp::{Endpoint, EndpointConfig, Frame, OutboundFilter, Packet, PacketHeader};
+use spate_udp::{CloseInfo, Endpoint, EndpointConfig, Frame, OutboundFilter, Packet, PacketHeader};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
@@ -67,6 +67,7 @@ async fn lifecycle_endpoint_close_terminates_active_connections_and_releases_por
                 .is_none()
         );
         assert!(srv_conn.is_closed());
+        assert_eq!(srv_conn.closed().await, CloseInfo::EndpointClosed);
         let mut eof = [0u8; 4];
         assert_eq!(
             timeout(Duration::from_secs(1), srv_stream.read(&mut eof))
@@ -148,6 +149,7 @@ async fn lifecycle_endpoint_drop_terminates_connections_even_without_idle_timeou
                 .is_none()
         );
         assert!(srv_conn.is_closed());
+        assert_eq!(srv_conn.close_reason(), Some(CloseInfo::EndpointClosed));
         assert_eq!(
             timeout(Duration::from_secs(1), srv_stream.read(&mut buf))
                 .await
@@ -256,6 +258,9 @@ async fn lifecycle_fatal_recv_error_terminates_all_routes_on_endpoint() {
         assert!(closed2.is_none());
         assert!(conn1.is_closed());
         assert!(conn2.is_closed());
+        let cause = conn1.closed().await;
+        assert!(matches!(cause, CloseInfo::TransportError { .. }), "{cause:?}");
+        assert_eq!(conn2.close_reason(), Some(cause));
         let mut eof = [0u8; 2];
         let r1 =
             timeout(Duration::from_secs(1), stream1.read(&mut eof)).await.expect("reader1 timeout");
@@ -315,6 +320,8 @@ async fn lifecycle_connection_drop_closes_streams_and_allows_cid_reuse() {
                 .is_none()
         );
         assert!(srv_conn.is_closed());
+        assert_eq!(srv_conn.closed().await, CloseInfo::IdleTimeout);
+        assert_eq!(srv_conn.close_reason(), Some(CloseInfo::IdleTimeout));
 
         let conn2 =
             client.connect(addr, 0xE103).await.expect("same CID must be reusable after drop");

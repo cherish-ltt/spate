@@ -1,11 +1,11 @@
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::budget::broken_pipe;
@@ -20,6 +20,24 @@ pub(super) fn validate_close_reason(reason: &[u8]) -> io::Result<()> {
             format!("close reason too long: {} bytes (max {MAX_CLOSE_REASON_LEN})", reason.len()),
         )
     })
+}
+
+/// 本端观察到的首个关闭原因。`reason` 保留原始字节，不要求是 UTF-8。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CloseInfo {
+    /// 本端成功执行了 [`Connection::close`]，不代表对端已收到关闭帧。
+    Local { error_code: u16, reason: Bytes },
+    /// 收到对端的 `ConnectionClose` 帧。
+    Peer { error_code: u16, reason: Bytes },
+    /// 超过本端配置的空闲时限。
+    IdleTimeout,
+    /// 本端的 [`Endpoint`](crate::Endpoint) 被关闭或丢弃。
+    EndpointClosed,
+    /// UDP 接收任务因致命 I/O 错误退出。
+    TransportError { kind: io::ErrorKind },
+    /// 连接任务被取消或异常退出，未能报告更具体的原因。
+    ActorStopped,
 }
 
 /// [`Connection::stats`] 返回的无锁快照。各字段独立采样，解构时请使用 `..`。
@@ -68,14 +86,15 @@ pub(super) struct ConnectionMetrics {
     pub(super) min_rtt_us: AtomicU64,
     pub(super) active_streams: AtomicUsize,
     pub(super) pmtu_chunk_size: AtomicUsize,
-    pub(super) closed: AtomicBool,
+    pub(super) close_reason: OnceLock<CloseInfo>,
+    pub(super) close_notify: Notify,
 }
 
 impl ConnectionMetrics {
     pub(super) fn snapshot(&self) -> ConnectionStats {
         let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
         // 对端关闭时 Actor 可能还在收尾最后一批报文，已关闭的连接不再占用流和在途配额。
-        let closed = self.closed.load(Ordering::Acquire);
+        let closed = self.close_reason.get().is_some();
         let live = |a: &AtomicUsize| if closed { 0 } else { a.load(Ordering::Relaxed) };
         ConnectionStats {
             packets_sent: l(&self.pkts_sent),
@@ -193,9 +212,27 @@ impl Connection {
         self.inner.metrics.snapshot()
     }
 
-    /// Returns `true` if the connection has been closed locally, by the peer, or due to idle timeout.
+    /// 连接是否已经关闭。关闭后可用 [`Self::close_reason`] 查询原因。
     pub fn is_closed(&self) -> bool {
-        self.inner.metrics.closed.load(Ordering::Acquire) || self.inner.actor_handle.is_finished()
+        self.inner.metrics.close_reason.get().is_some()
+    }
+
+    /// 非阻塞查询首次关闭的原因；连接尚未关闭时返回 `None`。
+    pub fn close_reason(&self) -> Option<CloseInfo> {
+        self.inner.metrics.close_reason.get().cloned()
+    }
+
+    /// 等待连接关闭。所有句柄和等待者共享同一结果，关闭后调用会立即返回。
+    /// 取消等待不影响连接或其他等待者。
+    pub async fn closed(&self) -> CloseInfo {
+        loop {
+            // 先订阅再检查，避免恰在检查和挂起之间错过 notify_waiters。
+            let notified = self.inner.metrics.close_notify.notified();
+            if let Some(info) = self.close_reason() {
+                return info;
+            }
+            notified.await;
+        }
     }
 
     /// Gracefully closes the connection by sending a `ConnectionClose` frame to the peer.
@@ -221,6 +258,7 @@ pub(crate) struct ConnectionIngress {
     pub(crate) listen_sockets: [Option<Arc<UdpSocket>>; 2],
     pub(crate) cur_socket_idx: u8,
     pub(crate) pkt_rx: mpsc::Receiver<PktBatch>,
+    pub(crate) recv_error: Arc<OnceLock<io::ErrorKind>>,
     pub(crate) batch_pool: BatchPool,
 }
 
@@ -267,7 +305,8 @@ mod tests {
         // Peer receives ConnectionClose and closes its stream/actor
         let mut eof = [0u8; 4];
         assert_eq!(srv_s.read(&mut eof).await.unwrap(), 0);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let closed = tokio::time::timeout(Duration::from_secs(2), srv_conn.closed()).await.unwrap();
+        assert_eq!(closed, CloseInfo::Peer { error_code: 0, reason: Bytes::from_static(b"done") });
         assert!(srv_conn.is_closed());
     }
 
@@ -302,7 +341,8 @@ mod tests {
         let _s2 = conn.open_stream(2).await.unwrap();
         assert!(conn.open_stream(3).await.is_err());
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let closed = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await.unwrap();
+        assert_eq!(closed, CloseInfo::IdleTimeout);
         assert!(conn.is_closed());
     }
 
@@ -315,7 +355,10 @@ mod tests {
         let client = Endpoint::bind("127.0.0.1:0").await.unwrap();
         let conn = client.connect(server_addr, 123).await.unwrap();
         conn.close(0, Bytes::new()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            conn.close_reason(),
+            Some(CloseInfo::Local { error_code: 0, reason: Bytes::new() })
+        );
         assert!(conn.is_closed());
         assert_eq!(conn.open_stream(1).await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(conn.flush().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);

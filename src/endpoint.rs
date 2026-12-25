@@ -2,7 +2,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -171,7 +171,11 @@ pub struct EndpointConfig {
     ///
     /// When full, first packets of new connections are dropped without creating a route or actor.
     pub max_accept_backlog: usize,
+    /// 连接空闲时限（默认 30 秒），`None` 关闭本端的空闲回收。
     pub idle_timeout: Option<Duration>,
+    /// 可选的空闲保活间隔（默认 `None`）。须为正值且短于已配置的 `idle_timeout`。
+    /// 仅在无可靠报文在途时重发当前 `MaxData` 通告；探测本身不延长本端空闲时限。
+    pub keep_alive_interval: Option<Duration>,
     pub log_migrations: bool,
     pub outbound_filter: Option<OutboundFilter>,
 }
@@ -205,6 +209,7 @@ impl Default for EndpointConfig {
             max_send_buffer_bytes: None,
             max_accept_backlog: 1_024,
             idle_timeout: Some(Duration::from_secs(30)),
+            keep_alive_interval: None,
             log_migrations: false,
             outbound_filter: None,
         }
@@ -234,6 +239,13 @@ impl EndpointConfig {
             || self.idle_timeout.is_some_and(|d| d.is_zero())
         {
             return Err(invalid_input("invalid endpoint configuration limit"));
+        }
+        if let Some(interval) = self.keep_alive_interval
+            && (interval.is_zero() || self.idle_timeout.is_some_and(|timeout| interval >= timeout))
+        {
+            return Err(invalid_input(
+                "keep_alive_interval must be positive and less than idle_timeout when set",
+            ));
         }
         if self.max_send_buffer_bytes.is_some_and(|v| v < SEND_CONN_FLOOR)
             || self.max_conn_recv_bytes.is_some_and(|v| v < RECV_CONN_FLOOR)
@@ -489,6 +501,7 @@ struct DemuxRouter {
     accept_tx: mpsc::Sender<Connection>,
     config: EndpointConfig,
     routes: FxHashMap<u64, mpsc::Sender<PktBatch>>,
+    recv_error: Arc<OnceLock<io::ErrorKind>>,
     pending: Option<(u64, mpsc::Sender<PktBatch>, PktBatch)>,
     batch_pool: BatchPool,
     metrics: Arc<EndpointMetrics>,
@@ -510,6 +523,7 @@ impl DemuxRouter {
             accept_tx,
             config,
             routes: FxHashMap::default(),
+            recv_error: Arc::default(),
             pending: None,
             batch_pool: new_batch_pool(),
             metrics,
@@ -568,6 +582,7 @@ impl DemuxRouter {
             listen_sockets: self.listen_pair(),
             cur_socket_idx: socket_idx as u8,
             pkt_rx,
+            recv_error: self.recv_error.clone(),
             batch_pool: self.batch_pool.clone(),
         };
         let conn = spawn_connection(
@@ -748,31 +763,27 @@ async fn run_demux(
     mut cmd_rx: mpsc::Receiver<DemuxCmd>,
     metrics: Arc<EndpointMetrics>,
 ) {
-    let mut shutdown_reply = None;
     let [s0, s1] = router.listen_pair();
     let (mut rx0, mut rx1) = (RxSlab::new(), RxSlab::new());
 
-    loop {
+    let outcome = loop {
         let [c0, c1] = router.connected_peers;
         tokio::select! {
             res0 = recv_slot(s0.as_ref(), &mut rx0.slab, c0), if s0.is_some() => {
-                let Ok(src) = res0 else { break; };
+                let src = match res0 { Ok(src) => src, Err(e) => break Err(e.kind()) };
                 if let Some(sock) = s0.as_ref() {
                     router.drain_slot(0, sock, &mut rx0, src);
                 }
             }
             res1 = recv_slot(s1.as_ref(), &mut rx1.slab, c1), if s1.is_some() => {
-                let Ok(src) = res1 else { break; };
+                let src = match res1 { Ok(src) => src, Err(e) => break Err(e.kind()) };
                 if let Some(sock) = s1.as_ref() {
                     router.drain_slot(1, sock, &mut rx1, src);
                 }
             }
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
-                None => break,
-                Some(DemuxCmd::Shutdown { reply }) => {
-                    shutdown_reply = Some(reply);
-                    break;
-                }
+                None => break Ok(None),
+                Some(DemuxCmd::Shutdown { reply }) => break Ok(Some(reply)),
                 Some(DemuxCmd::RegisterClient { cid, peer_addr, reply }) => {
                     router.flush();
                     let res = router.register_client(cid, peer_addr).await;
@@ -780,10 +791,14 @@ async fn run_demux(
                 }
             }
         }
+    };
+    // 先记录致命接收错误，再释放所有路由；正常 close/drop 不写入错误。
+    if let Err(kind) = outcome {
+        let _ = router.recv_error.set(kind);
     }
     drop((s0, s1, router));
     metrics.active_connections.store(0, Ordering::Relaxed);
-    if let Some(reply) = shutdown_reply {
+    if let Ok(Some(reply)) = outcome {
         let _ = reply.send(());
     }
 }

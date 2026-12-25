@@ -117,7 +117,7 @@
 //! ```rust
 //! use std::time::Duration;
 //!
-//! use spate_udp::{Endpoint, EndpointConfig};
+//! use spate_udp::{CloseInfo, Endpoint, EndpointConfig};
 //! use tokio::io::{AsyncReadExt, AsyncWriteExt};
 //!
 //! #[tokio::main]
@@ -125,6 +125,7 @@
 //!     let cfg = EndpointConfig {
 //!         max_chunk_size: 1337,
 //!         idle_timeout: Some(Duration::from_secs(10)),
+//!         keep_alive_interval: Some(Duration::from_secs(3)),
 //!         log_migrations: false,
 //!         ..EndpointConfig::default()
 //!     };
@@ -163,7 +164,11 @@
 //!     assert!(stats.packets_sent > 0);
 //!     assert!(stats.bytes_sent > 0);
 //!
+//!     assert_eq!(conn.close_reason(), None);
 //!     conn.close(0, b"ok".as_slice()).await?;
+//!     let info = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await.unwrap();
+//!     assert!(matches!(info, CloseInfo::Local { error_code: 0, .. }));
+//!     assert_eq!(conn.close_reason(), Some(info));
 //!     client.close().await;
 //!
 //!     let (server, _srv_conn, _srv_streams, results) = server_task.await.unwrap();
@@ -251,7 +256,7 @@ pub mod protocol;
 pub mod stream;
 mod udp_batch;
 
-pub use connection::{Connection, ConnectionStats};
+pub use connection::{CloseInfo, Connection, ConnectionStats};
 pub use endpoint::{Endpoint, EndpointConfig, EndpointStats, OutboundFilter};
 pub use protocol::{Frame, Packet, PacketHeader, ProtocolError};
 pub use stream::{RecvStream, SendStream, Stream};

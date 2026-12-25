@@ -22,7 +22,8 @@
 | `max_conn_recv_bytes` | `None` | 可选的单连接接收窗口硬上限（`Some(n)` 时要求 `>= 64 KiB`）；默认 `None` 时由 `2 MiB` 起步按真实单 RTT 读取速率事件驱动快扩至动态池份额（单连最高 `60%` 池），低利用连续 2 秒温和折半回落，保底 `64 KiB`；连接内每流按活跃接收流均分（单流独享 `100%`，保底 `64 KiB`） |
 | `max_send_buffer_bytes` | `None` | 可选的单连接发送缓冲硬上限（`Some(n)` 时要求 `>= 64 KiB`）；默认 `None` 时由 `2 MiB` 起步按真实确认/在途速率快扩至动态池份额（单连最高 `60%` 池），低利用连续 2 秒温和折半回落，保底 `64 KiB`；连接内每流按活跃发送流均分（单流独享 `100%`，保底 `min(16 KiB, 连接限额)`） |
 | `max_accept_backlog` | `1_024` | `accept()` 等待队列容量；队列满时丢弃新连接首包且不创建路由/Actor |
-| `idle_timeout` | `Some(30s)` | 连接空闲超时自动回收；`None` 表示关闭 |
+| `idle_timeout` | `Some(30s)` | 连接空闲超时自动回收；`None` 仅关闭本端的空闲回收 |
+| `keep_alive_interval` | `None` | 空闲保活间隔，默认不发探测。启用时须为正值；若设有 `idle_timeout`，还必须严格小于该时限，否则 `validate()` 和绑定均返回 `InvalidInput` |
 | `log_migrations` | `false` | 服务端检测到客户端地址迁移时是否在标准输出打印日志 |
 | `outbound_filter` | `None` | 发包前拦截钩子，可用于故障/丢包注入测试 |
 
@@ -53,7 +54,40 @@
 - **并发流与动态接收窗口防护**：双向 `finish()` 均已完成的流会立即释放 `max_concurrent_streams` 配额（本地 `open_stream` 超限返回错误；对端超出 `max_concurrent_streams` 的新建流帧会被丢弃且不回传 ACK，避免静默确认并允许空位释放后由重传恢复）。接收侧由全局共享预算池（原子活跃连接计数 + `watch` 快照，无独立协调任务）按活跃接收连接（未读字节 > 0）均分接收池，连接窗口 clamp 到 `[64 KiB, max_conn_recv_bytes]`，连接内每流窗口按活跃接收流均分并保底 `64 KiB`；空闲连接立即回落 `64 KiB` 保底，激活时原子更新快照立即生效，失活经 `10ms` 合并重算。超窗 `Stream` 帧（含乱序）按当前窗口严格判定并直接丢弃且不回 ACK，由发送端可靠重传恢复；已缓冲未读数据永不丢弃。应用 `poll_read` 归还额度；仅当对端填满当前通告窗口，或已读字节达到当前窗口 `1/8` 阈值时才发送 `MaxStreamData`/`MaxData` 更新，窗口增长本身不会立即重发控制帧。丢弃 `Stream` 或拆分后的 `RecvStream` 会释放未读额度、清空接收缓存并发送可靠 `StopSending`，对端停止该流发送并释放发送预算。仅丢弃 `SendStream` 会在已提交数据之后补发 FIN，不释放仍可读取的响应；需要确认发送结果时，先显式 `finish()` 再等待 `Connection::flush()`。发送端以保守初始额度 `64 KiB`（每流与每连接）起步，与接收侧 `64 KiB` 保底联动，初始信用内数据不会被动态窗口拒绝；零额度流独立阻塞并通过不可靠 `WindowProbe`（自适应 PTO 起步、指数退避上限 `5s`）探测恢复。
 - **动态发送缓冲预算**：连接预算由发送池按活跃发送连接（已用发送预算 > 0）均分并 clamp 到 `[64 KiB, max_send_buffer_bytes]`，每流上限按连接当前限额 / 活跃发送流数均分（保底 `min(16 KiB, conn_limit)`），活跃发送流在预算 0↔已用转换时同步计数；写入块按剩余额度动态裁剪。限额下调不会丢弃已接受数据，仅阻塞新写入直到已用额度降到新上限以下；ACK 按流偏移合并推进连续确认位置后归还预算，重传/副本不重复计账；写入在预算不足时异步等待，收到 `StopSending` 或连接终止时释放剩余预算并让后续写入返回 `BrokenPipe`。发送/接收池按固定比例拆分，单向大流量场景另一半池保持空闲，不跨池借用。
 - **每连接内存估算**：release 探针实测（回环，`PROBE_CONNS` 可调，测试时系统负载偏高）显示，空闲连接约 `0.05 MiB/连接`；64 连接默认配置下发送侧满载约 `3.5–4.7 MiB/连接`（单流约 `3.5 MiB`，4 流含探针自身每流 `256 KiB` 写缓冲约 `4.7 MiB`），接收侧不读约 `2.1 MiB/连接`；1024 连接时每连接份额收缩至 `128 KiB`（发送池 `128 MiB / 1024`），发送侧约 `1.0–1.5 MiB/连接`（总增量约 `1.0–1.6 GiB`），接收侧约 `0.6 MiB/连接`（总增量约 `0.6 GiB`）。上述探针 RSS 含每连接固定开销、探针每流 `256 KiB` 写缓冲、重传副本与分配器保留；去除探针缓冲后的独立交叉测量约 `0.72–0.77 GiB` 发送、`0.54 GiB` 接收（1024 连接）。`global_buffer_bytes` 约束逻辑发送/接收预算（默认各 `128 MiB`），不是进程 RSS 硬上限；固定比例拆分不跨池借用，高并发场景可调小 `global_buffer_bytes`、`max_send_buffer_bytes` 或 `max_conn_recv_bytes` 控制实际占用，高带宽高延迟大文件传输则反向显式调大并同步评估 RSS。
-- **优雅关闭与空闲回收**：调用 `conn.close(error_code, reason)` 会发送 `ConnectionClose`（`0x03`）帧通知对端立即退出；`reason` 上限为 `MAX_CLOSE_REASON_LEN`（`9195` 字节），超限时返回 `InvalidInput` 且保持原连接打开以便重试，底层发送失败时如实返回 `io::Error`，对已关闭连接重复调用则幂等返回 `Ok(())`；超过 `idle_timeout` 无任何收发活动的连接会由惰性动态 `loss_timer` 自动回收，释放任务与通道资源。
+
+### 空闲保活与关闭诊断
+
+需要跨越长时间的业务空闲期时，可只在一端开启保活。假设双方空闲时限均为 30 秒，`server_addr` 是本地服务端地址，客户端异步函数中可以这样写：
+
+```rust
+use std::time::Duration;
+use spate_udp::{CloseInfo, Endpoint, EndpointConfig};
+
+let cfg = EndpointConfig {
+    idle_timeout: Some(Duration::from_secs(30)),
+    keep_alive_interval: Some(Duration::from_secs(10)),
+    ..EndpointConfig::default()
+};
+let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await?;
+let conn = client.connect(server_addr, 1001).await?;
+
+// 业务任务可持有 conn 的克隆；等待期间须保持端点存活。
+match conn.closed().await {
+    CloseInfo::Peer { error_code, reason } => {
+        eprintln!("对端关闭：错误码 {error_code}，原因长度 {} 字节", reason.len());
+    }
+    CloseInfo::IdleTimeout => eprintln!("本端空闲超时"),
+    CloseInfo::TransportError { kind } => eprintln!("接收失败：{kind:?}"),
+    _ => {} // CloseInfo 为非穷尽枚举
+}
+```
+
+- **选取间隔**：配置只校验本端时限，不协商对端参数。应比两端较短的时限提前足够多，给 RTT、延迟 ACK、调度抖动和丢包恢复留出余量。`idle_timeout: None` 也可配合正间隔使用，但对端静默时本端不会因空闲自动回收，应用需自行设定退出条件。
+- **续期条件**：正常收发推迟探测；有可靠帧在途时由现有丢包恢复机制处理。空闲时重发上一次 `MaxData`，不增加流控额度。对端收到探测、本端收到 ACK 后各自刷新活动时间。单向发出探测、纯 ACK 或重传均不为发送方续期；因此没有回包时仍可触发本端超时。保活不是对端业务健康检查。
+- **观察关闭**：`conn.close_reason()` 在关闭前返回 `None`，关闭后返回 `Some(CloseInfo)`。所有克隆及并发的 `closed().await` 等待者都得到同一首次原因，事后等待立即返回；取消等待不影响连接。`Local` / `Peer` 保存 `u16` 错误码和原始 `Bytes`，不要求 UTF-8。`EndpointClosed` 表示本端端点关闭或丢弃，`TransportError` 保留端点接收任务退出的 I/O 错误种类，`ActorStopped` 是连接任务意外停止的兜底。
+- **主动关闭**：需要确认数据已送达时，先 `conn.flush().await?`，再 `conn.close(error_code, reason).await?`。关闭帧本身不等 ACK；`Local` 不保证对端已经收到。`reason` 最多 `MAX_CLOSE_REASON_LEN`（`9195` 字节），超限返回 `InvalidInput`，发送失败返回 `io::Error`，两者均不会发布 `Local`。合法的重复关闭幂等，不覆盖首次原因。
+
+升级时，使用 `..EndpointConfig::default()` 构造配置无需改动；手写全字段字面量需补 `keep_alive_interval: None`，穷举解构需补新字段或 `..`。[线协议](protocol.md)与 `v0.3.x` 兼容。
 
 ## 3. 实时遥测
 
@@ -71,7 +105,7 @@
 | `send_buffered_bytes` / `recv_buffered_bytes` | 发送预算中的应用字节（已接受但尚未连续确认，副本不重复扣减）/ 已接收但应用尚未读取的字节 |
 | `pmtu_chunk_size` | 当前普通 `Stream` 帧的载荷上限（字节），不含包头、帧头。起始为 `max_chunk_size`，探测得到 ACK 才升档；本端迁移或检测到对端地址变化时恢复配置值 |
 
-例如，刚打开流、只发出了可靠流控帧时，`send_buffered_bytes` 可以为 `0` 而 `inflight_bytes` 大于 `0`。当 `conn.is_closed()` 为真时，再读取的 `active_streams` 和 `inflight_bytes` 均为 `0`，累计计数仍可查询。
+例如，刚打开流、只发出了可靠流控帧时，`send_buffered_bytes` 可以为 `0` 而 `inflight_bytes` 大于 `0`。单个保活 `MaxData` 在确认前也计入 `25` 个在途字节，不占应用发送预算。当 `conn.is_closed()` 为真时，再读取的 `active_streams` 和 `inflight_bytes` 均为 `0`；累计计数和关闭前最后一批 ACK 更新的 RTT 仍可查询。
 
 ### 端点：`EndpointStats`
 
@@ -87,7 +121,7 @@
 
 两个快照均新增 `#[non_exhaustive]`，线协议不变。直接读取字段的代码无需修改；外部 crate 不能再用结构体字面量构造快照（包括 `..Default::default()`）。实际数据用 `stats()` 获取，测试占位值用 `ConnectionStats::default()` 或 `EndpointStats::default()` 创建，解构时保留 `..`，例如 `let ConnectionStats { active_streams, .. } = conn.stats();`。
 
-> **`Connection::flush()` 语义**：等待全部已入队流数据及 FIN 被对端 ACK（不是仅把数据写入本机 UDP 套接字）。连续发送多条消息时应先全部写入，再统一调用一次 `flush()`；逐条 `write + flush` 会退化为逐条等待 RTT。
+> **`Connection::flush()` 语义**：等待全部已入队流数据、FIN 以及当前在途的可靠控制帧（包括保活）被对端 ACK，不是仅把数据写入本机 UDP 套接字。连续发送多条消息时应先全部写入，再统一调用一次 `flush()`；逐条 `write + flush` 会退化为逐条等待 RTT。
 
 ## 4. 云服务器 MTU 与内核 UDP 调优建议
 

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -14,7 +14,9 @@ use tokio::time;
 
 use self::send::PendingTx;
 use super::auto_tune::AutoTuneWindow;
-use super::handle::{ConnCmd, Connection, ConnectionIngress, ConnectionInner, ConnectionMetrics};
+use super::handle::{
+    CloseInfo, ConnCmd, Connection, ConnectionIngress, ConnectionInner, ConnectionMetrics,
+};
 use super::pacer::BytePacer;
 use super::pmtu::PmtuState;
 use super::reliability::{PtoMode, ReliabilityState};
@@ -23,6 +25,7 @@ use crate::budget::{
     INITIAL_PEER_STREAM_WINDOW, RECV_CONN_FLOOR, SEND_CONN_FLOOR,
 };
 use crate::endpoint::{BatchPool, EndpointConfig, PktBatch, recv_datagram_into_slab};
+use crate::protocol::Frame;
 use crate::stream::{
     ConnFlowShared, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd, stream_send_limit,
 };
@@ -164,6 +167,7 @@ struct ConnectionActor {
     peer_sockaddr: SockAddr,
     peer_addr_tx: watch::Sender<SocketAddr>,
     pkt_rx: mpsc::Receiver<PktBatch>,
+    recv_error: Arc<OnceLock<io::ErrorKind>>,
     batch_pool: BatchPool,
     cmd_rx: mpsc::Receiver<ConnCmd>,
     write_tx: mpsc::Sender<StreamWriteCmd>,
@@ -222,7 +226,7 @@ struct ConnectionActor {
 
 impl Drop for ConnectionActor {
     fn drop(&mut self) {
-        self.terminate_actor();
+        self.terminate_actor(CloseInfo::ActorStopped);
         self.budget_pool.set_active(
             if self.send_active { -1 } else { 0 },
             if self.recv_active { -1 } else { 0 },
@@ -238,8 +242,14 @@ impl ConnectionActor {
         (is_server, is_connected): (bool, bool),
         budget_pool: Arc<BudgetPool>,
     ) -> BuiltActor {
-        let ConnectionIngress { socket, listen_sockets, cur_socket_idx, pkt_rx, batch_pool } =
-            ingress;
+        let ConnectionIngress {
+            socket,
+            listen_sockets,
+            cur_socket_idx,
+            pkt_rx,
+            recv_error,
+            batch_pool,
+        } = ingress;
         let (peer_addr_tx, peer_addr_rx) = watch::channel(peer_addr);
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (write_tx, write_rx) = mpsc::channel(WRITE_CHANNEL_CAPACITY);
@@ -271,6 +281,7 @@ impl ConnectionActor {
             peer_sockaddr: SockAddr::from(peer_addr),
             peer_addr_tx,
             pkt_rx,
+            recv_error,
             batch_pool,
             cmd_rx,
             write_tx,
@@ -347,8 +358,16 @@ impl ConnectionActor {
         self.pacer.next_ready_at(now, self.reliability.srtt(), self.reliability.cwnd_bytes())
     }
 
-    async fn handle_loss_timer(&mut self) -> bool {
-        let now = Instant::now();
+    fn keep_alive_deadline(&self) -> Option<Instant> {
+        let interval = self.config.keep_alive_interval?;
+        // 在途可靠帧本就会触发 ACK 和 PTO，静默对端也只保留一轮保活探测。
+        if self.reliability.inflight_len() != 0 {
+            return None;
+        }
+        self.last_activity.checked_add(interval)
+    }
+
+    async fn handle_loss_timer(&mut self, now: Instant) -> bool {
         if let Some(deadline) = self.flow_probe_at
             && now >= deadline
         {
@@ -357,7 +376,7 @@ impl ConnectionActor {
         if let Some(timeout) = self.config.idle_timeout
             && now.saturating_duration_since(self.last_activity) >= timeout
         {
-            self.terminate_actor();
+            self.terminate_actor(CloseInfo::IdleTimeout);
             return true;
         }
         if self.reliability.inflight_len() > 0 {
@@ -377,6 +396,11 @@ impl ConnectionActor {
             };
             self.send_retransmissions_batch(pkts, now).await;
             self.sync_reliability_metrics();
+        } else if self.keep_alive_deadline().is_some_and(|deadline| now >= deadline) {
+            // 复用已通告的上限，不增加流控信用。仅收到回包才为本次探测续期。
+            self.emit_single_frame(Frame::MaxData { max_offset: self.sent_max_data }, now, false)
+                .await;
+            self.sync_inflight_bytes();
         }
         false
     }
@@ -481,7 +505,8 @@ impl ConnectionActor {
                 .into_iter()
                 .chain(pto_deadline)
                 .chain(tlp_deadline)
-                .chain(self.config.idle_timeout.map(|t| self.last_activity + t))
+                .chain(self.config.idle_timeout.and_then(|t| self.last_activity.checked_add(t)))
+                .chain(self.keep_alive_deadline())
                 .chain(self.flow_probe_at)
                 .chain(self.send_idle_at)
                 .chain(self.recv_idle_at)
@@ -506,7 +531,11 @@ impl ConnectionActor {
 
                 maybe_batch = self.pkt_rx.recv() => {
                     let Some(batch) = maybe_batch else {
-                        self.terminate_actor();
+                        let info = match self.recv_error.get() {
+                            Some(&kind) => CloseInfo::TransportError { kind },
+                            None => CloseInfo::EndpointClosed,
+                        };
+                        self.terminate_actor(info);
                         break;
                     };
                     if self.handle_pkt_batch(batch, &mut ack_timer_armed).await { break; }
@@ -537,7 +566,7 @@ impl ConnectionActor {
                 }
                 _ = &mut loss_timer, if armed_loss_deadline.is_some() => {
                     armed_loss_deadline = None;
-                    if self.handle_loss_timer().await { break; }
+                    if self.handle_loss_timer(Instant::now()).await { break; }
                 }
                 Some(write_cmd) = self.write_rx.recv() => {
                     self.drain_write_cmds(Some(write_cmd));
@@ -593,10 +622,11 @@ impl ConnectionActor {
             },
             ConnCmd::Close { error_code, reason, reply } => {
                 let res =
-                    Box::pin(self.send_close_packet(error_code, reason, Instant::now())).await;
+                    Box::pin(self.send_close_packet(error_code, reason.clone(), Instant::now()))
+                        .await;
                 let ok = res.is_ok();
                 if ok {
-                    self.terminate_actor();
+                    self.terminate_actor(CloseInfo::Local { error_code, reason });
                 }
                 let _ = reply.send(res);
                 return ok;
@@ -688,8 +718,11 @@ impl ConnectionActor {
             && self.streams.values().all(|s| s.send_queue.is_empty() && !s.fin_queued)
     }
 
-    fn terminate_actor(&mut self) {
-        self.metrics.closed.store(true, Ordering::Release);
+    fn terminate_actor(&mut self, info: CloseInfo) {
+        // 正常结束后还会执行 Drop；首次关闭才发布原因并释放资源。
+        if self.metrics.close_reason.set(info).is_err() {
+            return;
+        }
         for waiter in self.flush_waiters.drain(..) {
             let _ = waiter
                 .send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed")));
@@ -701,6 +734,7 @@ impl ConnectionActor {
             state.shared.close_stream_budget();
         }
         self.sync_flow_metrics();
+        self.metrics.close_notify.notify_waiters();
     }
 
     fn maybe_notify_flush_waiters(&mut self) {

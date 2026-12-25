@@ -236,6 +236,7 @@ channel = "1.100.1"
 - **禁止单`mod.rs`文件写入大量代码，代码较多时候将代码拆分到更小的带具体名称的代码文件中(如 utils.rs)**
 - **保持单代码文件简洁和更细致的 crate 划分以加速增量编译**
 - `src/connection/mod.rs` 仅用于模块声明和重导出；事件循环在 `actor.rs`，收包、流控、发送调度与报文发送分别在 `actor/` 下维护（见[连接模块分工](docs/architecture.md)）。
+- 扩展 `ConnectionStats` / `EndpointStats` 时复用现有状态，按批次或状态变化更新原子指标，保持 `stats()` 无锁，并同步[统计口径与兼容性说明](docs/production-guide.md#3-实时遥测)。
 
 ---
 

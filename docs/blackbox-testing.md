@@ -1,21 +1,31 @@
-# 黑盒测试报告（`spate-udp` v0.3.2026122406 按字节窗口与动态弹性预算）
+# 黑盒测试报告（`spate-udp`）
 
-本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本版本完成按字节拥塞窗口 + 轻量 `BytePacer`、全局动态弹性预算与双向 `AutoTuneWindow` 自动扩缩容，新增 `tests/blackbox_elastic_budget_test.rs` 10 个扩缩容黑盒回归测试，并将带 RTT 黑盒档位统一收敛为 `10 / 50 / 100 / 200 / 300ms`。
+本文记录公开接口的测试覆盖、回归用例和运行命令。第 1–3 节按未发布的无锁遥测改动更新；第 4 节为既有缺陷记录，第 5 节保留历史阶梯压测数据，不计入本轮测试。已发布版本的按字节窗口与弹性预算实测见 [v0.3.2026122406 更新日志](update/v0.3.2026122406.md)。
 
 ## 1. 测试概况
 
 | 项目 | 值 |
 | :--- | :--- |
-| 被测版本 | `spate-udp` `0.3.2026122406` |
-| 基线 Commit | `7e1a96f`（`main`） |
-| 测试环境 | Apple M1 Pro（8 逻辑核，16 GiB），macOS 27.2.1（26B131，arm64） |
+| 被测版本 | `spate-udp` 未发布改动 `68c0308`（无锁遥测），对照 `77e63c6` |
+| 测试环境 | macOS 27.2.1 arm64、OrbStack Debian 13 arm64（含 RTT 对照） |
 | 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
 | 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`Stream`、`ConnectionStats`、`EndpointStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| 结果 | 默认套件 **195/195 通过**（`1 ignored`）+ `3/3 doctest`；黑盒 103/103 通过（含边界 12/12、流控 12/12、带 RTT 7/7、动态弹性扩缩容 10/10、双栈 14/14、暴力 6/6、动态预算暴力 5/5、生命周期 13/13、空闲超时 4/4）；Issue #1/#2/#11/#23/#25 回归 16/16 通过；限时压测 1/1 通过（历史实测，0 错误） |
-| 覆盖率 | `cargo llvm-cov --fail-under-lines 80 --summary-only` 通过：行覆盖率 **98.25%**（`connection.rs` 98.52%、`endpoint.rs` 97.49%、`stream.rs` 97.31%、`protocol.rs` 99.44%、`budget.rs` 96.55%） |
+| macOS 默认结果 | **197 通过、0 失败、1 忽略**：72 个单元测试、122 个集成测试（`blackbox_*` 100、smoke 2、e2e 3、专项回归 17）和 3 个 doctest；限时阶梯压测未启用 |
+| macOS 覆盖率 | 行覆盖率 **98.12%**，通过 80% 门槛；LLVM 提示 `49 functions have mismatched data` |
+| Linux 结果 | 定向回归 8/8、RTT 首轮 7/7。首次全量运行在弹性预算套件失败 2 项并中止；原样增加 `--no-fail-fast` 完整复测：197 通过、0 失败、1 忽略 |
 
-## 2. 新增测试文件与运行命令
+**Linux 失败复核**：主线（A）和遥测版（B）均沿用各用例原有的配置和断言。以下为额外交叉复测的失败次数，不计入上面的全量结果。
+
+| 用例 | `77e63c6` | `68c0308` | 失败表现 |
+| :--- | ---: | ---: | :--- |
+| 50ms 单连接（`blackbox_rtt_test`） | 6/32 | 7/32 | 数据完整，`cwnd_bytes` 未超过 2 MiB，详见[基准报告第 2.5 节](benchmarks.md) |
+| 40ms 多流（`blackbox_elastic_budget_test`） | 2/4 | 4/4 | 两条流长度、摘要校验通过，但 `cwnd_bytes = 2097152`，未严格超过 2 MiB |
+| 30ms 突发连接（同上） | 4/4 | 4/4 | 等待新增连接任务时触发 `burst conn timeout`（20s） |
+
+后两项同时筛选、按 `ABBA BAAB` 顺序运行；另串行各跑一次，两版突发连接均超时，多流仅遥测版未达标。两个失败点在主线也能复现；小样本不足以判断遥测对触发概率的影响。未修改门槛或忽略失败。
+
+## 2. 测试文件与运行命令
 
 | 文件 | 用例数 | 默认运行 | 内容 |
 | :--- | ---: | :--- | :--- |
@@ -25,30 +35,41 @@
 | [`tests/blackbox_boundary_test.rs`](../tests/blackbox_boundary_test.rs) | 12 | 是 | 边界、畸形输入、协议编解码、乱序缓冲、动态预算精确阈值校验（`max_connections` 与 `send_budget_ratio` 边界） |
 | [`tests/blackbox_concurrency_test.rs`](../tests/blackbox_concurrency_test.rs) | 6 | 是 | 并发竞争、丢包、连接限额 |
 | [`tests/blackbox_flow_control_test.rs`](../tests/blackbox_flow_control_test.rs) | 12 | 是 | Issue #14/#15/#19：服务端不读内存有界并恢复读取完整；丢弃流释放额度并对端停发；多流独立阻塞；连接级总窗口约束全部流；发送缓冲预算 128 KiB 阻塞与 ACK 释放；默认单流发送预算 2 MiB 阻塞与 ACK 释放；默认每连接发送预算 2 MiB 约束多流；单流 1 MiB 与第二流加入回落每流 512 KiB 动态升降级；两连接共享 512 KiB 发送池（各 256 KiB）并在空闲释放后唤醒扩容至 512 KiB；发送份额下调保留已接受数据；两连接共享 512 KiB 接收池（各 256 KiB）并在空闲释放后扩容至 512 KiB；accept 队列满拒绝新连接并恢复 |
-| [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 5 | 是 | 10/50/100/200/270/300/400/500/540/600/700ms RTT 延迟代理下的 3×1KB 回显与 128 KiB 传输延迟/完整性/重传检查；PMTU 预热后合并不超 MTU；200ms RTT 尾部丢包 Tail Loss Probe 恢复；10–700ms RTT 下 256 KiB 流控窗口更新传输 |
+| [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 7 | 是 | 10/50/100/200/300ms 回显、128 KiB 单向传输、256 KiB 流控窗口更新、PMTU 预热合并、200ms 尾包恢复、4 MiB 公网 MTU、50ms 单连接 16 MiB 弹性窗口 |
+| [`tests/blackbox_elastic_budget_test.rs`](../tests/blackbox_elastic_budget_test.rs) | 10 | 是 | 单连接封顶、多连接重平衡、收发窗口快扩慢缩、显式上限、慢读与高 RTT |
 | [`tests/blackbox_dualstack_test.rs`](../tests/blackbox_dualstack_test.rs) | 14 | 是 | Issue #7：IPv4+IPv6 双栈同端口/通配/显式端口/反向入参、跨 socket 共享限额与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、非法监听地址与冲突回滚、IPv4-mapped 规范化与 `AddrNotAvailable`、跨族 ping-pong 迁移 ingress socket、同 CID 双 socket 及 16 原始 socket 并发只 accept 一次、并发 close/循环重绑/Drop 释放 |
 | [`tests/blackbox_brutal_test.rs`](../tests/blackbox_brutal_test.rs) | 6 | 是 | 近期可靠性暴力场景：PMTU 探测全丢回退与普通帧不超 chunk_size；`max_inflight_bytes=1/256`；`rto=250ms` 初始 PTO；100ms RTT 连续 3 轮 Tail Loss Probe；延迟 ACK 旧 PN 回收与 RTT 采样；接收窗口内乱序可重组、超窗丢弃不回 ACK、读后 `MaxStreamData` 更新并恢复 |
 | [`tests/blackbox_budget_brutal_test.rs`](../tests/blackbox_budget_brutal_test.rs) | 5 | 是 | Issue #19 动态预算暴力场景：4 连接共享发送池逐连接释放份额重平衡；单连接 4 流共享发送池逐流释放份额重平衡；64 KiB 发送预算阻塞写入后关闭连接唤醒返回 `BrokenPipe`；未知 CID 纯 ACK 不创建路由/连接槽，`Ack+Stream` 与纯 Stream 正常建连；两连接共享发送池中 abort/drop 连接释放份额后另一连接扩容并完成数据传输 |
-| [`tests/blackbox_lifecycle_test.rs`](../tests/blackbox_lifecycle_test.rs) | 13 | 是 | endpoint close/drop 终止活跃连接并释放端口；致命接收错误终止全部路由（`idle_timeout=None`）；connection drop 后流 EOF/写错误与同 CID 复用；stream finish 幂等、零长度读写与写后报错；空闲 flush 与关闭唤醒；`migrate_socket` 直调；迁移失败保持连接可用与关闭后迁移报错；endpoint close/Connection drop/Endpoint drop 唤醒预算阻塞写；stats 初值与关闭状态；全部协议帧变体往返 |
+| [`tests/blackbox_lifecycle_test.rs`](../tests/blackbox_lifecycle_test.rs) | 14 | 是 | endpoint close/drop 终止活跃连接并释放端口；致命接收错误终止全部路由；connection drop 后流 EOF/写错误与同 CID 复用；stream finish 幂等、零长度读写与写后报错；空闲 flush 与关闭唤醒；`migrate_socket` 直调；迁移失败恢复；预算阻塞写唤醒；stats 初值、半关闭与回收、控制帧在途字节、PMTU 探测确认和迁移重置；全部协议帧变体往返 |
 | [`tests/blackbox_idle_timeout_test.rs`](../tests/blackbox_idle_timeout_test.rs) | 4 | 是 | 持续往返流量刷新空闲计时（200ms RTT 延迟代理）；畸形报文不刷新空闲计时；连接间空闲超时隔离；迁移后空闲超时关闭 |
 | [`tests/repro_stream_quota_leak.rs`](../tests/repro_stream_quota_leak.rs) | 6 | 是 | 缺陷 #1 回归测试（双向 FIN 释放配额、双顺序与超限抑制静默 ACK） |
 | [`tests/repro_close_reason.rs`](../tests/repro_close_reason.rs) | 4 | 是 | 缺陷 #2 回归测试（0/9195 送达；9196/65535/65536/70000 返回 `InvalidInput`） |
 | [`tests/repro_ingress_socket_hijack.rs`](../tests/repro_ingress_socket_hijack.rs) | 1 | 是 | 缺陷 #11 回归：跨地址族非法报文不得劫持 ingress socket，后续合法回包正常送达 |
 | [`tests/repro_recv_error_termination.rs`](../tests/repro_recv_error_termination.rs) | 2 | 是 | 缺陷 #23 回归：服务端 endpoint drop 后周期写入连接在 `idle_timeout` 内关闭并通知读端；静默对端下重传不刷新 `last_activity`，`idle_timeout` 仍触发关闭 |
 | [`tests/repro_connection_drop_wakes_blocked_writer.rs`](../tests/repro_connection_drop_wakes_blocked_writer.rs) | 3 | 是 | 缺陷 #25 回归：drop 全部 `Connection` 唤醒发送预算阻塞写入；部分 clone drop 保持阻塞直到最后一个句柄释放；多流共享预算同时唤醒 |
+| [`tests/e2e_test.rs`](../tests/e2e_test.rs) / [`tests/repro_wan_high_rtt.rs`](../tests/repro_wan_high_rtt.rs) | 3 + 1 | 是 | 丢包与迁移、150ms WAN RTT 回归 |
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：66 单元 + 2 smoke + 10 functional + 12 boundary + 6 concurrency + 12 flow-control + 5 RTT + 14 dualstack + 6 brutal + 5 budget_brutal + 13 lifecycle + 4 idle_timeout + 3 e2e + 1 既有 150ms RTT 回归 + 6 #1 回归 + 4 #2 回归 + 1 #11 回归 + 2 #23 回归 + 3 #25 回归 + 3 doctest = 178 通过
+# 默认套件（包含 doctest）
 cargo test --workspace --all-features
 
-# 新增黑盒测试
+# 单独验证六项遥测指标
+cargo test --test blackbox_lifecycle_test --test blackbox_concurrency_test \
+  --test blackbox_flow_control_test --test blackbox_brutal_test -- \
+  lifecycle_stats_ lifecycle_flush_ concurrency_max_connections_ flow_control_accept_backlog_ brutal_pmtu_
+
+# Linux 弹性预算失败复核（可追加 --test-threads=1 对照串行执行）
+cargo test --test blackbox_elastic_budget_test -- elastic_multi_stream_ elastic_burst_new_connections_ --nocapture
+
+# 各黑盒套件
 cargo test --test smoke_test
 cargo test --test blackbox_functional_test
 cargo test --test blackbox_boundary_test
 cargo test --test blackbox_concurrency_test
 cargo test --test blackbox_flow_control_test -- --nocapture
 cargo test --test blackbox_rtt_test -- --nocapture
+cargo test --test blackbox_elastic_budget_test
 cargo test --test blackbox_dualstack_test
 cargo test --test blackbox_brutal_test -- --nocapture --test-threads=1
 cargo test --test blackbox_budget_brutal_test -- --nocapture --test-threads=1
@@ -89,7 +110,8 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 正常功能 | 10/10 | 无 | PASS |
 | 异常及边界 | 12/12 | 无 | PASS |
 | 业务流程 | 双向半关闭、服务端发起流、close 通知、idle_timeout、迁移 + 统计 | — | PASS |
-| 生命周期与迁移 | 13/13（endpoint close/drop、connection drop、CID 复用、stream 契约、flush、migrate_socket、失败恢复、endpoint close/connection drop/endpoint drop 阻塞写唤醒、stats、协议帧） | — | PASS |
+| 生命周期与迁移 | 14/14（endpoint close/drop、connection drop、CID 复用、stream 契约、flush、migrate_socket、失败恢复、阻塞写唤醒、stats、PMTU 与协议帧） | — | PASS |
+| RTT / 动态弹性预算 | macOS 7/7、10/10 | Linux 单连接、多流窗口和突发连接失败见第 1 节 | macOS PASS；Linux 结果不稳定 |
 | 空闲超时语义 | 4/4（持续流量刷新、畸形报文不刷新、连接隔离、迁移后超时） | — | PASS |
 | 并发及稳定性 | 6/6（另有双栈并发与多源同 CID 竞争 14/14） | 长时间稳定性（>100s） | PASS |
 | 双栈监听与跨族路由 | 14/14 | 同族多监听地址（设计不支持） | PASS |
@@ -111,20 +133,21 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 流数据传输与流控 | `max_chunk_size` 1/64/1337/9181 + `initial_cwnd=1`、1 MiB 大包、读写 EOF 边界、backpressure；服务端不读时内存有界、丢弃流释放额度、多流独立阻塞、连接级总窗口、发送缓冲预算、单流与多流动态升降级、全局发送/接收池多连接共享与空闲唤醒、发送份额下调不丢数据、配置校验、accept 队列上限、多连接/多流共享池份额重平衡、阻塞写入关闭/endpoint close/Connection drop/Endpoint drop 唤醒、未知 CID 纯 ACK 过滤、Drop 释放共享份额（#14/#15/#19/#25） | 真实跨主机慢消费者 | PASS |
 | 多路复用 | 4 客户端 × 4 流 × 16 KiB 完整性、无队头阻塞、5% 丢包 3 流完整性 | — | PASS |
 | 丢包与可靠性 | 5% 丢包完整性；30%/50%/70% 丢包与接收窗口溢出重传（既有 e2e）；PMTU 探测包全丢回退、`max_inflight_bytes=1/256`、`rto=250ms` 初始 PTO、连续 3 轮 TLP、延迟 ACK 旧 PN 回收、超窗丢弃不回 ACK 与读后窗口更新恢复 | 真实跨网络丢包/乱序 | PASS |
+| 无锁遥测 | 单向 FIN 保留流、双向结束回收、可靠控制帧占用在途字节、最小 RTT 采样、PMTU 探测全丢保持 1337、探测确认及迁移 `1200 → 4096 → 1200`；连接或队列满时拒绝计数增长、恢复后准入数增长，主动连接不计入 | 字段不保证跨指标同时采样 | PASS |
 | 连接迁移与统计 | `stats()` 初值与关闭状态、`migrate()` 后数据连续、`peer_addr`/`migrations` 更新；e2e 迁移（既有）；`migrate_socket` 直接调用；迁移失败保持连接可用；关闭后迁移返回 `BrokenPipe`；跨族 v4↔v6 多次迁移与回包源地址验证；非法跨族报文不改变 `peer_addr`/ingress（#11 已修复） | — | PASS |
 | 协议编解码 | `Frame`/`Packet` 极端字段 roundtrip、全部帧变体 roundtrip、截断/超长帧拒绝、2000 + 500 次确定性 fuzz | 覆盖率引导 fuzz | PASS |
 | 乱序重组 | `StreamRecvBuffer` 重叠插入模型 fuzz（2000 轮）、EOF 边界；真实 UDP 窗口内乱序重组、超窗丢弃不 ACK、读后窗口更新与恢复 | — | PASS |
 | 并发竞争 | 同 stream id 竞争、并发 flush、connect/close 循环、多客户端多流、双栈 8 任务并发 close | 超大规模并发 | PASS |
 | 限时压力 | 7 阶段 64B 回显阶梯压测（并发 1 → 4 → 16 → 64 → 128 → 1，历史实测） | 多连接、跨主机、长时间稳定 | PASS |
-| 高 RTT 延迟与吞吐 | 10/50/100/200/270/300/400/500/540/600/700ms RTT（单向延迟 RTT/2）下的 3×1KB 回显与 128 KiB 单向传输延迟上限、完整性、重传检查；PMTU 合并回归、Tail Loss Probe 回归、连续 TLP 与配置 RTO 验证；10–700ms 下 256 KiB 流控窗口更新传输延迟上限与完整性 | 真实公网路径与真实网络丢包/乱序（默认 `rto = 70ms` 下高 RTT 初始重传为预期取舍，见 issue #8） | PASS |
+| 高 RTT 延迟与吞吐 | 10/50/100/200/300ms RTT（单向延迟 RTT/2）下的回显、128 KiB 单向传输和 256 KiB 流控窗口更新；PMTU 合并、TLP 与配置 RTO、4 MiB 公网 MTU 和 16 MiB 弹性窗口 | 真实公网路径与真实网络丢包/乱序；Linux 复测见第 1 节 | 默认套件 PASS |
 
 ### 3.3 尚未覆盖的场景
 
-- 跨主机/公网路径、真实网络丢包/乱序、路径 MTU 变化与 DPLPMTUD 真实探测（已通过本地延迟代理覆盖 10–700ms RTT，但不等同于真实公网）。
-- 非 macOS 平台（Linux/Windows）；同族多监听地址（设计不支持）。
+- 跨主机/公网路径、真实网络丢包/乱序、路径 MTU 变化与 DPLPMTUD 真实探测（本地延迟代理覆盖 10–300ms RTT）。
+- Windows；同族多监听地址（设计不支持）。
 - 超过 100s 的长时间稳定性、超过 128 并发流/单连接的规模压力。
 - 缺陷 #11 已修复并纳入默认回归套件，未覆盖真实网络下的跨族异常报文组合。
-- 缺陷 #23 已修复并纳入默认回归套件，仅在 macOS 本地回环验证 `ECONNREFUSED` 接收错误，未覆盖 Linux/Windows 的 UDP 错误上报差异与真实公网路径。
+- 缺陷 #23 的回归测试已在 macOS 和 Linux 本地回环通过，未覆盖 Windows 的 UDP 错误上报差异与真实公网路径。
 - 缺陷 #25（drop `Connection` 后预算阻塞写未唤醒）已修复并纳入默认回归套件，仅在本地回环验证。
 - 覆盖率引导的模糊测试（仅确定性随机用例）。
 
@@ -201,7 +224,7 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - 负载：1 条连接、128 条常驻回显流；每次 64B 确定性负载的 `write_all` → `read_exact` → 逐字节比较。
 - 阶段：预热 10s（并发 1）→ 基准 20s（并发 1）→ 阶梯 4×15s（并发 4/16/64/128）→ 恢复 10s（并发 1），合计 100s；外层 `tokio::time::timeout(120s)` 硬超时。
 - 指标：ops/s、双向 payload MiB/s、延迟样本（每 16 次采样一次，微秒）、成功率、进程 RSS（`ps -o rss=`）、进程 CPU 时间（`ps -o time=`）。
-- 实测耗时：**单轮 100.12s**（阶段合计 100.01s）；累计执行 1 轮 100.12s（预算 ≤10 分钟）。本次仅新增测试与文档，未修改生产代码，未重跑限时阶梯压测，以下为既有实测记录。
+- 历史实测耗时：**单轮 100.12s**（阶段合计 100.01s）；累计执行 1 轮 100.12s（预算 ≤10 分钟）。以下数据沿用 `v0.3.2026122406` 报告，遥测改动未重跑限时阶梯压测。
 
 ### 5.2 实测结果
 
@@ -230,8 +253,6 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 
 ## 6. 审查限制与待验证
 
-- 所有测试只在 macOS 27.2.1（arm64）本地回环执行，未在 Linux/Windows 或真实网络验证。
-- 压测为 dev profile（opt-level 1）单轮观测，不能代表 release 构建或生产网络性能。
-- 未覆盖长时间稳定性（>100s）、大规模连接/流、非 macOS 平台、同族多监听地址（设计不支持）与真实 MTU 探测路径。
-- 带 RTT 黑盒测试通过本地 UDP 延迟代理注入 10–700ms RTT（单向延迟 `RTT / 2`），不等同于真实公网链路；默认 `rto = 70ms` 采用流量换恢复速度的性能优先取向，高 RTT 档出现初始重传属预期（见 [issue #8](https://github.com/cherish-ltt/spate/issues/8)）。
+- 第 5 节的压测为 macOS 本地回环 dev profile（opt-level 1）单轮历史观测，不能代表遥测版、release 构建或生产网络性能。其他覆盖限制见第 3.3 节。
+- 带 RTT 黑盒测试通过本地 UDP 延迟代理注入 10–300ms RTT（单向延迟 `RTT / 2`），不等同于真实公网链路；默认 `rto = 70ms` 采用流量换恢复速度的性能优先取向，高 RTT 档出现初始重传属预期（见 [issue #8](https://github.com/cherish-ltt/spate/issues/8)）。
 - 已报告的缺陷 #1、#2、#11、#23 与 #25 均已修复，对应回归测试已移除 `#[ignore]` 并纳入默认测试套件。

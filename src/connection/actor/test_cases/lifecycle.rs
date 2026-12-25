@@ -252,6 +252,45 @@ async fn actor_incoming_packets_migration_streams_and_close() {
 }
 
 #[tokio::test]
+async fn keep_alive_reuses_credit_samples_rtt_and_rechecks_activity() {
+    let interval = Duration::from_secs(2);
+    let mut h = make_actor(EndpointConfig {
+        keep_alive_interval: Some(interval),
+        ..EndpointConfig::default()
+    })
+    .await;
+    let actor = &mut h.actor;
+    actor.conn_bytes_read = 1234;
+    let advertised = actor.pop_pending_control_frame().unwrap();
+    let start = actor.last_activity;
+    let due = start + interval;
+    assert_eq!(actor.keep_alive_deadline(), Some(due));
+    assert!(!actor.handle_loss_timer(due).await);
+    let probe = recv_packet(&h.peer).await;
+    assert_eq!(probe.frames, [advertised]);
+    assert_eq!(probe.encoded_len(), 25);
+    assert_eq!(actor.last_activity, start);
+    assert_eq!(actor.keep_alive_deadline(), None, "在途报文交由丢包恢复，不叠加探测");
+
+    let rtt = Duration::from_millis(20);
+    let pn = probe.header.pn;
+    let ack = Packet {
+        header: PacketHeader { cid: actor.cid, pn: 1 },
+        frames: vec![Frame::Ack { largest_acked: pn, acked_pns: vec![pn] }],
+    };
+    let peer = actor.peer_addr;
+    feed_datagram(actor, peer, encode_pkt(&ack), &mut Vec::new(), due + rtt).await;
+    assert_eq!(actor.reliability.srtt(), Some(rtt));
+    assert_eq!(actor.keep_alive_deadline(), Some(due + rtt + interval));
+
+    // 旧定时器提前唤醒时，近期 ACK 应推迟探测；两种时限均过期时优先回收。
+    assert!(!actor.handle_loss_timer(due + interval).await);
+    assert!(actor.handle_loss_timer(due + rtt + actor.config.idle_timeout.unwrap()).await);
+    assert_eq!(actor.metrics.snapshot().packets_sent, 1);
+    assert_eq!(actor.metrics.close_reason.get(), Some(&CloseInfo::IdleTimeout));
+}
+
+#[tokio::test]
 async fn actor_run_loop_pto_ack_timer_and_pending_drain() {
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer_addr = peer.local_addr().unwrap();

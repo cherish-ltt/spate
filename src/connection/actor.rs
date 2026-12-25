@@ -25,6 +25,7 @@ use crate::budget::{
     INITIAL_PEER_STREAM_WINDOW, RECV_CONN_FLOOR, SEND_CONN_FLOOR,
 };
 use crate::endpoint::{BatchPool, EndpointConfig, PktBatch, recv_datagram_into_slab};
+use crate::protocol::Frame;
 use crate::stream::{
     ConnFlowShared, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd, stream_send_limit,
 };
@@ -352,8 +353,16 @@ impl ConnectionActor {
         self.pacer.next_ready_at(now, self.reliability.srtt(), self.reliability.cwnd_bytes())
     }
 
-    async fn handle_loss_timer(&mut self) -> bool {
-        let now = Instant::now();
+    fn keep_alive_deadline(&self) -> Option<Instant> {
+        let interval = self.config.keep_alive_interval?;
+        // 在途可靠帧本就会触发 ACK 和 PTO，静默对端也只保留一轮保活探测。
+        if self.reliability.inflight_len() != 0 {
+            return None;
+        }
+        self.last_activity.checked_add(interval)
+    }
+
+    async fn handle_loss_timer(&mut self, now: Instant) -> bool {
         if let Some(deadline) = self.flow_probe_at
             && now >= deadline
         {
@@ -382,6 +391,10 @@ impl ConnectionActor {
             };
             self.send_retransmissions_batch(pkts, now).await;
             self.sync_reliability_metrics();
+        } else if self.keep_alive_deadline().is_some_and(|deadline| now >= deadline) {
+            // 复用已通告的上限，不增加流控信用。仅收到回包才为本次探测续期。
+            self.emit_single_frame(Frame::MaxData { max_offset: self.sent_max_data }, now, false)
+                .await;
         }
         false
     }
@@ -486,7 +499,8 @@ impl ConnectionActor {
                 .into_iter()
                 .chain(pto_deadline)
                 .chain(tlp_deadline)
-                .chain(self.config.idle_timeout.map(|t| self.last_activity + t))
+                .chain(self.config.idle_timeout.and_then(|t| self.last_activity.checked_add(t)))
+                .chain(self.keep_alive_deadline())
                 .chain(self.flow_probe_at)
                 .chain(self.send_idle_at)
                 .chain(self.recv_idle_at)
@@ -546,7 +560,7 @@ impl ConnectionActor {
                 }
                 _ = &mut loss_timer, if armed_loss_deadline.is_some() => {
                     armed_loss_deadline = None;
-                    if self.handle_loss_timer().await { break; }
+                    if self.handle_loss_timer(Instant::now()).await { break; }
                 }
                 Some(write_cmd) = self.write_rx.recv() => {
                     self.drain_write_cmds(Some(write_cmd));

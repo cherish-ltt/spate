@@ -171,7 +171,11 @@ pub struct EndpointConfig {
     ///
     /// When full, first packets of new connections are dropped without creating a route or actor.
     pub max_accept_backlog: usize,
+    /// 连接空闲时限（默认 30 秒），`None` 关闭本端的空闲回收。
     pub idle_timeout: Option<Duration>,
+    /// 可选的空闲保活间隔（默认 `None`）。须为正值且短于已配置的 `idle_timeout`。
+    /// 仅在无可靠报文在途时重发当前 `MaxData` 通告；探测本身不延长本端空闲时限。
+    pub keep_alive_interval: Option<Duration>,
     pub log_migrations: bool,
     pub outbound_filter: Option<OutboundFilter>,
 }
@@ -205,6 +209,7 @@ impl Default for EndpointConfig {
             max_send_buffer_bytes: None,
             max_accept_backlog: 1_024,
             idle_timeout: Some(Duration::from_secs(30)),
+            keep_alive_interval: None,
             log_migrations: false,
             outbound_filter: None,
         }
@@ -234,6 +239,13 @@ impl EndpointConfig {
             || self.idle_timeout.is_some_and(|d| d.is_zero())
         {
             return Err(invalid_input("invalid endpoint configuration limit"));
+        }
+        if let Some(interval) = self.keep_alive_interval
+            && (interval.is_zero() || self.idle_timeout.is_some_and(|timeout| interval >= timeout))
+        {
+            return Err(invalid_input(
+                "keep_alive_interval must be positive and less than idle_timeout when set",
+            ));
         }
         if self.max_send_buffer_bytes.is_some_and(|v| v < SEND_CONN_FLOOR)
             || self.max_conn_recv_bytes.is_some_and(|v| v < RECV_CONN_FLOOR)

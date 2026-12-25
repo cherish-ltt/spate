@@ -1,0 +1,318 @@
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use bytes::Bytes;
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::budget::broken_pipe;
+use crate::endpoint::{BatchPool, PktBatch};
+use crate::protocol::MAX_CLOSE_REASON_LEN;
+use crate::stream::Stream;
+
+pub(super) fn validate_close_reason(reason: &[u8]) -> io::Result<()> {
+    (reason.len() <= MAX_CLOSE_REASON_LEN).then_some(()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("close reason too long: {} bytes (max {MAX_CLOSE_REASON_LEN})", reason.len()),
+        )
+    })
+}
+
+/// Snapshot of real-time connection telemetry counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectionStats {
+    pub packets_sent: u64,
+    pub packets_received: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub packets_retransmitted: u64,
+    pub migrations: u64,
+    pub srtt_us: u64,
+    pub cwnd_bytes: usize,
+    /// Bytes currently counted against the connection send buffer budget: accepted but not yet
+    /// contiguously acknowledged by the peer.
+    pub send_buffered_bytes: usize,
+    /// Unread bytes currently buffered inside Spate for this connection.
+    ///
+    /// This counts payload bytes not yet read from [`Stream`] handles; it does not include
+    /// downstream application queues and does not count buffered message chunks.
+    pub recv_buffered_bytes: usize,
+}
+
+#[derive(Default)]
+pub(super) struct ConnectionMetrics {
+    pub(super) pkts_sent: AtomicU64,
+    pub(super) pkts_recv: AtomicU64,
+    pub(super) bytes_sent: AtomicU64,
+    pub(super) bytes_recv: AtomicU64,
+    pub(super) retx: AtomicU64,
+    pub(super) migrations: AtomicU64,
+    pub(super) srtt_us: AtomicU64,
+    pub(super) cwnd_bytes: AtomicUsize,
+    pub(super) closed: AtomicBool,
+    pub(super) send_buffered: AtomicUsize,
+    pub(super) recv_buffered: AtomicUsize,
+}
+
+impl ConnectionMetrics {
+    pub(super) fn snapshot(&self) -> ConnectionStats {
+        let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        ConnectionStats {
+            packets_sent: l(&self.pkts_sent),
+            packets_received: l(&self.pkts_recv),
+            bytes_sent: l(&self.bytes_sent),
+            bytes_received: l(&self.bytes_recv),
+            packets_retransmitted: l(&self.retx),
+            migrations: l(&self.migrations),
+            srtt_us: l(&self.srtt_us),
+            cwnd_bytes: self.cwnd_bytes.load(Ordering::Relaxed),
+            send_buffered_bytes: self.send_buffered.load(Ordering::Relaxed),
+            recv_buffered_bytes: self.recv_buffered.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub(super) enum ConnCmd {
+    OpenStream { stream_id: u64, reply: oneshot::Sender<io::Result<Stream>> },
+    MigrateSocket { new_socket: Arc<UdpSocket>, reply: oneshot::Sender<io::Result<()>> },
+    Flush { reply: oneshot::Sender<io::Result<()>> },
+    Close { error_code: u16, reason: Bytes, reply: oneshot::Sender<io::Result<()>> },
+}
+
+pub(super) struct ConnectionInner {
+    pub(super) cid: u64,
+    pub(super) peer_addr_rx: watch::Receiver<SocketAddr>,
+    pub(super) cmd_tx: mpsc::Sender<ConnCmd>,
+    pub(super) accept_stream_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Stream>>,
+    pub(super) metrics: Arc<ConnectionMetrics>,
+    pub(super) actor_handle: JoinHandle<()>,
+}
+
+impl Drop for ConnectionInner {
+    fn drop(&mut self) {
+        self.actor_handle.abort();
+    }
+}
+
+/// A logical QUIC-like connection identified by its `CID`, supporting stream multiplexing and migration.
+#[derive(Clone)]
+pub struct Connection {
+    pub(super) inner: Arc<ConnectionInner>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection").field("cid", &self.inner.cid).finish_non_exhaustive()
+    }
+}
+
+impl Connection {
+    /// Returns this connection's unique identifier (`CID`).
+    pub fn cid(&self) -> u64 {
+        self.inner.cid
+    }
+
+    /// Returns the most recently observed remote socket address for this connection.
+    pub fn peer_addr(&self) -> SocketAddr {
+        *self.inner.peer_addr_rx.borrow()
+    }
+
+    async fn request<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<io::Result<T>>) -> ConnCmd,
+    ) -> io::Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.inner.cmd_tx.send(build(tx)).await.map_err(|_| broken_pipe("connection closed"))?;
+        rx.await.map_err(|_| broken_pipe("connection actor stopped"))?
+    }
+
+    /// Opens a new bidirectional stream with the given `stream_id`.
+    ///
+    /// Reads are a raw byte stream without application message boundaries; see [`Stream`] for
+    /// framing, backpressure, and downstream queue caveats.
+    pub async fn open_stream(&self, stream_id: u64) -> io::Result<Stream> {
+        self.request(|reply| ConnCmd::OpenStream { stream_id, reply }).await
+    }
+
+    /// Accepts the next incoming peer-initiated stream, or returns `None` when the connection closes.
+    ///
+    /// Reads are a raw byte stream without application message boundaries; see [`Stream`] for
+    /// framing, backpressure, and downstream queue caveats.
+    pub async fn accept_stream(&self) -> Option<Stream> {
+        self.inner.accept_stream_rx.lock().await.recv().await
+    }
+
+    /// Switches the client's local UDP socket to `new_socket` while keeping the same `CID`.
+    pub async fn migrate_socket(&self, new_socket: UdpSocket) -> io::Result<()> {
+        self.request(|reply| ConnCmd::MigrateSocket { new_socket: Arc::new(new_socket), reply })
+            .await
+    }
+
+    /// Binds a new local UDP socket at `bind_addr` and migrates this connection to it.
+    pub async fn migrate(&self, bind_addr: SocketAddr) -> io::Result<SocketAddr> {
+        let new_socket = UdpSocket::bind(bind_addr).await?;
+        let new_local_addr = new_socket.local_addr()?;
+        self.migrate_socket(new_socket).await?;
+        Ok(new_local_addr)
+    }
+
+    /// Waits until all queued outbound stream data and finishes have been acknowledged by the peer.
+    ///
+    /// This waits for peer acknowledgement, not just for handing data to the local UDP socket.
+    /// Applications sending multiple messages should write them all first and call `flush` once.
+    pub async fn flush(&self) -> io::Result<()> {
+        self.request(|reply| ConnCmd::Flush { reply }).await
+    }
+
+    /// Returns a lock-free snapshot of real-time connection metrics.
+    pub fn stats(&self) -> ConnectionStats {
+        self.inner.metrics.snapshot()
+    }
+
+    /// Returns `true` if the connection has been closed locally, by the peer, or due to idle timeout.
+    pub fn is_closed(&self) -> bool {
+        self.inner.metrics.closed.load(Ordering::Acquire) || self.inner.actor_handle.is_finished()
+    }
+
+    /// Gracefully closes the connection by sending a `ConnectionClose` frame to the peer.
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if `reason` exceeds [`MAX_CLOSE_REASON_LEN`] bytes
+    /// (`9195` bytes), leaving the connection open. Calling `close` on an already-closed
+    /// connection is idempotent and returns `Ok(())`.
+    pub async fn close(&self, error_code: u16, reason: impl Into<Bytes>) -> io::Result<()> {
+        let reason = reason.into();
+        validate_close_reason(&reason)?;
+        let (reply, rx) = oneshot::channel();
+        if self.inner.cmd_tx.send(ConnCmd::Close { error_code, reason, reply }).await.is_ok()
+            && let Ok(res) = rx.await
+        {
+            return res;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct ConnectionIngress {
+    pub(crate) socket: Arc<UdpSocket>,
+    pub(crate) listen_sockets: [Option<Arc<UdpSocket>>; 2],
+    pub(crate) cur_socket_idx: u8,
+    pub(crate) pkt_rx: mpsc::Receiver<PktBatch>,
+    pub(crate) batch_pool: BatchPool,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::endpoint::EndpointConfig;
+
+    #[tokio::test]
+    async fn connection_close_notifies_peer_and_stats_track_traffic() {
+        use crate::endpoint::Endpoint;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = Endpoint::bind("127.0.0.1:0").await.unwrap();
+
+        let conn = client.connect(server_addr, 9001).await.unwrap();
+        let mut s = conn.open_stream(1).await.unwrap();
+        s.write_all(b"hello stats").await.unwrap();
+        conn.flush().await.unwrap();
+
+        let srv_conn = server.accept().await.unwrap();
+        let mut srv_s = srv_conn.accept_stream().await.unwrap();
+        let mut buf = [0u8; 11];
+        srv_s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello stats");
+
+        let client_stats = conn.stats();
+        let server_stats = srv_conn.stats();
+        assert!(client_stats.packets_sent >= 1);
+        assert!(client_stats.bytes_sent >= 11);
+        assert!(server_stats.packets_received >= 1);
+        assert!(server_stats.bytes_received >= 11);
+        assert!(client_stats.cwnd_bytes > 0);
+        assert!(!conn.is_closed());
+        assert!(!srv_conn.is_closed());
+
+        conn.close(0, Bytes::from_static(b"done")).await.unwrap();
+        assert!(conn.is_closed());
+
+        // Peer receives ConnectionClose and closes its stream/actor
+        let mut eof = [0u8; 4];
+        assert_eq!(srv_s.read(&mut eof).await.unwrap(), 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(srv_conn.is_closed());
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_and_max_concurrent_streams_enforced() {
+        use crate::endpoint::Endpoint;
+
+        let server = Endpoint::bind_with_config(
+            "127.0.0.1:0",
+            EndpointConfig {
+                idle_timeout: Some(Duration::from_millis(60)),
+                max_concurrent_streams: 2,
+                ..EndpointConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = Endpoint::bind_with_config(
+            "127.0.0.1:0",
+            EndpointConfig {
+                idle_timeout: Some(Duration::from_millis(60)),
+                max_concurrent_streams: 2,
+                ..EndpointConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let conn = client.connect(server_addr, 9002).await.unwrap();
+        let _s1 = conn.open_stream(1).await.unwrap();
+        let _s2 = conn.open_stream(2).await.unwrap();
+        assert!(conn.open_stream(3).await.is_err());
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(conn.is_closed());
+    }
+
+    #[tokio::test]
+    async fn connection_closed_and_migrate_error_paths() {
+        use crate::endpoint::Endpoint;
+
+        let server = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        let conn = client.connect(server_addr, 123).await.unwrap();
+        conn.close(0, Bytes::new()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(conn.is_closed());
+        assert_eq!(conn.open_stream(1).await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(conn.flush().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(conn.accept_stream().await.is_none());
+        conn.close(0, Bytes::new()).await.unwrap();
+
+        let dup = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dup_addr = dup.local_addr().unwrap();
+        assert_eq!(conn.migrate(dup_addr).await.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        let tmp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let free_addr = tmp.local_addr().unwrap();
+        drop(tmp);
+        assert_eq!(conn.migrate(free_addr).await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+
+        let stats = conn.stats();
+        let copy = stats;
+        assert_eq!(copy, stats.clone());
+        assert!(!format!("{stats:?}").is_empty());
+    }
+}

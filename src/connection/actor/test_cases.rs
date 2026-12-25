@@ -52,6 +52,7 @@ async fn make_actor(config: EndpointConfig) -> ActorHarness {
         cur_socket_idx: 0,
         socket,
         pkt_rx,
+        recv_error: Arc::default(),
         batch_pool: new_batch_pool(),
     };
     let (actor, peer_addr_rx, cmd_tx, accept_rx, _) =
@@ -96,9 +97,11 @@ async fn feed_datagram(
         connected: actor.is_connected,
         datagram,
     };
-    let (ooo, closed, saw_ack, valid) = actor.handle_incoming_datagram(inbound, eof_streams, now);
-    if saw_ack && !closed {
+    let mut peer_close = None;
+    let (ooo, saw_ack, valid) =
+        actor.handle_incoming_datagram(inbound, eof_streams, &mut peer_close, now);
+    if saw_ack && peer_close.is_none() {
         actor.finish_batch_acks(now).await;
     }
-    (ooo, closed, valid)
+    (ooo, peer_close.is_some(), valid)
 }

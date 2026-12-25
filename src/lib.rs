@@ -211,7 +211,7 @@ pub mod protocol;
 pub mod stream;
 mod udp_batch;
 
-pub use connection::{Connection, ConnectionStats};
+pub use connection::{CloseInfo, Connection, ConnectionStats};
 pub use endpoint::{Endpoint, EndpointConfig, EndpointStats, OutboundFilter};
 pub use protocol::{Frame, Packet, PacketHeader, ProtocolError};
 pub use stream::Stream;

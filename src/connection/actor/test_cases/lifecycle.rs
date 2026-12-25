@@ -49,7 +49,7 @@ async fn actor_commands_streams_flush_and_close() {
         .await;
     assert!(!over_limit);
     assert_eq!(rx.await.unwrap().unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    assert!(!h.actor.metrics.closed.load(Ordering::Acquire));
+    assert!(h.actor.metrics.close_reason.get().is_none());
 
     let pn2 = h.actor.reliability.alloc_pn();
     h.actor.reliability.on_packet_sent(
@@ -59,7 +59,7 @@ async fn actor_commands_streams_flush_and_close() {
     );
     let (tx, rx) = oneshot::channel();
     h.actor.handle_cmd(ConnCmd::Flush { reply: tx }).await;
-    h.actor.terminate_actor();
+    h.actor.terminate_actor(CloseInfo::EndpointClosed);
     assert_eq!(rx.await.unwrap().unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
 
     let (tx, rx) = oneshot::channel();
@@ -69,7 +69,7 @@ async fn actor_commands_streams_flush_and_close() {
         .await;
     assert!(closed);
     rx.await.unwrap().unwrap();
-    assert!(h.actor.metrics.closed.load(Ordering::Acquire));
+    assert_eq!(h.actor.metrics.close_reason.get(), Some(&CloseInfo::EndpointClosed));
     let pkt = recv_packet(&h.peer).await;
     assert!(matches!(pkt.frames.as_slice(), [Frame::ConnectionClose { error_code: 3, .. }]));
 
@@ -276,6 +276,7 @@ async fn actor_run_loop_pto_ack_timer_and_pending_drain() {
             listen_sockets: [Some(socket), None],
             cur_socket_idx: 0,
             pkt_rx,
+            recv_error: Arc::default(),
             batch_pool: new_batch_pool(),
         },
         config.clone(),
@@ -389,5 +390,5 @@ async fn actor_drop_closes_budgets_and_wakes_blocked_writer() {
     assert!(conn_flow.conn_budget.is_closed());
     assert!(stream_shared.budget.is_closed());
     assert!(stream_shared.stopped.load(Ordering::Acquire));
-    assert!(metrics.closed.load(Ordering::Acquire));
+    assert_eq!(metrics.close_reason.get(), Some(&CloseInfo::ActorStopped));
 }

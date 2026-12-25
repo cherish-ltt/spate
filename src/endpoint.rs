@@ -2,7 +2,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -480,6 +480,7 @@ struct DemuxRouter {
     accept_tx: mpsc::Sender<Connection>,
     config: EndpointConfig,
     routes: FxHashMap<u64, mpsc::Sender<PktBatch>>,
+    recv_error: Arc<OnceLock<io::ErrorKind>>,
     pending: Option<(u64, mpsc::Sender<PktBatch>, PktBatch)>,
     batch_pool: BatchPool,
     metrics: Arc<EndpointMetrics>,
@@ -501,6 +502,7 @@ impl DemuxRouter {
             accept_tx,
             config,
             routes: FxHashMap::default(),
+            recv_error: Arc::default(),
             pending: None,
             batch_pool: new_batch_pool(),
             metrics,
@@ -559,6 +561,7 @@ impl DemuxRouter {
             listen_sockets: self.listen_pair(),
             cur_socket_idx: socket_idx as u8,
             pkt_rx,
+            recv_error: self.recv_error.clone(),
             batch_pool: self.batch_pool.clone(),
         };
         let conn = spawn_connection(
@@ -736,31 +739,27 @@ async fn run_demux(
     mut cmd_rx: mpsc::Receiver<DemuxCmd>,
     metrics: Arc<EndpointMetrics>,
 ) {
-    let mut shutdown_reply = None;
     let [s0, s1] = router.listen_pair();
     let (mut rx0, mut rx1) = (RxSlab::new(), RxSlab::new());
 
-    loop {
+    let outcome = loop {
         let [c0, c1] = router.connected_peers;
         tokio::select! {
             res0 = recv_slot(s0.as_ref(), &mut rx0.slab, c0), if s0.is_some() => {
-                let Ok(src) = res0 else { break; };
+                let src = match res0 { Ok(src) => src, Err(e) => break Err(e.kind()) };
                 if let Some(sock) = s0.as_ref() {
                     router.drain_slot(0, sock, &mut rx0, src);
                 }
             }
             res1 = recv_slot(s1.as_ref(), &mut rx1.slab, c1), if s1.is_some() => {
-                let Ok(src) = res1 else { break; };
+                let src = match res1 { Ok(src) => src, Err(e) => break Err(e.kind()) };
                 if let Some(sock) = s1.as_ref() {
                     router.drain_slot(1, sock, &mut rx1, src);
                 }
             }
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
-                None => break,
-                Some(DemuxCmd::Shutdown { reply }) => {
-                    shutdown_reply = Some(reply);
-                    break;
-                }
+                None => break Ok(None),
+                Some(DemuxCmd::Shutdown { reply }) => break Ok(Some(reply)),
                 Some(DemuxCmd::RegisterClient { cid, peer_addr, reply }) => {
                     router.flush();
                     let res = router.register_client(cid, peer_addr).await;
@@ -768,10 +767,14 @@ async fn run_demux(
                 }
             }
         }
+    };
+    // 先记录致命接收错误，再释放所有路由；正常 close/drop 不写入错误。
+    if let Err(kind) = outcome {
+        let _ = router.recv_error.set(kind);
     }
     drop((s0, s1, router));
     metrics.active_connections.store(0, Ordering::Relaxed);
-    if let Some(reply) = shutdown_reply {
+    if let Ok(Some(reply)) = outcome {
         let _ = reply.send(());
     }
 }

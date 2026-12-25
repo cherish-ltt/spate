@@ -5,7 +5,7 @@ use std::time::Instant;
 use bytes::{Buf, Bytes};
 use socket2::SockAddr;
 
-use super::ConnectionActor;
+use super::{CloseInfo, ConnectionActor};
 use crate::budget::RECV_STREAM_FLOOR;
 use crate::connection::reliability::MAX_ACK_PNS_PER_FRAME;
 use crate::endpoint::{
@@ -24,28 +24,28 @@ impl ConnectionActor {
     ) -> bool {
         let mut eof_streams = std::mem::take(&mut self.eof_scratch);
         eof_streams.clear();
-        let (mut saw_ooo, mut saw_ack, mut peer_closed, mut pending, mut handled) =
-            (false, false, false, Some(batch), 0usize);
+        let (mut saw_ooo, mut saw_ack, mut pending, mut handled) =
+            (false, false, Some(batch), 0usize);
+        let mut peer_close = None;
         let (mut recv_pkts, mut recv_bytes) = (0u64, 0u64);
         let now = Instant::now();
         while handled < 128
             && let Some(mut batch) = pending.take().or_else(|| self.pkt_rx.try_recv().ok())
         {
             for inbound in batch.drain(..) {
-                let (ooo, closed, ack, valid) =
-                    self.handle_incoming_datagram(inbound, &mut eof_streams, now);
+                let (ooo, ack, valid) =
+                    self.handle_incoming_datagram(inbound, &mut eof_streams, &mut peer_close, now);
                 recv_pkts += u64::from(valid > 0);
                 recv_bytes += valid as u64;
                 saw_ooo |= ooo;
                 saw_ack |= ack;
                 handled += 1;
-                if closed {
-                    peer_closed = true;
+                if peer_close.is_some() {
                     break;
                 }
             }
             recycle_pkt_batch(&self.batch_pool, batch);
-            if peer_closed {
+            if peer_close.is_some() {
                 break;
             }
         }
@@ -53,20 +53,20 @@ impl ConnectionActor {
             self.metrics.pkts_recv.fetch_add(recv_pkts, Ordering::Relaxed);
             self.metrics.bytes_recv.fetch_add(recv_bytes, Ordering::Relaxed);
         }
-        if peer_closed {
-            self.terminate_actor();
-        } else {
-            if saw_ack {
-                self.finish_batch_acks(now).await;
-            }
-            if !eof_streams.is_empty()
-                || saw_ooo
-                || self.conn_ooo_bytes > 0
-                || self.reliability.pending_ack_count() >= self.config.ack_batch_threshold
-            {
-                self.flush_pending_acks(now).await;
-                *ack_timer_armed = false;
-            }
+        if let Some(info) = peer_close {
+            self.terminate_actor(info);
+            return true;
+        }
+        if saw_ack {
+            self.finish_batch_acks(now).await;
+        }
+        if !eof_streams.is_empty()
+            || saw_ooo
+            || self.conn_ooo_bytes > 0
+            || self.reliability.pending_ack_count() >= self.config.ack_batch_threshold
+        {
+            self.flush_pending_acks(now).await;
+            *ack_timer_armed = false;
         }
         for &sid in &eof_streams {
             self.retire_if_done(sid);
@@ -77,7 +77,7 @@ impl ConnectionActor {
         self.sync_flow_metrics();
         self.sync_reliability_metrics();
         self.maybe_notify_flush_waiters();
-        peer_closed
+        false
     }
 
     pub(super) fn collect_own_batch(&mut self, src_addr: SocketAddr) -> PktBatch {
@@ -151,8 +151,9 @@ impl ConnectionActor {
         &mut self,
         inbound: InboundDatagram,
         eof_streams: &mut Vec<u64>,
+        peer_close: &mut Option<CloseInfo>,
         now: Instant,
-    ) -> (bool, bool, bool, usize) {
+    ) -> (bool, bool, usize) {
         let InboundDatagram { src_addr, socket_idx, connected, datagram: mut buf } = inbound;
         let dg_len = buf.len();
         // Single-pass zero-rescan fast path for single-frame Stream datagrams (most bulk traffic).
@@ -172,16 +173,15 @@ impl ConnectionActor {
                     self.update_peer_route(socket_idx, connected, src_addr);
                 }
                 let saw_ooo = !dropped && self.reliability.on_ack_eliciting_received(pn);
-                return (saw_ooo, false, false, dg_len);
+                return (saw_ooo, false, dg_len);
             }
         }
         let Ok(ack_only) = Packet::validate_scan(&buf) else {
-            return (false, false, false, 0);
+            return (false, false, 0);
         };
         self.last_activity = now;
         let (_cid, pn) = (buf.get_u64(), buf.get_u64());
-        let (mut is_ack_eliciting, mut peer_closed, mut data_dropped, mut saw_ack) =
-            (false, false, false, false);
+        let (mut is_ack_eliciting, mut data_dropped, mut saw_ack) = (false, false, false);
         while buf.has_remaining() {
             match buf.get_u8() {
                 FRAME_TYPE_STREAM => {
@@ -200,9 +200,13 @@ impl ConnectionActor {
                     self.retire_ack_bytes(&mut buf, now);
                 },
                 FRAME_TYPE_CONNECTION_CLOSE => {
-                    let (_, len) = (buf.get_u16(), buf.get_u16() as usize);
+                    let (error_code, len) = (buf.get_u16(), buf.get_u16() as usize);
+                    // 仅复制首个原因，避免关闭后的句柄长期持有整块接收 slab。
+                    peer_close.get_or_insert_with(|| CloseInfo::Peer {
+                        error_code,
+                        reason: Bytes::copy_from_slice(&buf[..len]),
+                    });
                     buf.advance(len);
-                    peer_closed = true;
                 },
                 FRAME_TYPE_MAX_STREAM_DATA => {
                     is_ack_eliciting = true;
@@ -230,10 +234,10 @@ impl ConnectionActor {
             self.update_peer_route(socket_idx, connected, src_addr);
         }
         let saw_ooo = is_ack_eliciting
-            && !peer_closed
+            && peer_close.is_none()
             && !data_dropped
             && self.reliability.on_ack_eliciting_received(pn);
-        (saw_ooo, peer_closed, saw_ack, dg_len)
+        (saw_ooo, saw_ack, dg_len)
     }
 
     fn handle_stream_frame(&mut self, stream_id: u64, offset: u64, data: Bytes) -> (bool, bool) {

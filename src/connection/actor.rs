@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -14,7 +14,9 @@ use tokio::time;
 
 use self::send::PendingTx;
 use super::auto_tune::AutoTuneWindow;
-use super::handle::{ConnCmd, Connection, ConnectionIngress, ConnectionInner, ConnectionMetrics};
+use super::handle::{
+    CloseInfo, ConnCmd, Connection, ConnectionIngress, ConnectionInner, ConnectionMetrics,
+};
 use super::pacer::BytePacer;
 use super::pmtu::PmtuState;
 use super::reliability::{PtoMode, ReliabilityState};
@@ -164,6 +166,7 @@ struct ConnectionActor {
     peer_sockaddr: SockAddr,
     peer_addr_tx: watch::Sender<SocketAddr>,
     pkt_rx: mpsc::Receiver<PktBatch>,
+    recv_error: Arc<OnceLock<io::ErrorKind>>,
     batch_pool: BatchPool,
     cmd_rx: mpsc::Receiver<ConnCmd>,
     write_tx: mpsc::Sender<StreamWriteCmd>,
@@ -220,7 +223,7 @@ struct ConnectionActor {
 
 impl Drop for ConnectionActor {
     fn drop(&mut self) {
-        self.terminate_actor();
+        self.terminate_actor(CloseInfo::ActorStopped);
         self.budget_pool.set_active(
             if self.send_active { -1 } else { 0 },
             if self.recv_active { -1 } else { 0 },
@@ -236,8 +239,14 @@ impl ConnectionActor {
         (is_server, is_connected): (bool, bool),
         budget_pool: Arc<BudgetPool>,
     ) -> BuiltActor {
-        let ConnectionIngress { socket, listen_sockets, cur_socket_idx, pkt_rx, batch_pool } =
-            ingress;
+        let ConnectionIngress {
+            socket,
+            listen_sockets,
+            cur_socket_idx,
+            pkt_rx,
+            recv_error,
+            batch_pool,
+        } = ingress;
         let (peer_addr_tx, peer_addr_rx) = watch::channel(peer_addr);
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (write_tx, write_rx) = mpsc::channel(WRITE_CHANNEL_CAPACITY);
@@ -267,6 +276,7 @@ impl ConnectionActor {
             peer_sockaddr: SockAddr::from(peer_addr),
             peer_addr_tx,
             pkt_rx,
+            recv_error,
             batch_pool,
             cmd_rx,
             write_tx,
@@ -352,7 +362,7 @@ impl ConnectionActor {
         if let Some(timeout) = self.config.idle_timeout
             && now.saturating_duration_since(self.last_activity) >= timeout
         {
-            self.terminate_actor();
+            self.terminate_actor(CloseInfo::IdleTimeout);
             return true;
         }
         if self.reliability.inflight_len() > 0 {
@@ -501,7 +511,11 @@ impl ConnectionActor {
 
                 maybe_batch = self.pkt_rx.recv() => {
                     let Some(batch) = maybe_batch else {
-                        self.terminate_actor();
+                        let info = match self.recv_error.get() {
+                            Some(&kind) => CloseInfo::TransportError { kind },
+                            None => CloseInfo::EndpointClosed,
+                        };
+                        self.terminate_actor(info);
                         break;
                     };
                     if self.handle_pkt_batch(batch, &mut ack_timer_armed).await { break; }
@@ -584,10 +598,11 @@ impl ConnectionActor {
             },
             ConnCmd::Close { error_code, reason, reply } => {
                 let res =
-                    Box::pin(self.send_close_packet(error_code, reason, Instant::now())).await;
+                    Box::pin(self.send_close_packet(error_code, reason.clone(), Instant::now()))
+                        .await;
                 let ok = res.is_ok();
                 if ok {
-                    self.terminate_actor();
+                    self.terminate_actor(CloseInfo::Local { error_code, reason });
                 }
                 let _ = reply.send(res);
                 return ok;
@@ -658,8 +673,11 @@ impl ConnectionActor {
             && self.streams.values().all(|s| s.send_queue.is_empty() && !s.fin_queued)
     }
 
-    fn terminate_actor(&mut self) {
-        self.metrics.closed.store(true, Ordering::Release);
+    fn terminate_actor(&mut self, info: CloseInfo) {
+        // 正常结束后还会执行 Drop；首次关闭才发布原因并释放资源。
+        if self.metrics.close_reason.set(info).is_err() {
+            return;
+        }
         for waiter in self.flush_waiters.drain(..) {
             let _ = waiter
                 .send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed")));
@@ -671,6 +689,7 @@ impl ConnectionActor {
             state.shared.close_stream_budget();
         }
         self.sync_flow_metrics();
+        self.metrics.close_notify.notify_waiters();
     }
 
     fn maybe_notify_flush_waiters(&mut self) {

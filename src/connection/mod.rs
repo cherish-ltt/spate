@@ -7,5 +7,5 @@ mod reliability;
 
 pub(crate) use actor::spawn_connection;
 pub(crate) use handle::ConnectionIngress;
-pub use handle::{Connection, ConnectionStats};
+pub use handle::{CloseInfo, Connection, ConnectionStats};
 pub use reliability::ReliabilityState;

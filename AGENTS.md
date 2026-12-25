@@ -74,7 +74,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           components: rustfmt, clippy
 
       - name: Show rustup info
@@ -109,7 +109,7 @@ jobs:
 - **版本与特性约束（区分库 crate 与应用 crate）**：
   - **可发布库 crate（`[lib]`）**：`[dependencies]` **必须**使用 SemVer 兼容约束（如 `bytes = "1.12.2"`），禁止使用 `=` 锁死具体版本（避免与下游产生版本冲突，确定性构建由 `Cargo.lock` 保障）；且 **禁止** 开启 `features = ["full"]` 等全量特性，必须收敛为最小必需特性集（如测试/基准才需要的 `rt-multi-thread` 等特性应放入 `[dev-dependencies]`）。
   - **终端应用 / 二进制 crate（`[[bin]]`）**：可使用 `version = "=x.y.z"` 锁定具体版本。
-- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如：`rust-version = "1.100.1"`。
+- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如：`rust-version = "1.101.0"`。
 
 示例结构（库 crate）：
 
@@ -118,7 +118,7 @@ jobs:
 name = "my_crate"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 authors = ["Your Name <email@example.com>"]
 description = "A short description"
 license = "MIT OR Apache-2.0"
@@ -166,7 +166,7 @@ merge_derives = false
 use_field_init_shorthand = true
 ```
 
-- 当 `rust-toolchain.toml` 锁定的是 `stable` 工具链（如 `1.100.1`）时，`.rustfmt.toml` **禁止**包含仅限 `nightly` 通道的选项（例如 `group_imports`、`imports_granularity` 等）。
+- 当 `rust-toolchain.toml` 锁定的是 `stable` 工具链（如 `1.101.0`）时，`.rustfmt.toml` **禁止**包含仅限 `nightly` 通道的选项（例如 `group_imports`、`imports_granularity` 等）。
 - 所有代码必须通过 `cargo fmt --all -- --check` 检查，且不得产生任何警告。
 
 ---
@@ -181,7 +181,7 @@ cognitive-complexity-threshold = 15
 too-many-arguments-threshold = 5
 too-many-lines-threshold = 30
 allow-unwrap-in-tests = true
-msrv = "1.100.1"
+msrv = "1.101.0"
 ```
 
 所有代码必须通过 `cargo clippy --all-targets -- -D warnings` 检查，无警告。
@@ -194,7 +194,7 @@ msrv = "1.100.1"
 
 ```toml
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 ```
 
 ---
@@ -245,7 +245,7 @@ channel = "1.100.1"
 
 - **保持本文件（AGENTS.md）更新**：每次修正代码或引入新规范后，请同步更新此文档。
 - **所有变更**必须通过 CI 检查（格式、lint、构建、测试）。
-- **版本锁定**：工具链版本统一使用环境中的版本，但需>=1.100.1（如 CI 和 clippy 配置所示）。
+- **版本锁定**：工具链与开发环境保持同步，当前固定为 Rust `1.101.0`，也是最低支持版本（MSRV）。升级时同步 `rust-toolchain.toml`、`Cargo.toml`、`.clippy.toml`、CI、发布工作流及 README。
 - **遵循设计**：改动必须遵循原有结构设计，不得私自添加和修改，除非用户发出明确重构指令。
 - **后续开发追加 AGENTS.md 内容**：写入对应追加章节。
 - **测试**：编写单元测试，如果已经安装`cargo-llvm-cov`则检测测试覆盖率>=80%。
@@ -267,7 +267,7 @@ channel = "1.100.1"
 
 ### 11.2 crates.io 发布工作流规范
 
-- `.github/workflows/cargo-publish.yml` 中的工具链安装方式必须与 `.github/workflows/rust-ci.yml` 保持一致，统一使用 `dtolnay/rust-toolchain@master` 配合 `with: toolchain: "1.100.1"`（避免直接引用失效或非标准版本 tag）。
+- `.github/workflows/cargo-publish.yml` 中的工具链安装方式必须与 `.github/workflows/rust-ci.yml` 保持一致，统一使用 `dtolnay/rust-toolchain@master` 配合 `with: toolchain: "1.101.0"`（避免直接引用失效或非标准版本 tag）。
 - 发布命令**必须**使用干净的 `cargo publish`，禁止附带 `--allow-dirty`，防止 CI 打包未跟踪或未提交文件。
 
 ### 11.3 异步测试确定性与文档同步规范

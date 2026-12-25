@@ -14,7 +14,7 @@
     <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license: MIT OR Apache-2.0"/>
   </a>
   <a href="https://www.rust-lang.org">
-    <img src="https://img.shields.io/badge/rust-1.100.1+-orange.svg" alt="rust version"/>
+    <img src="https://img.shields.io/badge/rust-1.101.0+-orange.svg" alt="Rust 1.101.0+"/>
   </a>
 </p>
 </div>
@@ -38,6 +38,8 @@
 - **[无锁遥测](docs/production-guide.md#3-实时遥测)**：`ConnectionStats` 可查看活跃流数、在途字节、当前分块上限和最小 RTT；`EndpointStats` 可查看入站连接准入数与因容量不足被拒的尝试次数。
 
 ## 构建与运行
+
+当前源码最低支持 Rust `1.101.0`（edition 2024）。仓库通过 `rust-toolchain.toml` 固定该版本，与 CI 和发布工作流一致。
 
 ```bash
 cargo build

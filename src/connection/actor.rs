@@ -268,7 +268,9 @@ impl ConnectionActor {
             initial_max_cwnd,
             config.fast_loss_threshold,
         );
+        let pmtu = PmtuState::new(config.max_chunk_size);
         metrics.cwnd_bytes.store(reliability.cwnd_bytes(), Ordering::Relaxed);
+        metrics.pmtu_chunk_size.store(pmtu.chunk_size, Ordering::Relaxed);
         let budget_rx = budget_pool.subscribe();
         let actor = Self {
             cid,
@@ -297,7 +299,7 @@ impl ConnectionActor {
             flush_waiters: Vec::new(),
             metrics: metrics.clone(),
             last_activity: now,
-            pmtu: PmtuState::new(config.max_chunk_size),
+            pmtu,
             ready_send_streams: VecDeque::new(),
             pending_max_stream_data: BTreeSet::new(),
             pending_stop_sending: BTreeSet::new(),
@@ -398,6 +400,7 @@ impl ConnectionActor {
             // 复用已通告的上限，不增加流控信用。仅收到回包才为本次探测续期。
             self.emit_single_frame(Frame::MaxData { max_offset: self.sent_max_data }, now, false)
                 .await;
+            self.sync_inflight_bytes();
         }
         false
     }
@@ -603,7 +606,7 @@ impl ConnectionActor {
                 self.is_connected = new_socket.connect(self.peer_addr).await.is_ok();
                 self.own_socket = true;
                 self.socket = new_socket;
-                self.pmtu.reset(self.config.max_chunk_size);
+                self.reset_pmtu();
                 let _ = reply.send(Ok(()));
             },
             ConnCmd::Flush { reply } => {
@@ -637,6 +640,7 @@ impl ConnectionActor {
         self.update_stream_limits();
         let shared = StreamShared::new(stream_id, self.stream_send_limit, self.conn_flow.clone());
         self.streams.insert(stream_id, StreamState::new(app_tx, shared.clone()));
+        self.metrics.active_streams.store(self.streams.len(), Ordering::Relaxed);
         self.pending_max_stream_data.insert(stream_id);
         if self.early_peer_stops.remove(&stream_id) {
             self.handle_stop_sending(stream_id);
@@ -660,6 +664,7 @@ impl ConnectionActor {
         let Some(mut state) = self.streams.remove(&stream_id) else {
             return;
         };
+        self.metrics.active_streams.store(self.streams.len(), Ordering::Relaxed);
         self.conn_ooo_bytes = self.conn_ooo_bytes.saturating_sub(state.recv_buf.ooo_bytes());
         let credited =
             if state.recv_stopped && !state.peer_fin_seen { state.bytes_read } else { u64::MAX };
@@ -683,10 +688,23 @@ impl ConnectionActor {
         self.sync_flow_metrics();
     }
 
+    fn reset_pmtu(&mut self) {
+        self.pmtu.reset(self.config.max_chunk_size);
+        self.metrics.pmtu_chunk_size.store(self.pmtu.chunk_size, Ordering::Relaxed);
+    }
+
+    fn sync_inflight_bytes(&self) {
+        self.metrics.inflight_bytes.store(self.reliability.inflight_bytes(), Ordering::Relaxed);
+    }
+
     fn sync_reliability_metrics(&self) {
+        self.sync_inflight_bytes();
         self.metrics.cwnd_bytes.store(self.reliability.cwnd_bytes(), Ordering::Relaxed);
         if let Some(srtt) = self.reliability.srtt() {
             self.metrics.srtt_us.store(srtt.as_micros() as u64, Ordering::Relaxed);
+        }
+        if let Some(min_rtt) = self.reliability.min_rtt() {
+            self.metrics.min_rtt_us.store(min_rtt.as_micros() as u64, Ordering::Relaxed);
         }
         self.sync_flow_metrics();
     }

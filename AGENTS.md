@@ -237,6 +237,7 @@ channel = "1.100.1"
 - **保持单代码文件简洁和更细致的 crate 划分以加速增量编译**
 - `src/connection/mod.rs` 仅用于模块声明和重导出；事件循环在 `actor.rs`，收包、流控、发送调度与报文发送分别在 `actor/` 下维护（见[连接模块分工](docs/architecture.md)）。
 - `Stream` 与 `into_split()` 共用 `RecvStream` / `SendStream` 的读写和关闭实现；调整流生命周期时须同时验证整流、独立半关闭、满通道与配额回收。
+- 扩展 `ConnectionStats` / `EndpointStats` 时复用现有状态，按批次或状态变化更新原子指标，保持 `stats()` 无锁，并同步[统计口径与兼容性说明](docs/production-guide.md#3-实时遥测)。
 
 ---
 

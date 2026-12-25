@@ -6,7 +6,7 @@
 
 | 字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `max_chunk_size` | `1337` | 单帧最大流载荷字节数（默认对齐 1400B IPv4 MTU：`1337 + 35B(协议头) + 28B(IP/UDP) = 1400B`，作为公网安全起步与探测失败回退基准；上限受 `9216 - 35 = 9181` 约束；长流由 RFC 8899 DPLPMTUD 自动升至 `4096 → 8960`） |
+| `max_chunk_size` | `1337` | 单帧流载荷的起始和探测失败重传分块大小（字节）。默认对齐 IPv4 MTU：`1337 + 35B(协议头) + 28B(IP/UDP) = 1400B`，配置上限 `9216 - 35 = 9181`。路径支持时由 DPLPMTUD 升至 `4096 → 9181`，实际值见 `pmtu_chunk_size` |
 | `rto` | `70 ms` | 初始 RTO 与自适应 RTO 上限；未测出 RTT 前按该值指数退避，测得 RTT 后使用计入 `ack_delay` 的自适应 PTO 并配合约 `2×RTT` 的 Tail Loss Probe |
 | `ack_delay` | `5 ms` | 延迟 ACK 合并定时器，同时计入已测 RTT 后的 PTO 基数 |
 | `ack_batch_threshold` | `8` | 累计待确认包数达到阈值后立即发送 ACK |
@@ -89,28 +89,45 @@ match conn.closed().await {
 
 升级时，使用 `..EndpointConfig::default()` 构造配置无需改动；手写全字段字面量需补 `keep_alive_interval: None`，穷举解构需补新字段或 `..`。[线协议](protocol.md)与 `v0.3.x` 兼容。
 
-## 3. 实时遥测 (`ConnectionStats`)
+## 3. 实时遥测
 
-调用 `conn.stats()` 可零锁获取实时原子计数器快照：
+`conn.stats()` 和 `endpoint.stats()` 无锁读取各自的原子快照。指标按收发批次或状态变化更新，**各字段独立采样**，并发时不保证来自同一时刻。用它们观察趋势，不要用多个读数代替配额检查或同步信号。
 
-- `packets_sent` / `packets_received`
-- `bytes_sent` / `bytes_received`
-- `packets_retransmitted`
-- `migrations`
-- `srtt_us`（平滑 RTT，微秒）
-- `cwnd_bytes`（当前拥塞窗口，单位：字节）
-- `send_buffered_bytes`（当前占用发送缓冲预算的字节数：已接受但尚未连续确认）
-- `recv_buffered_bytes`（当前已接收但应用尚未读取的字节数）
+### 连接：`ConnectionStats`
 
-同时可通过 `conn.is_closed()` 查询连接是否已关闭；调用 `endpoint.stats()` 获取 `EndpointStats { active_connections, accept_backlog }` 端点级快照；通过 `endpoint.close().await` 优雅停止端点解复用循环。
+| 字段 | 统计口径 |
+| :--- | :--- |
+| `packets_sent` / `packets_received`、`bytes_sent` / `bytes_received` | 累计收发包数、字节数 |
+| `packets_retransmitted` / `migrations` | 累计重传包数、检测到的对端地址迁移次数 |
+| `srtt_us` / `min_rtt_us` | 平滑 RTT / 连接建立以来的最小 RTT 样本，单位微秒；尚无样本时为 `0`。迁移不重置最小值 |
+| `active_streams` | 当前占用 `max_concurrent_streams` 配额的双向流数。包含本端和对端发起的流；仅一侧结束仍占用配额，双向结束并回收后不再计数 |
+| `cwnd_bytes` / `inflight_bytes` | 当前拥塞窗口 / 可靠性层跟踪的在途字节。后者计入协议头、可靠控制帧和仍在途的副本，不计纯 ACK |
+| `send_buffered_bytes` / `recv_buffered_bytes` | 发送预算中的应用字节（已接受但尚未连续确认，副本不重复扣减）/ 已接收但应用尚未读取的字节 |
+| `pmtu_chunk_size` | 当前普通 `Stream` 帧的载荷上限（字节），不含包头、帧头。起始为 `max_chunk_size`，探测得到 ACK 才升档；本端迁移或检测到对端地址变化时恢复配置值 |
+
+例如，刚打开流、只发出了可靠流控帧时，`send_buffered_bytes` 可以为 `0` 而 `inflight_bytes` 大于 `0`。单个保活 `MaxData` 在确认前也计入 `25` 个在途字节，不占应用发送预算。当 `conn.is_closed()` 为真时，再读取的 `active_streams` 和 `inflight_bytes` 均为 `0`；累计计数和关闭前最后一批 ACK 更新的 RTT 仍可查询。
+
+### 端点：`EndpointStats`
+
+| 字段 | 统计口径 |
+| :--- | :--- |
+| `active_connections` / `accept_backlog` | 当前连接路由数（含主动连接）/ 等待应用 `accept()` 的入站连接数 |
+| `connections_accepted` | 累计获准进入 `accept` 队列的入站连接数。入队时计数，不等应用取出；主动 `connect()` 和已有路由上的后续报文不计入 |
+| `connections_rejected` | 累计因 `max_connections` 或 `max_accept_backlog` 已满而拒绝的新入站尝试次数。每个符合接入条件的数据报最多计一次，同一未知 CID 重试可多次计入 |
+
+畸形报文、未知 CID 的纯 ACK、已有路由投递失败或因 `accept` 接收端关闭而丢弃的报文不计为容量拒绝。若 `connections_rejected` 持续增长，先看 `accept_backlog` 是否接近上限、应用能否及时取走连接，再看 `active_connections` 是否已满。拒绝增量不是去重后的客户端数。`endpoint.close().await` 可停止端点解复用循环。
+
+### 下游迁移（Rust 源码不兼容）
+
+两个快照均新增 `#[non_exhaustive]`，线协议不变。直接读取字段的代码无需修改；外部 crate 不能再用结构体字面量构造快照（包括 `..Default::default()`）。实际数据用 `stats()` 获取，测试占位值用 `ConnectionStats::default()` 或 `EndpointStats::default()` 创建，解构时保留 `..`，例如 `let ConnectionStats { active_streams, .. } = conn.stats();`。
 
 > **`Connection::flush()` 语义**：等待全部已入队流数据、FIN 以及当前在途的可靠控制帧（包括保活）被对端 ACK，不是仅把数据写入本机 UDP 套接字。连续发送多条消息时应先全部写入，再统一调用一次 `flush()`；逐条 `write + flush` 会退化为逐条等待 RTT。
 
 ## 4. 云服务器 MTU 与内核 UDP 调优建议
 
 - **MTU 选型**：
-  - **公网、跨地域专线、容器 Overlay（VXLAN/Flannel）或 PPPoE/VPN 链路**：实际路径 MTU 常在 `1400–1450` 字节，若单包超过路径 MTU 将触发 IP 分片（任意分片丢失即导致整包作废）。默认 `max_chunk_size = 1337` 可保证 IPv4 总包长 `<= 1400B`，免分片通用最稳妥（若走纯 IPv6 公网可收紧至 `1317`）；长流在路径支持时由 RFC 8899 DPLPMTUD 自动升至 `4096 → 8960`，若中间链路丢弃大包则自动拆分重传回 `max_chunk_size` 并停止继续上探，连接迁移自动重置。
-  - **同 VPC 内网高速传输**：Linux 云主机网卡 MTU（如 `eth0`）本身可通过 `ip link set dev eth0 mtu <val>` 调整，主流云厂商（AWS Jumbo Frames 9001、阿里云/腾讯云 VPC 内网 1500 或部分支持巨帧实例）在确认全路径支持巨帧后，默认由 DPLPMTUD 自动试探至 `8960` 获取吞吐提升，也可手动将 `max_chunk_size` 调大至 `8192` 固定大包发送。
+  - **公网、跨地域专线、容器 Overlay（VXLAN/Flannel）或 PPPoE/VPN 链路**：实际路径 MTU 常在 `1400–1450` 字节，若单包超过路径 MTU 将触发 IP 分片（任意分片丢失即导致整包作废）。默认 `max_chunk_size = 1337` 可保证 IPv4 总包长 `<= 1400B`，免分片通用最稳妥（若走纯 IPv6 公网可收紧至 `1317`）；长流在路径支持时由 RFC 8899 DPLPMTUD 逐级试探 `4096 → 9181`。探测丢包后按 `max_chunk_size` 拆分重传，已生效的 `pmtu_chunk_size` 不升档；后续探测按已确认包数退避，达到尝试上限后停止。
+  - **同 VPC 内网高速传输**：应区分网卡 MTU 与流载荷。`9181` 字节是协议允许的最大探测载荷，另有 `35` 字节协议头和 IP/UDP 头，不保证所有巨帧链路都能无分片承载。手动调大 `max_chunk_size` 前应确认全路径支持对应包长。
 - **UDP 缓冲区调优**：Spate 在绑定监听 socket 时会自动尝试申请 `2 MiB` 内核收发缓冲（系统上限不足时静默降级）并配合字节级 Pacing 平滑发包；若在生产高并发或超大 `max_inflight_bytes` 场景下仍观测到内核丢包，建议适当调大系统 UDP 接收缓冲区：
 
 - **macOS**：检查 `sysctl net.inet.udp.recvspace` 与 `net.inet.udp.maxdgram`。

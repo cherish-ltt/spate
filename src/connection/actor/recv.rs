@@ -54,6 +54,10 @@ impl ConnectionActor {
             self.metrics.bytes_recv.fetch_add(recv_bytes, Ordering::Relaxed);
         }
         if let Some(info) = peer_close {
+            // 先发布末批 ACK 已采集的 RTT，再通知关闭；不再启动重传。
+            if saw_ack {
+                self.sync_reliability_metrics();
+            }
             self.terminate_actor(info);
             return true;
         }
@@ -74,7 +78,6 @@ impl ConnectionActor {
         eof_streams.clear();
         self.eof_scratch = eof_streams;
         self.flush_control_frames(now).await;
-        self.sync_flow_metrics();
         self.sync_reliability_metrics();
         self.maybe_notify_flush_waiters();
         false
@@ -120,7 +123,7 @@ impl ConnectionActor {
             self.peer_sockaddr = SockAddr::from(src_addr);
             let _ = self.peer_addr_tx.send(src_addr);
             self.metrics.migrations.fetch_add(1, Ordering::Relaxed);
-            self.pmtu.reset(self.config.max_chunk_size);
+            self.reset_pmtu();
             if self.is_server && self.config.log_migrations {
                 println!("Client migration detected! CID={} {old_addr} -> {src_addr}", self.cid);
             }
@@ -138,7 +141,11 @@ impl ConnectionActor {
             &heap
         };
         let newly = self.reliability.retire_ack_frame((largest_acked, acked_pns), now, true);
+        let previous = self.pmtu.chunk_size;
         self.pmtu.on_ack(largest_acked, acked_pns, newly);
+        if self.pmtu.chunk_size != previous {
+            self.metrics.pmtu_chunk_size.store(self.pmtu.chunk_size, Ordering::Relaxed);
+        }
     }
 
     pub(super) async fn finish_batch_acks(&mut self, now: Instant) {

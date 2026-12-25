@@ -427,6 +427,10 @@ async fn lifecycle_flush_is_immediate_when_idle_and_wakes_on_close() {
 
         drop_outbound.store(true, Ordering::Relaxed);
         let mut unacked = conn.open_stream(2).await.expect("open unacked stream");
+        // 暂不写应用数据，单独发出的 MaxStreamData 也占用在途窗口。
+        wait_until(|| conn.stats().inflight_bytes > 0, "未确认的流控帧").await;
+        assert_eq!(conn.stats().send_buffered_bytes, 0);
+        assert_eq!(conn.stats().active_streams, 2);
         unacked.write_all(b"unacked").await.expect("write unacked");
         let flush_conn = conn.clone();
         let flush_task = tokio::spawn(async move { flush_conn.flush().await });
@@ -441,6 +445,8 @@ async fn lifecycle_flush_is_immediate_when_idle_and_wakes_on_close() {
             .expect("flush waiter must wake on close")
             .expect("flush task panicked");
         assert!(flush_res.is_err(), "pending flush must fail when connection closes");
+        assert_eq!(conn.stats().active_streams, 0);
+        assert_eq!(conn.stats().inflight_bytes, 0);
         assert!(conn.flush().await.is_err());
         assert!(conn.open_stream(3).await.is_err());
         assert!(conn.migrate("127.0.0.1:0".parse().expect("loopback")).await.is_err());
@@ -670,6 +676,8 @@ async fn lifecycle_stats_initial_transfer_and_closed_state() {
         assert_eq!(initial.packets_retransmitted, 0);
         assert_eq!(initial.migrations, 0);
         assert_eq!(initial.srtt_us, 0);
+        assert_eq!(initial.min_rtt_us, 0);
+        assert_eq!(initial.active_streams, 0);
         assert_eq!(initial.cwnd_bytes, initial_cwnd_bytes);
         assert_eq!(initial.send_buffered_bytes, 0);
         assert_eq!(initial.recv_buffered_bytes, 0);
@@ -697,12 +705,24 @@ async fn lifecycle_stats_initial_transfer_and_closed_state() {
         assert!(active.bytes_sent >= payload.len() as u64);
         assert!(active.bytes_received > 0);
         assert!(active.srtt_us > 0);
+        assert!((1..=active.srtt_us).contains(&active.min_rtt_us));
         assert!(active.cwnd_bytes >= min_cwnd_bytes);
+        assert_eq!(active.inflight_bytes, 0);
         assert_eq!(active.send_buffered_bytes, 0);
         assert_eq!(active.recv_buffered_bytes, 0);
         assert_eq!(server.stats().active_connections, 1);
         assert_eq!(server.stats().accept_backlog, 0);
+        assert_eq!(server.stats().connections_accepted, 1);
+        assert_eq!(client.stats().connections_accepted, 0);
+        assert_eq!(client.stats().connections_rejected, 0);
 
+        // 单向 FIN 后仍占用配额，双向结束后即使持有两个句柄也不再占用。
+        assert_eq!(active.active_streams, 1);
+        assert_eq!(srv_conn.stats().active_streams, 1);
+        srv_stream.finish().await.expect("服务端结束发送");
+        srv_conn.flush().await.expect("等待 FIN 确认");
+        assert_eq!(conn.stats().active_streams, 0);
+        assert_eq!(srv_conn.stats().active_streams, 0);
         conn.close(0, b"done".as_slice()).await.expect("close");
         assert!(conn.is_closed());
         let closed = conn.stats();
@@ -712,6 +732,46 @@ async fn lifecycle_stats_initial_transfer_and_closed_state() {
     })
     .await
     .expect("stats lifecycle test timed out");
+}
+
+#[tokio::test]
+async fn lifecycle_stats_pmtu_tracks_probe_ack_and_migration() {
+    timeout(common::IO_TIMEOUT, async {
+        let cfg = EndpointConfig {
+            max_chunk_size: 1200,
+            // 每包立即回复 ACK，留足探测超时余量，避免调度抖动触发重传。
+            ack_batch_threshold: 1,
+            ack_delay: Duration::from_secs(1),
+            ..quiet_config(None)
+        };
+        let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
+        let conn = client.connect(addr, 0xE10A).await.unwrap();
+        assert_eq!(conn.stats().pmtu_chunk_size, 1200);
+        let mut tx = conn.open_stream(1).await.unwrap();
+        tx.write_all(b"open").await.unwrap();
+        let peer = server.accept().await.unwrap();
+        let mut rx = peer.accept_stream().await.unwrap();
+
+        for (side, stream) in [(&conn, &mut tx), (&peer, &mut rx)] {
+            for _ in 0..2 {
+                stream.write_all(b"warm").await.unwrap();
+                side.flush().await.unwrap();
+            }
+            assert_eq!(side.stats().pmtu_chunk_size, 1200);
+            stream.write_all(&[42; 4096]).await.unwrap();
+            side.flush().await.unwrap();
+            assert_eq!(side.stats().pmtu_chunk_size, 4096);
+        }
+
+        let new_addr = conn.migrate("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        assert_eq!(conn.stats().pmtu_chunk_size, 1200);
+        tx.write_all(b"moved").await.unwrap();
+        conn.flush().await.unwrap();
+        assert_eq!(peer.peer_addr(), new_addr);
+        assert_eq!(peer.stats().pmtu_chunk_size, 1200);
+    })
+    .await
+    .expect("PMTU 升档与迁移测试超时");
 }
 
 #[test]

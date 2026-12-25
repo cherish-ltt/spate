@@ -252,6 +252,34 @@ async fn actor_incoming_packets_migration_streams_and_close() {
 }
 
 #[tokio::test]
+async fn peer_close_preserves_rtt_from_the_last_ack_batch() {
+    let mut h = make_actor(EndpointConfig::default()).await;
+    let actor = &mut h.actor;
+    let sent = Instant::now() - Duration::from_millis(10);
+    let frame = Frame::MaxData { max_offset: actor.sent_max_data };
+    let pn = actor.emit_packet(vec![frame], sent).await;
+    let reply = Packet {
+        header: PacketHeader { cid: actor.cid, pn: 1 },
+        frames: vec![
+            Frame::Ack { largest_acked: pn, acked_pns: vec![pn] },
+            Frame::ConnectionClose { error_code: 0, reason: Bytes::new() },
+        ],
+    };
+    let batch = vec![InboundDatagram {
+        src_addr: actor.peer_addr,
+        socket_idx: actor.cur_socket_idx,
+        connected: false,
+        datagram: encode_pkt(&reply),
+    }];
+    let mut ack_timer_armed = false;
+    assert!(actor.handle_pkt_batch(batch, &mut ack_timer_armed).await);
+    let stats = actor.metrics.snapshot();
+    assert!(stats.min_rtt_us >= 10_000);
+    assert_eq!(stats.min_rtt_us, stats.srtt_us);
+    assert_eq!(stats.inflight_bytes, 0);
+}
+
+#[tokio::test]
 async fn keep_alive_reuses_credit_samples_rtt_and_rechecks_activity() {
     let interval = Duration::from_secs(2);
     let mut h = make_actor(EndpointConfig {
@@ -269,6 +297,7 @@ async fn keep_alive_reuses_credit_samples_rtt_and_rechecks_activity() {
     let probe = recv_packet(&h.peer).await;
     assert_eq!(probe.frames, [advertised]);
     assert_eq!(probe.encoded_len(), 25);
+    assert_eq!(actor.metrics.snapshot().inflight_bytes, probe.encoded_len());
     assert_eq!(actor.last_activity, start);
     assert_eq!(actor.keep_alive_deadline(), None, "在途报文交由丢包恢复，不叠加探测");
 

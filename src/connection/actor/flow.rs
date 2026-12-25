@@ -9,7 +9,7 @@ use crate::budget::{
     idle_coalesce_delay,
 };
 use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN};
-use crate::stream::stream_send_limit;
+use crate::stream::{StreamWriteCmd, stream_send_limit};
 
 pub(super) const FLOW_PROBE_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
@@ -61,7 +61,7 @@ impl ConnectionActor {
         share.max(floor).max(1)
     }
 
-    pub(super) fn refresh_recv_advertisements(&mut self) {
+    fn refresh_conn_advertisement(&mut self) {
         let conn_window = self.recv_conn_window;
         let conn_threshold = (conn_window / 8).max(1);
         let new_conn_limit = self.conn_bytes_read.saturating_add(conn_window);
@@ -71,6 +71,10 @@ impl ConnectionActor {
         {
             self.pending_max_data = true;
         }
+    }
+
+    pub(super) fn refresh_recv_advertisements(&mut self) {
+        self.refresh_conn_advertisement();
         let stream_window = self.recv_stream_window(self.active_recv_streams);
         let stream_threshold = (stream_window / 8).max(1);
         for (&stream_id, state) in &self.streams {
@@ -82,6 +86,25 @@ impl ConnectionActor {
                 self.pending_max_stream_data.insert(stream_id);
             }
         }
+    }
+
+    /// 对端发送在途数据时已扣减连接信用。即使读半部已经丢弃，也要按最高偏移
+    /// 结算一次，但不能把它算入缓冲或扣减其他流的未读字节。
+    pub(super) fn credit_discarded_data(&mut self, stream_id: u64, end: u64) {
+        let credited = match self.streams.get_mut(&stream_id) {
+            Some(state) => &mut state.bytes_read,
+            None => self.closed_streams.get_mut(&stream_id).expect("retired stream"),
+        };
+        let delta = end.saturating_sub(*credited);
+        let limit =
+            self.sent_max_data.max(self.conn_bytes_read.saturating_add(self.recv_conn_window));
+        if delta == 0 || delta > limit.saturating_sub(self.conn_bytes_recvd) {
+            return;
+        }
+        *credited = end;
+        self.conn_bytes_recvd += delta;
+        self.conn_bytes_read += delta;
+        self.refresh_conn_advertisement();
     }
 
     fn credit_connection_window(&mut self, freed: u64) {
@@ -195,7 +218,7 @@ impl ConnectionActor {
             let pending = shared.read_credits.swap(0, Ordering::AcqRel) as usize;
             let mut released = pending.min(*unread);
             *unread -= released;
-            if shared.handle_dropped.load(Ordering::Acquire) > 0 {
+            if shared.recv_dropped.load(Ordering::Acquire) {
                 released = released.saturating_add(*unread);
                 *unread = 0;
             }
@@ -208,25 +231,28 @@ impl ConnectionActor {
     }
 
     pub(super) fn process_dropped_streams(&mut self) {
-        self.drain_write_cmds(None);
-        let chan_empty = self.write_rx.is_empty();
-        let ids: Vec<u64> = self
+        let drops: Vec<_> = self
             .streams
             .iter()
             .filter_map(|(&id, state)| {
-                let ds = state.shared.handle_dropped.load(Ordering::Acquire);
-                (ds > 0
-                    && (!state.recv_stopped || (ds == 2 && !state.fin_sent && !state.fin_queued)))
-                    .then_some(id)
+                let stop = !state.recv_stopped && state.shared.recv_dropped.load(Ordering::Acquire);
+                let fin = !state.fin_sent
+                    && !state.fin_queued
+                    && state.shared.fin_pending.load(Ordering::Acquire);
+                (stop || fin).then_some((id, stop, fin))
             })
             .collect();
-        let mut deferred = false;
-        for stream_id in ids {
-            deferred |= self.stop_receiving_stream(stream_id, chan_empty);
-            self.retire_if_done(stream_id);
-        }
-        if deferred {
-            self.conn_flow.dropped_dirty.store(true, Ordering::Release);
+        // 必须先观察补发请求，再排空通道：同一写半部在发布请求前已提交全部数据。
+        // 此后其他流重新填满通道，也不必再推迟这条流的 FIN。
+        self.drain_write_cmds(None);
+        for (stream_id, stop, fin) in drops {
+            if fin {
+                self.enqueue_write_cmd_inner(StreamWriteCmd::Finish { stream_id });
+            }
+            if stop {
+                self.stop_receiving_stream(stream_id);
+                self.retire_if_done(stream_id);
+            }
         }
         if !self.retired_recv_credits.is_empty() {
             self.process_stream_credits();
@@ -234,37 +260,20 @@ impl ConnectionActor {
         self.update_stream_limits();
     }
 
-    fn stop_receiving_stream(&mut self, stream_id: u64, chan_empty: bool) -> bool {
+    fn stop_receiving_stream(&mut self, stream_id: u64) {
         let Some(state) = self.streams.get_mut(&stream_id) else {
-            return false;
+            return;
         };
-        let ds = state.shared.handle_dropped.load(Ordering::Acquire);
-        let mut unread = 0usize;
-        if !state.recv_stopped {
-            unread = state.recv_end.saturating_sub(state.bytes_read) as usize;
-            self.active_recv_streams =
-                self.active_recv_streams.saturating_sub(usize::from(unread > 0));
-            state.bytes_read = state.recv_end;
-            state.recv_stopped = true;
-            let cleared_ooo = state.recv_buf.ooo_bytes();
-            state.recv_buf.clear();
-            state.app_tx = None;
-            self.conn_ooo_bytes = self.conn_ooo_bytes.saturating_sub(cleared_ooo);
-            self.pending_max_stream_data.remove(&stream_id);
-            self.pending_stop_sending.insert(stream_id);
-        }
-        let mut deferred = false;
-        if ds == 2 && !state.fin_sent && !state.fin_queued {
-            if chan_empty {
-                state.fin_queued = true;
-                state.enqueue_ready(stream_id, &mut self.ready_send_streams);
-                state.shared.handle_dropped.store(1, Ordering::Release);
-            } else {
-                deferred = true;
-            }
-        }
-        self.credit_connection_window(unread as u64);
-        deferred
+        let unread = state.recv_end.saturating_sub(state.bytes_read);
+        self.active_recv_streams = self.active_recv_streams.saturating_sub(usize::from(unread > 0));
+        state.bytes_read = state.recv_end;
+        state.recv_stopped = true;
+        self.conn_ooo_bytes = self.conn_ooo_bytes.saturating_sub(state.recv_buf.ooo_bytes());
+        state.recv_buf.clear();
+        state.app_tx = None;
+        self.pending_max_stream_data.remove(&stream_id);
+        self.pending_stop_sending.insert(stream_id);
+        self.credit_connection_window(unread);
     }
 
     fn record_stream_ack(&mut self, stream_id: u64, offset: u64, len: u64) -> usize {
@@ -370,12 +379,21 @@ impl ConnectionActor {
         self.sync_flow_probe(None, true);
     }
 
-    pub(super) fn handle_stop_sending(&mut self, stream_id: u64) {
+    /// 返回是否可以确认该控制帧。对端可在第一次写入前就丢弃读半部。
+    pub(super) fn handle_stop_sending(&mut self, stream_id: u64) -> bool {
         let Some(state) = self.streams.get_mut(&stream_id) else {
-            return;
+            if self.closed_streams.contains_key(&stream_id) {
+                return true;
+            }
+            // 不提前创建可 accept 的流。暂存有上限，满时不静默 ACK 新请求。
+            if self.early_peer_stops.len() >= self.config.max_concurrent_streams {
+                return self.early_peer_stops.contains(&stream_id);
+            }
+            self.early_peer_stops.insert(stream_id);
+            return true;
         };
         if state.stopped_by_peer {
-            return;
+            return true;
         }
         state.stopped_by_peer = true;
         state.shared.stopped.store(true, Ordering::Release);
@@ -398,11 +416,14 @@ impl ConnectionActor {
         self.update_stream_limits();
         self.sync_flow_metrics();
         self.sync_flow_probe(None, false);
+        // StopSending 也能结束最后一个方向，此时不会再有 FIN 触发退役。
+        self.retire_if_done(stream_id);
+        true
     }
 
     pub(super) fn handle_window_probe(&mut self, stream_id: u64) {
         self.process_stream_credits();
-        if self.streams.contains_key(&stream_id) {
+        if self.streams.get(&stream_id).is_some_and(|state| !state.recv_stopped) {
             self.pending_max_stream_data.insert(stream_id);
         }
         self.pending_max_data = true;

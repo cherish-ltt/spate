@@ -1,0 +1,319 @@
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use bytes::{Buf, Bytes};
+use socket2::SockAddr;
+
+use super::ConnectionActor;
+use crate::budget::RECV_STREAM_FLOOR;
+use crate::connection::reliability::MAX_ACK_PNS_PER_FRAME;
+use crate::endpoint::{
+    InboundDatagram, OWN_SOCKET_IDX, PktBatch, drain_slab_burst, recycle_pkt_batch, take_pkt_batch,
+};
+use crate::protocol::{
+    FRAME_TYPE_ACK, FRAME_TYPE_CONNECTION_CLOSE, FRAME_TYPE_MAX_DATA, FRAME_TYPE_MAX_STREAM_DATA,
+    FRAME_TYPE_STOP_SENDING, FRAME_TYPE_STREAM, FRAME_TYPE_WINDOW_PROBE, PACKET_HEADER_LEN, Packet,
+};
+
+impl ConnectionActor {
+    pub(super) async fn handle_pkt_batch(
+        &mut self,
+        batch: PktBatch,
+        ack_timer_armed: &mut bool,
+    ) -> bool {
+        let mut eof_streams = std::mem::take(&mut self.eof_scratch);
+        eof_streams.clear();
+        let (mut saw_ooo, mut saw_ack, mut peer_closed, mut pending, mut handled) =
+            (false, false, false, Some(batch), 0usize);
+        let (mut recv_pkts, mut recv_bytes) = (0u64, 0u64);
+        let now = Instant::now();
+        while handled < 128
+            && let Some(mut batch) = pending.take().or_else(|| self.pkt_rx.try_recv().ok())
+        {
+            for inbound in batch.drain(..) {
+                let (ooo, closed, ack, valid) =
+                    self.handle_incoming_datagram(inbound, &mut eof_streams, now);
+                recv_pkts += u64::from(valid > 0);
+                recv_bytes += valid as u64;
+                saw_ooo |= ooo;
+                saw_ack |= ack;
+                handled += 1;
+                if closed {
+                    peer_closed = true;
+                    break;
+                }
+            }
+            recycle_pkt_batch(&self.batch_pool, batch);
+            if peer_closed {
+                break;
+            }
+        }
+        if recv_pkts > 0 {
+            self.metrics.pkts_recv.fetch_add(recv_pkts, Ordering::Relaxed);
+            self.metrics.bytes_recv.fetch_add(recv_bytes, Ordering::Relaxed);
+        }
+        if peer_closed {
+            self.terminate_actor();
+        } else {
+            if saw_ack {
+                self.finish_batch_acks(now).await;
+            }
+            if !eof_streams.is_empty()
+                || saw_ooo
+                || self.conn_ooo_bytes > 0
+                || self.reliability.pending_ack_count() >= self.config.ack_batch_threshold
+            {
+                self.flush_pending_acks(now).await;
+                *ack_timer_armed = false;
+            }
+        }
+        for &sid in &eof_streams {
+            self.retire_if_done(sid);
+        }
+        eof_streams.clear();
+        self.eof_scratch = eof_streams;
+        self.flush_control_frames(now).await;
+        self.sync_flow_metrics();
+        self.sync_reliability_metrics();
+        self.maybe_notify_flush_waiters();
+        peer_closed
+    }
+
+    pub(super) fn collect_own_batch(&mut self, src_addr: SocketAddr) -> PktBatch {
+        let cid_bytes = self.cid.to_be_bytes();
+        let socket = self.socket.clone();
+        let connected = self.is_connected;
+        let mut batch = take_pkt_batch(&self.batch_pool);
+        drain_slab_burst(
+            &socket,
+            &mut self.recv_rx,
+            connected.then_some(self.peer_addr),
+            src_addr,
+            |addr, dg| {
+                if dg.len() >= PACKET_HEADER_LEN && dg[..8] == cid_bytes {
+                    batch.push(InboundDatagram {
+                        src_addr: addr,
+                        socket_idx: OWN_SOCKET_IDX,
+                        connected,
+                        datagram: dg,
+                    });
+                }
+            },
+        );
+        batch
+    }
+
+    fn update_peer_route(&mut self, socket_idx: u8, connected: bool, src_addr: SocketAddr) {
+        if !self.own_socket {
+            if socket_idx != self.cur_socket_idx
+                && let Some(Some(sock)) = self.listen_sockets.get(socket_idx as usize)
+            {
+                self.socket = sock.clone();
+                self.cur_socket_idx = socket_idx;
+            }
+            self.is_connected = connected;
+        }
+        if src_addr != self.peer_addr {
+            let old_addr = self.peer_addr;
+            self.peer_addr = src_addr;
+            self.peer_sockaddr = SockAddr::from(src_addr);
+            let _ = self.peer_addr_tx.send(src_addr);
+            self.metrics.migrations.fetch_add(1, Ordering::Relaxed);
+            self.pmtu.reset(self.config.max_chunk_size);
+            if self.is_server && self.config.log_migrations {
+                println!("Client migration detected! CID={} {old_addr} -> {src_addr}", self.cid);
+            }
+        }
+    }
+
+    fn retire_ack_bytes(&mut self, buf: &mut Bytes, now: Instant) {
+        let (largest_acked, count) = (buf.get_u64(), buf.get_u16() as usize);
+        let (mut stack, mut heap) = ([0u64; MAX_ACK_PNS_PER_FRAME], Vec::new());
+        let acked_pns = if count <= MAX_ACK_PNS_PER_FRAME {
+            stack[..count].fill_with(|| buf.get_u64());
+            &stack[..count]
+        } else {
+            heap.extend((0..count).map(|_| buf.get_u64()));
+            &heap
+        };
+        let newly = self.reliability.retire_ack_frame((largest_acked, acked_pns), now, true);
+        self.pmtu.on_ack(largest_acked, acked_pns, newly);
+    }
+
+    pub(super) async fn finish_batch_acks(&mut self, now: Instant) {
+        self.release_acked_send_budget();
+        let pkts = self.reliability.collect_fast_retransmissions(self.cid, now, true);
+        self.send_retransmissions_batch(pkts, now).await;
+    }
+
+    pub(super) fn handle_incoming_datagram(
+        &mut self,
+        inbound: InboundDatagram,
+        eof_streams: &mut Vec<u64>,
+        now: Instant,
+    ) -> (bool, bool, bool, usize) {
+        let InboundDatagram { src_addr, socket_idx, connected, datagram: mut buf } = inbound;
+        let dg_len = buf.len();
+        // Single-pass zero-rescan fast path for single-frame Stream datagrams (most bulk traffic).
+        if dg_len >= 35 && buf[16] == FRAME_TYPE_STREAM {
+            let flen = u16::from_be_bytes([buf[33], buf[34]]) as usize;
+            if dg_len == 35 + flen {
+                self.last_activity = now;
+                let pn = u64::from_be_bytes(buf[8..16].try_into().expect("8B"));
+                let stream_id = u64::from_be_bytes(buf[17..25].try_into().expect("8B"));
+                let offset = u64::from_be_bytes(buf[25..33].try_into().expect("8B"));
+                buf.advance(35);
+                let (eof, dropped) = self.handle_stream_frame(stream_id, offset, buf);
+                if eof {
+                    eof_streams.push(stream_id);
+                }
+                if pn >= self.reliability.largest_received_pn {
+                    self.update_peer_route(socket_idx, connected, src_addr);
+                }
+                let saw_ooo = !dropped && self.reliability.on_ack_eliciting_received(pn);
+                return (saw_ooo, false, false, dg_len);
+            }
+        }
+        let Ok(ack_only) = Packet::validate_scan(&buf) else {
+            return (false, false, false, 0);
+        };
+        self.last_activity = now;
+        let (_cid, pn) = (buf.get_u64(), buf.get_u64());
+        let (mut is_ack_eliciting, mut peer_closed, mut data_dropped, mut saw_ack) =
+            (false, false, false, false);
+        while buf.has_remaining() {
+            match buf.get_u8() {
+                FRAME_TYPE_STREAM => {
+                    is_ack_eliciting = true;
+                    let (stream_id, offset, len) =
+                        (buf.get_u64(), buf.get_u64(), buf.get_u16() as usize);
+                    let (eof, dropped) =
+                        self.handle_stream_frame(stream_id, offset, buf.split_to(len));
+                    if eof {
+                        eof_streams.push(stream_id);
+                    }
+                    data_dropped |= dropped;
+                },
+                FRAME_TYPE_ACK => {
+                    saw_ack = true;
+                    self.retire_ack_bytes(&mut buf, now);
+                },
+                FRAME_TYPE_CONNECTION_CLOSE => {
+                    let (_, len) = (buf.get_u16(), buf.get_u16() as usize);
+                    buf.advance(len);
+                    peer_closed = true;
+                },
+                FRAME_TYPE_MAX_STREAM_DATA => {
+                    is_ack_eliciting = true;
+                    let (stream_id, max_offset) = (buf.get_u64(), buf.get_u64());
+                    self.handle_max_stream_data(stream_id, max_offset);
+                },
+                FRAME_TYPE_MAX_DATA => {
+                    is_ack_eliciting = true;
+                    let max_offset = buf.get_u64();
+                    self.handle_max_data(max_offset);
+                },
+                FRAME_TYPE_STOP_SENDING => {
+                    is_ack_eliciting = true;
+                    let stream_id = buf.get_u64();
+                    self.handle_stop_sending(stream_id);
+                },
+                FRAME_TYPE_WINDOW_PROBE => {
+                    let stream_id = buf.get_u64();
+                    self.handle_window_probe(stream_id);
+                },
+                _ => break,
+            }
+        }
+        if !ack_only && pn >= self.reliability.largest_received_pn {
+            self.update_peer_route(socket_idx, connected, src_addr);
+        }
+        let saw_ooo = is_ack_eliciting
+            && !peer_closed
+            && !data_dropped
+            && self.reliability.on_ack_eliciting_received(pn);
+        (saw_ooo, peer_closed, saw_ack, dg_len)
+    }
+
+    fn handle_stream_frame(&mut self, stream_id: u64, offset: u64, data: Bytes) -> (bool, bool) {
+        if !self.streams.contains_key(&stream_id) {
+            if self.closed_streams.contains(&stream_id) {
+                return (false, false);
+            }
+            if self.streams.len() >= self.config.max_concurrent_streams {
+                return (false, true);
+            }
+            let stream = self.add_stream(stream_id);
+            let _ = self.accept_stream_tx.send(stream);
+        }
+        let Some(end) = offset.checked_add(data.len() as u64) else {
+            return (false, true);
+        };
+        let (eof, peer_filled_window) = {
+            let state = self.streams.get_mut(&stream_id).expect("stream present");
+            let (stream_end, bytes_read, recv_stopped) =
+                (state.recv_end, state.bytes_read, state.recv_stopped);
+            if recv_stopped {
+                if data.is_empty() {
+                    state.peer_fin_seen = true;
+                }
+                return (state.recv_buf.is_eof() || state.peer_fin_seen, false);
+            }
+            let stream_unread = stream_end.saturating_sub(bytes_read);
+            let active = if stream_unread == 0 {
+                self.active_recv_streams + 1
+            } else {
+                self.active_recv_streams.max(1)
+            };
+            let stream_window = ((RECV_STREAM_FLOOR as u64).min(self.recv_conn_window.max(1)))
+                .max(self.recv_conn_window / (active as u64))
+                .max(1);
+            let conn_limit =
+                self.sent_max_data.max(self.conn_bytes_read.saturating_add(self.recv_conn_window));
+            let new_bytes = end.saturating_sub(stream_end);
+            let stream_limit =
+                state.sent_max_stream_data.max(bytes_read.saturating_add(stream_window));
+            if end > stream_limit || self.conn_bytes_recvd.saturating_add(new_bytes) > conn_limit {
+                return (false, true);
+            }
+            if new_bytes > 0 {
+                if stream_unread == 0 {
+                    self.active_recv_streams += 1;
+                }
+                state.recv_end = end;
+                self.conn_bytes_recvd = self.conn_bytes_recvd.saturating_add(new_bytes);
+                self.conn_unread_bytes = self.conn_unread_bytes.saturating_add(new_bytes as usize);
+            }
+            if data.is_empty() {
+                state.peer_fin_seen = true;
+            }
+            let prev_ooo = state.recv_buf.ooo_bytes();
+            let in_order = if state.recv_buf.try_deliver_in_order(offset, data.len()) {
+                Some(data)
+            } else {
+                state.recv_buf.insert(offset, data);
+                None
+            };
+            for ready in
+                in_order.into_iter().chain(std::iter::from_fn(|| state.recv_buf.pop_ready()))
+            {
+                if state.app_tx.as_ref().is_some_and(|tx| tx.send(ready).is_err()) {
+                    state.app_tx = None;
+                    break;
+                }
+            }
+            let new_ooo = state.recv_buf.ooo_bytes();
+            let eof = state.recv_buf.is_eof();
+            let peer_filled_window =
+                self.conn_bytes_recvd >= self.sent_max_data || end >= state.sent_max_stream_data;
+            self.conn_ooo_bytes =
+                self.conn_ooo_bytes.saturating_add(new_ooo).saturating_sub(prev_ooo);
+            (eof, new_bytes > 0 && peer_filled_window)
+        };
+        if peer_filled_window {
+            self.refresh_recv_advertisements();
+        }
+        (eof, false)
+    }
+}

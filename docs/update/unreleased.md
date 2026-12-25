@@ -4,6 +4,10 @@
 
 ## 变更记录
 
+- **流读写分离**：新增 `Stream::into_split(self) -> (RecvStream, SendStream)`，两半可移交不同任务，拆分不分配内存、不增加读写互斥锁。丢弃读半部释放未读额度并请求对端停止发送；丢弃写半部在已提交数据后自动补发 FIN，显式 `finish()` 可检查提交错误。保留原 `Stream` API、帧格式与默认参数（commit `75ee0ac`）。
+
+- **半关闭与流控回归**：修复写通道满时取消写入占用预算、首帧前的 `StopSending` 被忽略、迟到数据占尽连接窗口及双向结束后配额未释放的问题。新增 8 个单元回归、5 个真实 UDP 黑盒用例与 1 个可运行示例；[实测与复现](../benchmarks.md)（commit `75ee0ac`、`3d1face`、`750e37a`）。
+
 - **内部重构**：将 `src/connection.rs` 拆分到 `src/connection/`，分离连接句柄、可靠性状态机、发送节奏、弹性窗口、路径 MTU 探测及 Actor 的收发与流控实现。保留原有公开导出、线协议、默认参数和 39 个连接单元测试（commit `e275537`）。
 
 - **性能优化**：新增跨平台批量 UDP 收发模块 `src/udp_batch.rs`（macOS/BSD `sendmsg_x`/`recvmsg_x`、Linux/Android `sendmmsg`/`recvmmsg`、其他平台单包回退），配套独立 `RxSlab` 接收 scratch 紧凑拷贝避免小 MTU 内存放大，统一收拢 `send_batch_wire` 批量发送内核；优化单帧 `Frame::Stream` 单遍零重扫直通解析、批量重传发射、`Stream` 16 KiB 小块写入 slab（覆盖 `<= 2 KiB`）及连接级合包/发送批/EOF 缓冲复用。0 RTT 无丢包与 0.1%–70% 丢包吞吐提升 `+22% ~ +55%`，50ms RTT 16 MiB 公网 MTU 吞吐提升 `+7.5%`，2 万次 64B 小包写入分配次数减少 `69.5%`，64 连接默认内存峰值基本持平（PR #32，commit `2c9b405`）。

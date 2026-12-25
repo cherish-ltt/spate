@@ -2,6 +2,8 @@
 
 本文件记录针对 `spate-udp` 公开接口的全面黑盒测试：测试范围、覆盖矩阵、新增测试、已报告缺陷与限时阶梯压测结果。本版本完成按字节拥塞窗口 + 轻量 `BytePacer`、全局动态弹性预算与双向 `AutoTuneWindow` 自动扩缩容，新增 `tests/blackbox_elastic_budget_test.rs` 10 个扩缩容黑盒回归测试，并将带 RTT 黑盒档位统一收敛为 `10 / 50 / 100 / 200 / 300ms`。
 
+**未发布补充：流读写分离**。`cargo test --test blackbox_stream_split_test` 新增 5 个真实 UDP 用例，覆盖跨任务双向传输、满窗丢弃读半部唤醒写方、写半部自动 FIN 后读取响应、首帧前停止发送、整窗迟到后新流恢复。均使用 `max_concurrent_streams = 1` 和 64 KiB 收发上限。下方历史数据不含这些用例；当前测试汇总见 [基准与验证报告](benchmarks.md#6-测试套件与代码覆盖率)。
+
 ## 1. 测试概况
 
 | 项目 | 值 |

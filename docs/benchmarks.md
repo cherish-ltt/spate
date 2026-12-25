@@ -63,6 +63,35 @@
 
 `blackbox_rtt_test` 在 Linux 默认测试配置下 7/7 通过。额外的 release 串行测试中，50ms 单连接弹性窗口用例曾在 `cwnd_bytes = 1973274` 时未达到 `> 2 MiB` 的断言。单独交替复测各 32 次，拆分前后分别有 5 次和 8 次未达标，吞吐中位数为 `12.41 → 12.19 MiB/s`。该用例不限制公网 MTU，与表中的 16 MiB 基准不同。默认并发的 release 套件复测 7/7 通过，未修改断言、网络参数或收发逻辑。
 
+### 2.5 Stream 读写分离前后对照（OrbStack Debian 13 arm64）
+
+A 为 `77e63c6`，B 为 `75ee0ac` 的实现。使用同一台 4 vCPU 虚拟机、Rust 1.100.1、默认配置和 FIFO UDP 延迟代理。现有 Criterion 基准仍使用**未拆分的 `Stream`**，用于检查原有读写路径，不代表拆分接口的加速比。下表为每次迭代耗时中位数（ms，`sample.json` 中每个样本的 `times / iters`，A → B）。
+
+| RTT | `spate_rtt_latency` | `spate_rtt_throughput`（128 KiB） | `spate_rtt_large_throughput`（16 MiB，公网 MTU） |
+| ---: | ---: | ---: | ---: |
+| 10ms | 16.56 → 16.27 | 34.57 → 32.93 | 548.60 → 511.32 |
+| 50ms | 56.12 → 55.46 | 117.09 → 117.00 | 1276.25 → 1318.92 |
+| 100ms | 104.98 → 106.68 | 222.16 → 226.81 | 1642.10 → 1632.03 |
+| 200ms | 204.88 → 208.26 | 430.07 → 435.81 | 2470.25 → 2530.10 |
+| 300ms | 305.63 → 306.69 | 645.14 → 640.81 | 3251.40 → 3250.76 |
+
+- 每档先测 10 个样本。回显和 128 KiB 的 10/50ms、16 MiB 的 10/50/100ms、4 MiB 的 50ms 以及 0 RTT 另按 `ABBA BAAB` 交错复测，以上档位使用复测每版 40 个样本，其余使用首轮。4 MiB 公网 MTU 的 50/100ms 为 `487.68 → 480.95` / `760.80 → 777.12` ms；0 RTT 50 MiB 为 `22.27 → 22.80` ms，仅供参考。
+- 最大耗时增幅为 16 MiB、50ms 的 `+3.34%`（吞吐 `-3.24%`）。**16 MiB、10ms 波动超过 5% 且方向反转**：首轮 `535.00 → 656.98` ms（`+22.80%`），交错复测 `-6.80%`（吞吐 `+7.29%`）。复测单样本范围分别为 `283–1149` / `327–1192` ms。把首轮也计入所有复测档位（各 50 样本），该档变为 `548.60 → 563.55` ms（`+2.72%`），也是此口径最大耗时增幅。不能据此认定有稳定加速或退化。
+
+`blackbox_rtt_test` 初次两版均 7/7 通过。另按 `ABBA BAAB` 交错跑 4 组默认并发套件，每版共 16 轮。下表为含失败轮次的实测中位数（ms），未修改现有断言。
+
+| RTT | 3 KiB 回显 | 128 KiB 单向 | 256 KiB 窗口更新 |
+| ---: | ---: | ---: | ---: |
+| 10ms | 16.01 → 15.85 | 33.37 → 33.12 | 49.00 → 47.45 |
+| 50ms | 54.71 → 55.56 | 116.77 → 117.14 | 171.56 → 173.42 |
+| 100ms | 105.02 → 107.52 | 222.10 → 225.00 | 329.03 → 333.97 |
+| 200ms | 205.99 → 206.48 | 433.22 → 434.56 | 646.47 → 640.64 |
+| 300ms | 305.31 → 304.71 | 642.43 → 644.42 | 950.85 → 953.14 |
+
+- 200ms 尾包恢复 `644.31 → 638.56` ms，上限 `750ms`。50ms 无 MTU 限制的 16 MiB 弹性吞吐 `12.895 → 12.255 MiB/s`。4 MiB 公网 MTU 的 50/100ms 分别为 `8.465 → 8.145` / `5.24 → 5.14 MiB/s`，重传率中位数分别为 `0.76% → 0.76%` / `0.66% → 0.66%`。
+- **重复运行并非全绿**：A 有 4/16 轮失败（3 次弹性 `cwnd` 未超过 2 MiB、1 次 50ms 吞吐 `6.65 < 7 MiB/s`）；B 有 2/16 轮失败（50ms 吞吐 `6.78 < 7 MiB/s`、100ms 重传 `11.71% > 10%` 各一次）。两版均有一轮在 50ms 断言处中止该用例，故 4 MiB 的 100ms 各有 15 个观测值。未观察到数据不一致；单次阈值越界仍需关注。
+- **拆分本身**：临时分配探针在单线程 Tokio、release 下预先打开两组各 100 条流并预留结果容器，计数窗口中不执行 I/O、等待或析构半部。全局分配器记录 `tokio::io::split` 100 次分配，`Stream::into_split` 0 次。另用两个进程互换新旧客户端与服务端，旧版整流显式 `finish()`，新版写半部 Drop，两个方向均逐字节验证 262151 B 请求、196611 B 响应、EOF 和连接 `flush()`。此项只验证常规收发，不代表旧端支持首帧前的停止请求。
+
 ## 3. 带 RTT 黑盒测试实测（`tests/blackbox_rtt_test.rs`，7/7 通过，2.14s）
 
 默认配置、`cargo test --test blackbox_rtt_test -- --nocapture` 实测数据：
@@ -107,17 +136,20 @@
 
 ## 6. 测试套件与代码覆盖率
 
-- **全量默认测试**：`cargo test --workspace --all-features` 共 **195 passed, 0 failed, 1 ignored**（71 个单元测试、121 个集成测试及 3 个 doctest 通过；限时压测默认忽略）。
-- **行覆盖率**：`cargo llvm-cov --fail-under-lines 80 --summary-only` 在同一 macOS 环境下，连接模块拆分前后为 **98.04% → 98.09%**（未覆盖行 `133 → 128`）。两次都计入原有单元测试，均统计到 574 个函数、9418 个区域。
+- **全量默认测试**：`cargo test --workspace --all-features` 共 **209 passed, 0 failed, 1 ignored**（79 个单元测试、126 个集成测试及 4 个 doctest 通过；限时压测默认忽略）。单独复跑的 `cargo test --doc --all-features` 4/4 通过，不重复计数。
+- **行覆盖率**：macOS 上 `cargo llvm-cov --fail-under-lines 80 --summary-only` 复测通过，行 **98.13%**（6958 行中 130 行未覆盖）、函数 `98.69%`、区域 `97.96%`，含 `src/` 下的单元测试。LLVM 提示 `17 functions have mismatched data`，独立构建的主线也有同类警告；不以覆盖率微小差异判断优劣。
+- **插桩时的 RTT 波动**：一次覆盖率运行中，4 MiB 公网 MTU、100ms RTT 重传 `395/3535 = 11.17%`，超出原有 `10%` 上限。用主线和本次相同插桩配置的 RTT 测试程序按 `ABBA BAAB` 交错复测两组，每版 8 轮均为 7/7；该档重传率中位数 `0.66% → 0.60%`、最高 `4.99% → 4.59%`。完整覆盖率复跑通过，未放宽断言或排除场景。
 
 | 测试套件 | 用例数 | 默认运行 | 覆盖重点 |
 | :--- | ---: | :--- | :--- |
-| 单元测试（`src/`） | 71 | 是 | 协议编解码、重组缓冲、预算池分配/宽限期、可靠状态机、`AutoTuneWindow`、双栈绑定 |
+| 单元测试（`src/`） | 79 | 是 | 协议编解码、重组缓冲、预算池、可靠状态机、`AutoTuneWindow`、双栈绑定、拆分时的取消写入、满通道补 FIN 和信用去重 |
+| 文档测试（`src/lib.rs`） | 4 | 是 | 公开 API 示例，含同流跨任务写入和并发接收 |
 | `tests/smoke_test.rs` | 2 | 是 | 基础收发与优雅关闭、非法配置与畸形包容错 |
 | `tests/blackbox_functional_test.rs` | 10 | 是 | 双向半关闭、多流独立、统计与迁移、空闲超时、自定义分片与在途上限 |
 | `tests/blackbox_boundary_test.rs` | 12 | 是 | 配置校验边界矩阵、协议极端字段与 2500 轮确定性 fuzz、缓冲重叠模型校验 |
 | `tests/blackbox_concurrency_test.rs` | 6 | 是 | 多客户端多流并发、同 stream ID 竞态、并发 flush、连接上限与丢包并发 |
 | `tests/blackbox_flow_control_test.rs` | 12 | 是 | 不读内存有界、丢弃流、多流与连接总窗口、共享收发池重平衡、accept 队列 |
+| `tests/blackbox_stream_split_test.rs` | 5 | 是 | 跨任务全双工、满窗丢弃读半部后反向回包、自动 FIN 后读完响应、首帧前停止发送、整窗迟到后下一条流恢复 |
 | `tests/blackbox_rtt_test.rs` | 7 | 是 | 10–300ms RTT 回显/批量/流控、PMTU 预热、200ms TLP、公网 MTU 4 MiB、50ms 单连 16 MiB 弹性突破 |
 | `tests/blackbox_elastic_budget_test.rs` | 10 | 是 | 单连 60% 封顶、多连均分与突发新连平滑收缩、收发双向快扩与折半衰减、慢读护栏、显式 `Some` 覆盖、200ms 高 RTT 稳定、竞争防陈旧目标瞬跳 |
 | `tests/blackbox_dualstack_test.rs` | 14 | 是 | IPv4+IPv6 双栈绑定/回滚、`IPV6_V6ONLY`、跨族迁移、同 CID 并发首包、共享连接限额 |
@@ -135,6 +167,10 @@
 cargo test --workspace --all-features
 cargo test --doc --all-features
 cargo llvm-cov --fail-under-lines 80 --summary-only
+
+# 流拆分：Actor 单元回归及真实 UDP 黑盒
+cargo test --lib connection::actor::test_cases::split
+cargo test --test blackbox_stream_split_test
 
 # 带 RTT 黑盒测试（10–300ms）与动态弹性扩缩容黑盒测试
 cargo test --test blackbox_rtt_test -- --nocapture

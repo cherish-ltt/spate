@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use socket2::SockAddr;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -171,7 +171,8 @@ struct ConnectionActor {
     accept_stream_tx: mpsc::UnboundedSender<Stream>,
     reliability: ReliabilityState,
     streams: FxHashMap<u64, StreamState>,
-    closed_streams: FxHashSet<u64>,
+    // 已退役 ID → 已归还连接信用的末偏移。已见 FIN 时无需再结算迟到数据。
+    closed_streams: FxHashMap<u64, u64>,
     send_buf: BytesMut,
     merge_slab: BytesMut,
     tx_batch: Vec<PendingTx>,
@@ -185,6 +186,7 @@ struct ConnectionActor {
     ready_send_streams: VecDeque<u64>,
     pending_max_stream_data: BTreeSet<u64>,
     pending_stop_sending: BTreeSet<u64>,
+    early_peer_stops: BTreeSet<u64>,
     pending_max_data: bool,
     sent_max_data: u64,
     conn_adv_read: u64,
@@ -276,7 +278,7 @@ impl ConnectionActor {
             accept_stream_tx,
             reliability,
             streams: FxHashMap::default(),
-            closed_streams: FxHashSet::default(),
+            closed_streams: FxHashMap::default(),
             send_buf: BytesMut::new(),
             merge_slab: BytesMut::new(),
             tx_batch: Vec::new(),
@@ -290,6 +292,7 @@ impl ConnectionActor {
             ready_send_streams: VecDeque::new(),
             pending_max_stream_data: BTreeSet::new(),
             pending_stop_sending: BTreeSet::new(),
+            early_peer_stops: BTreeSet::new(),
             pending_max_data: true,
             sent_max_data: 0,
             conn_adv_read: 0,
@@ -560,7 +563,7 @@ impl ConnectionActor {
         match cmd {
             ConnCmd::OpenStream { stream_id, reply } => {
                 let res = if self.streams.contains_key(&stream_id)
-                    || self.closed_streams.contains(&stream_id)
+                    || self.closed_streams.contains_key(&stream_id)
                 {
                     Err(io::Error::new(io::ErrorKind::AlreadyExists, "stream already exists"))
                 } else if self.streams.len() >= self.config.max_concurrent_streams {
@@ -578,6 +581,10 @@ impl ConnectionActor {
                 let _ = reply.send(Ok(()));
             },
             ConnCmd::Flush { reply } => {
+                // 命令通道可能先于 Drop 通知被轮询，不能让 flush 越过补发的 FIN。
+                if self.conn_flow.dropped_dirty.load(Ordering::Acquire) {
+                    self.process_stream_signals();
+                }
                 if self.is_flushed() {
                     let _ = reply.send(Ok(()));
                 } else {
@@ -601,11 +608,14 @@ impl ConnectionActor {
     fn add_stream(&mut self, stream_id: u64) -> Stream {
         let (app_tx, app_rx) = mpsc::unbounded_channel();
         self.update_stream_limits();
-        let shared = StreamShared::new(self.stream_send_limit, self.conn_flow.clone());
+        let shared = StreamShared::new(stream_id, self.stream_send_limit, self.conn_flow.clone());
         self.streams.insert(stream_id, StreamState::new(app_tx, shared.clone()));
         self.metrics.active_streams.store(self.streams.len(), Ordering::Relaxed);
         self.pending_max_stream_data.insert(stream_id);
-        Stream::new(stream_id, app_rx, self.write_tx.clone(), shared)
+        if self.early_peer_stops.remove(&stream_id) {
+            self.handle_stop_sending(stream_id);
+        }
+        Stream::new(app_rx, self.write_tx.clone(), shared)
     }
 
     fn retire_if_done(&mut self, stream_id: u64) {
@@ -626,7 +636,9 @@ impl ConnectionActor {
         };
         self.metrics.active_streams.store(self.streams.len(), Ordering::Relaxed);
         self.conn_ooo_bytes = self.conn_ooo_bytes.saturating_sub(state.recv_buf.ooo_bytes());
-        self.closed_streams.insert(stream_id);
+        let credited =
+            if state.recv_stopped && !state.peer_fin_seen { state.bytes_read } else { u64::MAX };
+        self.closed_streams.insert(stream_id, credited);
         self.ready_send_streams.retain(|&id| id != stream_id);
         self.blocked_send_streams.remove(&stream_id);
         self.pending_max_stream_data.remove(&stream_id);
@@ -670,6 +682,7 @@ impl ConnectionActor {
     fn is_flushed(&self) -> bool {
         self.reliability.inflight_len() == 0
             && self.write_rx.is_empty()
+            && self.pending_stop_sending.is_empty()
             && self.ready_send_streams.is_empty()
             && self.blocked_send_streams.is_empty()
             && self.streams.values().all(|s| s.send_queue.is_empty() && !s.fin_queued)

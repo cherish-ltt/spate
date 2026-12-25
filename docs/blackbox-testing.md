@@ -1,6 +1,6 @@
 # 黑盒测试报告（`spate-udp`）
 
-本文记录公开接口的测试覆盖、回归用例和运行命令。第 1–3 节按未发布的无锁遥测改动更新；第 4 节为既有缺陷记录，第 5 节保留历史阶梯压测数据，不计入本轮测试。已发布版本的按字节窗口与弹性预算实测见 [v0.3.2026122406 更新日志](update/v0.3.2026122406.md)。
+本文记录公开接口的测试覆盖、回归用例和运行命令。第 1 节保留无锁遥测单项对照（不含流读写分离），两项合并后的测试汇总见[基准与验证报告](benchmarks.md#6-测试套件与代码覆盖率)。第 2–3 节列出测试文件和覆盖范围，第 4 节为既有缺陷记录，第 5 节保留历史阶梯压测数据，不计入本轮测试。已发布版本的按字节窗口与弹性预算实测见 [v0.3.2026122406 更新日志](update/v0.3.2026122406.md)。
 
 ## 1. 测试概况
 
@@ -19,7 +19,7 @@
 
 | 用例 | `77e63c6` | `68c0308` | 失败表现 |
 | :--- | ---: | ---: | :--- |
-| 50ms 单连接（`blackbox_rtt_test`） | 6/32 | 7/32 | 数据完整，`cwnd_bytes` 未超过 2 MiB，详见[基准报告第 2.5 节](benchmarks.md) |
+| 50ms 单连接（`blackbox_rtt_test`） | 6/32 | 7/32 | 数据完整，`cwnd_bytes` 未超过 2 MiB，详见[基准报告第 2.6 节](benchmarks.md) |
 | 40ms 多流（`blackbox_elastic_budget_test`） | 2/4 | 4/4 | 两条流长度、摘要校验通过，但 `cwnd_bytes = 2097152`，未严格超过 2 MiB |
 | 30ms 突发连接（同上） | 4/4 | 4/4 | 等待新增连接任务时触发 `burst conn timeout`（20s） |
 
@@ -35,6 +35,7 @@
 | [`tests/blackbox_boundary_test.rs`](../tests/blackbox_boundary_test.rs) | 12 | 是 | 边界、畸形输入、协议编解码、乱序缓冲、动态预算精确阈值校验（`max_connections` 与 `send_budget_ratio` 边界） |
 | [`tests/blackbox_concurrency_test.rs`](../tests/blackbox_concurrency_test.rs) | 6 | 是 | 并发竞争、丢包、连接限额 |
 | [`tests/blackbox_flow_control_test.rs`](../tests/blackbox_flow_control_test.rs) | 12 | 是 | Issue #14/#15/#19：服务端不读内存有界并恢复读取完整；丢弃流释放额度并对端停发；多流独立阻塞；连接级总窗口约束全部流；发送缓冲预算 128 KiB 阻塞与 ACK 释放；默认单流发送预算 2 MiB 阻塞与 ACK 释放；默认每连接发送预算 2 MiB 约束多流；单流 1 MiB 与第二流加入回落每流 512 KiB 动态升降级；两连接共享 512 KiB 发送池（各 256 KiB）并在空闲释放后唤醒扩容至 512 KiB；发送份额下调保留已接受数据；两连接共享 512 KiB 接收池（各 256 KiB）并在空闲释放后扩容至 512 KiB；accept 队列满拒绝新连接并恢复 |
+| [`tests/blackbox_stream_split_test.rs`](../tests/blackbox_stream_split_test.rs) | 5 | 是 | `max_concurrent_streams = 1`、64 KiB 收发上限下的跨任务双向传输、满窗丢弃读半部唤醒写方、写半部自动 FIN 后读响应、首帧前停止发送、整窗迟到后新流恢复 |
 | [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 7 | 是 | 10/50/100/200/300ms 回显、128 KiB 单向传输、256 KiB 流控窗口更新、PMTU 预热合并、200ms 尾包恢复、4 MiB 公网 MTU、50ms 单连接 16 MiB 弹性窗口 |
 | [`tests/blackbox_elastic_budget_test.rs`](../tests/blackbox_elastic_budget_test.rs) | 10 | 是 | 单连接封顶、多连接重平衡、收发窗口快扩慢缩、显式上限、慢读与高 RTT |
 | [`tests/blackbox_dualstack_test.rs`](../tests/blackbox_dualstack_test.rs) | 14 | 是 | Issue #7：IPv4+IPv6 双栈同端口/通配/显式端口/反向入参、跨 socket 共享限额与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、非法监听地址与冲突回滚、IPv4-mapped 规范化与 `AddrNotAvailable`、跨族 ping-pong 迁移 ingress socket、同 CID 双 socket 及 16 原始 socket 并发只 accept 一次、并发 close/循环重绑/Drop 释放 |
@@ -68,6 +69,7 @@ cargo test --test blackbox_functional_test
 cargo test --test blackbox_boundary_test
 cargo test --test blackbox_concurrency_test
 cargo test --test blackbox_flow_control_test -- --nocapture
+cargo test --test blackbox_stream_split_test
 cargo test --test blackbox_rtt_test -- --nocapture
 cargo test --test blackbox_elastic_budget_test
 cargo test --test blackbox_dualstack_test

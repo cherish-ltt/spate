@@ -33,7 +33,8 @@
 - **高丢包快恢复**：动态惰性 PTO 定时器、约 `2×RTT` 的 Tail Loss Probe、冗余 ACK 历史、非拥塞随机丢包下温和收敛 `cwnd` 与尾部冗余；单连接在途字节上限 `max_inflight_bytes` 默认 `None`（随动态发送缓冲自动弹性突破，亦可显式设硬封顶）。
 - **CID 无状态连接迁移**：基于 64 位 Connection ID（`CID`）路由，客户端切换端口或网络后服务端自动更新对端地址与 ingress socket，传输无缝继续。
 - **全局动态弹性流控与内存有界**：`global_buffer_bytes`（默认 `256 MiB`）按 `send_budget_ratio`（默认 `50%`）拆分为发送池与接收池，多连接按活跃连接数满额均分，单连接最高占单向池 `single_conn_budget_ratio`（默认 `60%`，保留 `40%` 突发热备）；每连接 `max_send_buffer_bytes` / `max_conn_recv_bytes` / `max_inflight_bytes` 默认均为 `None`（收发双向从 `2 MiB` 起步按真实吞吐快扩慢缩，单连接/单流在低并发下可自动突破至池子 `60%` 上限，慢连接自动压在 `2 MiB` 且连续低利用温和折半回落，保底 `64 KiB`；需要强控单连接上限时可显式传 `Some(...)`）。连接内每流按活跃流数均分连接预算与接收窗口（发送流保底 `16 KiB`，接收流保底 `64 KiB`，单条活跃流独享连接 `100%`）。失活宽限期随链路 RTT 自适应（`max(10ms, 2×srtt)`，上限 `1.5s`）；配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测，超窗帧严格丢弃且不回 ACK，由发送端可靠重传恢复。配合 `max_accept_backlog`（默认 `1024`）、`max_connections = 1024` 与 `max_concurrent_streams`（默认 `256`），避免慢消费者或无人 `accept` 时内存无界增长。线协议扩展不兼容旧版对端。
-- **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、动态接收窗口与发送预算、空闲超时、`ConnectionClose` 优雅关闭与无锁原子指标 `ConnectionStats` / `EndpointStats`；超窗帧丢弃且不回 ACK，由发送端可靠重传恢复。
+- **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、动态接收窗口与发送预算、空闲超时和 `ConnectionClose` 优雅关闭；超窗帧丢弃且不回 ACK，由发送端可靠重传恢复。
+- **[无锁遥测](docs/production-guide.md#3-实时遥测)**：`ConnectionStats` 可查看活跃流数、在途字节、当前分块上限和最小 RTT；`EndpointStats` 可查看入站连接准入数与因容量不足被拒的尝试次数。
 
 ## 构建与运行
 

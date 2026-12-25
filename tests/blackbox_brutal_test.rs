@@ -104,6 +104,7 @@ async fn brutal_pmtu_probe_blackholed_falls_back_and_transfers() {
             "normal stream frame exceeded base chunk size"
         );
         assert!(conn.stats().packets_retransmitted > 0, "probe loss should be retransmitted");
+        assert_eq!(conn.stats().pmtu_chunk_size, 1337, "未确认的探测包不能升档");
         client.close().await;
     })
     .await

@@ -22,8 +22,9 @@ pub(super) fn validate_close_reason(reason: &[u8]) -> io::Result<()> {
     })
 }
 
-/// Snapshot of real-time connection telemetry counters.
+/// [`Connection::stats`] 返回的无锁快照。各字段独立采样，解构时请使用 `..`。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ConnectionStats {
     pub packets_sent: u64,
     pub packets_received: u64,
@@ -32,7 +33,15 @@ pub struct ConnectionStats {
     pub packets_retransmitted: u64,
     pub migrations: u64,
     pub srtt_us: u64,
+    /// 连接建立以来最小的 RTT 样本（微秒），尚无样本时为 0。
+    pub min_rtt_us: u64,
     pub cwnd_bytes: usize,
+    /// 可靠性层当前跟踪的在途字节，包含协议头、可靠控制帧和未确认的副本。
+    pub inflight_bytes: usize,
+    /// 当前占用并发配额的双向流数，包括仅一侧结束的流。
+    pub active_streams: usize,
+    /// 当前路径已生效的流数据分块上限（字节），不含包头、帧头或未确认的探测目标。
+    pub pmtu_chunk_size: usize,
     /// Bytes currently counted against the connection send buffer budget: accepted but not yet
     /// contiguously acknowledged by the peer.
     pub send_buffered_bytes: usize,
@@ -53,14 +62,21 @@ pub(super) struct ConnectionMetrics {
     pub(super) migrations: AtomicU64,
     pub(super) srtt_us: AtomicU64,
     pub(super) cwnd_bytes: AtomicUsize,
-    pub(super) closed: AtomicBool,
+    pub(super) inflight_bytes: AtomicUsize,
     pub(super) send_buffered: AtomicUsize,
     pub(super) recv_buffered: AtomicUsize,
+    pub(super) min_rtt_us: AtomicU64,
+    pub(super) active_streams: AtomicUsize,
+    pub(super) pmtu_chunk_size: AtomicUsize,
+    pub(super) closed: AtomicBool,
 }
 
 impl ConnectionMetrics {
     pub(super) fn snapshot(&self) -> ConnectionStats {
         let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        // 对端关闭时 Actor 可能还在收尾最后一批报文，已关闭的连接不再占用流和在途配额。
+        let closed = self.closed.load(Ordering::Acquire);
+        let live = |a: &AtomicUsize| if closed { 0 } else { a.load(Ordering::Relaxed) };
         ConnectionStats {
             packets_sent: l(&self.pkts_sent),
             packets_received: l(&self.pkts_recv),
@@ -69,7 +85,11 @@ impl ConnectionMetrics {
             packets_retransmitted: l(&self.retx),
             migrations: l(&self.migrations),
             srtt_us: l(&self.srtt_us),
+            min_rtt_us: l(&self.min_rtt_us),
             cwnd_bytes: self.cwnd_bytes.load(Ordering::Relaxed),
+            inflight_bytes: live(&self.inflight_bytes),
+            active_streams: live(&self.active_streams),
+            pmtu_chunk_size: self.pmtu_chunk_size.load(Ordering::Relaxed),
             send_buffered_bytes: self.send_buffered.load(Ordering::Relaxed),
             recv_buffered_bytes: self.recv_buffered.load(Ordering::Relaxed),
         }

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -263,17 +263,24 @@ enum DemuxCmd {
     },
 }
 
-/// Snapshot of endpoint-level telemetry counters.
+/// [`Endpoint::stats`] 返回的无锁快照。各字段独立采样，解构时请使用 `..`。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EndpointStats {
     pub active_connections: usize,
     pub accept_backlog: usize,
+    /// 累计获准进入 `accept` 队列的入站连接数，不含本端主动建立的连接。
+    pub connections_accepted: u64,
+    /// 因连接或 `accept` 队列满而拒绝的新连接尝试次数。同一 CID 重试可多次计入。
+    pub connections_rejected: u64,
 }
 
 #[derive(Default)]
 struct EndpointMetrics {
     active_connections: AtomicUsize,
     accept_backlog: AtomicUsize,
+    connections_accepted: AtomicU64,
+    connections_rejected: AtomicU64,
 }
 
 impl EndpointMetrics {
@@ -281,6 +288,8 @@ impl EndpointMetrics {
         EndpointStats {
             active_connections: self.active_connections.load(Ordering::Relaxed),
             accept_backlog: self.accept_backlog.load(Ordering::Relaxed),
+            connections_accepted: self.connections_accepted.load(Ordering::Relaxed),
+            connections_rejected: self.connections_rejected.load(Ordering::Relaxed),
         }
     }
 }
@@ -603,24 +612,27 @@ impl DemuxRouter {
             self.routes.retain(|_, tx| !tx.is_closed());
             self.sync_active_connections();
             if self.routes.len() >= self.config.max_connections {
+                self.metrics.connections_rejected.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
         }
-        if self.accept_tx.is_closed() || self.accept_tx.capacity() == 0 {
-            return false;
-        }
+        // 仅在新 CID 通过校验后预留队列位置，确保在唤醒 accept() 前即可提交计数，无需回滚。
+        let permit = match self.accept_tx.clone().try_reserve_owned() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.metrics.connections_rejected.fetch_add(1, Ordering::Relaxed);
+                return false;
+            },
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        };
         let connected = self.connected_peers[socket_idx] == Some(src_addr);
         let (pkt_tx, conn) = self.open_route(cid, src_addr, socket_idx, (true, connected));
         let mut batch = take_pkt_batch(&self.batch_pool);
         batch.push(self.inbound_datagram(socket_idx, src_addr, datagram));
         let _ = pkt_tx.try_send(batch);
+        self.metrics.connections_accepted.fetch_add(1, Ordering::Relaxed);
         self.metrics.accept_backlog.fetch_add(1, Ordering::Relaxed);
-        if self.accept_tx.try_send(conn).is_err() {
-            self.metrics.accept_backlog.fetch_sub(1, Ordering::Relaxed);
-            self.routes.remove(&cid);
-            self.sync_active_connections();
-            return false;
-        }
+        permit.send(conn);
         self.has_accepted_inbound[socket_idx] = true;
         true
     }
@@ -1051,7 +1063,11 @@ mod tests {
             .encode(&mut buf99)
             .unwrap();
         let dg99 = buf99.freeze();
+        // 畸形包、已有路由上的数据及路由通道满都不是接入拒绝。
+        assert_eq!(router.metrics.snapshot().connections_accepted, 1);
+        assert_eq!(router.metrics.snapshot().connections_rejected, 0);
         assert!(!router.dispatch(0, src, dg99.clone()));
+        assert_eq!(router.metrics.snapshot().connections_rejected, 1);
 
         // Closed routes are purged before enforcing the connection limit.
         router.routes.clear();
@@ -1432,11 +1448,25 @@ mod tests {
         assert_eq!(metrics.snapshot().active_connections, 1);
         assert_eq!(metrics.snapshot().accept_backlog, 1);
 
-        assert!(!router.dispatch(0, src, datagram(43)));
+        // 队列已满时，未知 CID 的纯 ACK 不计入拒绝；同一 CID 的每次接入重试单独计数。
+        let mut ack = BytesMut::new();
+        Packet {
+            header: crate::protocol::PacketHeader { cid: 43, pn: 1 },
+            frames: vec![crate::protocol::Frame::Ack { largest_acked: 1, acked_pns: vec![] }],
+        }
+        .encode(&mut ack)
+        .unwrap();
+        assert!(!router.dispatch(0, src, ack.freeze()));
+        assert_eq!(metrics.snapshot().connections_rejected, 0);
+        for attempts in 1..=2 {
+            assert!(!router.dispatch(0, src, datagram(43)));
+            assert_eq!(metrics.snapshot().connections_rejected, attempts);
+        }
         assert_eq!(router.routes.len(), 1);
         assert!(!router.routes.contains_key(&43));
         assert_eq!(metrics.snapshot().active_connections, 1);
         assert_eq!(metrics.snapshot().accept_backlog, 1);
+        assert_eq!(metrics.snapshot().connections_accepted, 1);
 
         let _first = accept_rx.try_recv().unwrap();
         metrics.accept_backlog.fetch_sub(1, Ordering::Relaxed);
@@ -1444,5 +1474,11 @@ mod tests {
         assert_eq!(router.routes.len(), 2);
         assert_eq!(metrics.snapshot().active_connections, 2);
         assert_eq!(metrics.snapshot().accept_backlog, 1);
+        assert_eq!(metrics.snapshot().connections_accepted, 2);
+
+        accept_rx.close();
+        assert!(!router.dispatch(0, src, datagram(44)));
+        assert_eq!(metrics.snapshot().connections_rejected, 2);
+        assert_eq!(metrics.snapshot().connections_accepted, 2);
     }
 }

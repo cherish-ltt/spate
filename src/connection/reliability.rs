@@ -114,6 +114,9 @@ impl ReliabilityState {
     pub fn srtt(&self) -> Option<Duration> {
         self.srtt
     }
+    pub(super) fn min_rtt(&self) -> Option<Duration> {
+        self.min_rtt
+    }
 
     #[inline]
     pub(crate) fn insert_inflight(

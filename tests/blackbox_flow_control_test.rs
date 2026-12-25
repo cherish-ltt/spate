@@ -717,10 +717,16 @@ async fn flow_control_accept_backlog_limits_and_recovers() {
         streams.push(stream);
     }
     wait_until(
-        || server.stats().accept_backlog == 2 && server.stats().active_connections == 2,
-        "accept backlog to fill",
+        || {
+            let stats = server.stats();
+            stats.accept_backlog == 2
+                && stats.active_connections == 2
+                && stats.connections_rejected > 0
+        },
+        "队列满后拒绝新连接",
     )
     .await;
+    assert_eq!(server.stats().connections_accepted, 2);
     assert_eq!(server.stats().accept_backlog, 2);
     assert_eq!(server.stats().active_connections, 2);
 
@@ -739,6 +745,8 @@ async fn flow_control_accept_backlog_limits_and_recovers() {
         .expect("server accept third");
     accepted.push(third);
     assert_eq!(server.stats().active_connections, 3);
+    assert_eq!(server.stats().connections_accepted, 3);
+    assert!(server.stats().connections_rejected > 0);
     for conn in accepted {
         let mut stream = timeout(Duration::from_secs(5), conn.accept_stream())
             .await

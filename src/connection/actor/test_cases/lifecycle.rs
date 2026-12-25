@@ -1,0 +1,393 @@
+use std::sync::atomic::AtomicBool;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::*;
+use crate::protocol::MAX_CLOSE_REASON_LEN;
+
+#[tokio::test]
+async fn actor_commands_streams_flush_and_close() {
+    let mut h = make_actor(EndpointConfig::default()).await;
+    let (tx, rx) = oneshot::channel();
+    assert!(!h.actor.handle_cmd(ConnCmd::OpenStream { stream_id: 1, reply: tx }).await);
+    let _stream = rx.await.unwrap().unwrap();
+    let (tx, rx) = oneshot::channel();
+    h.actor.handle_cmd(ConnCmd::OpenStream { stream_id: 1, reply: tx }).await;
+    assert_eq!(rx.await.unwrap().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+
+    h.actor.config.max_concurrent_streams = 1;
+    let (tx, rx) = oneshot::channel();
+    h.actor.handle_cmd(ConnCmd::OpenStream { stream_id: 2, reply: tx }).await;
+    assert!(rx.await.unwrap().is_err());
+    h.actor.config.max_concurrent_streams = 1024;
+
+    let (tx, rx) = oneshot::channel();
+    h.actor.handle_cmd(ConnCmd::Flush { reply: tx }).await;
+    rx.await.unwrap().unwrap();
+
+    let pn = h.actor.reliability.alloc_pn();
+    h.actor.reliability.on_packet_sent(
+        pn,
+        Instant::now(),
+        vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"z") }],
+    );
+    let (tx, rx) = oneshot::channel();
+    h.actor.handle_cmd(ConnCmd::Flush { reply: tx }).await;
+    assert!(!h.actor.flush_waiters.is_empty());
+    h.actor.reliability.inflight_packets.clear();
+    h.actor.maybe_notify_flush_waiters();
+    rx.await.unwrap().unwrap();
+
+    let (tx, rx) = oneshot::channel();
+    let over_limit = h
+        .actor
+        .handle_cmd(ConnCmd::Close {
+            error_code: 3,
+            reason: Bytes::from(vec![b'x'; MAX_CLOSE_REASON_LEN + 1]),
+            reply: tx,
+        })
+        .await;
+    assert!(!over_limit);
+    assert_eq!(rx.await.unwrap().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(!h.actor.metrics.closed.load(Ordering::Acquire));
+
+    let pn2 = h.actor.reliability.alloc_pn();
+    h.actor.reliability.on_packet_sent(
+        pn2,
+        Instant::now(),
+        vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"y") }],
+    );
+    let (tx, rx) = oneshot::channel();
+    h.actor.handle_cmd(ConnCmd::Flush { reply: tx }).await;
+    h.actor.terminate_actor();
+    assert_eq!(rx.await.unwrap().unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+
+    let (tx, rx) = oneshot::channel();
+    let closed = h
+        .actor
+        .handle_cmd(ConnCmd::Close { error_code: 3, reason: Bytes::from_static(b"bye"), reply: tx })
+        .await;
+    assert!(closed);
+    rx.await.unwrap().unwrap();
+    assert!(h.actor.metrics.closed.load(Ordering::Acquire));
+    let pkt = recv_packet(&h.peer).await;
+    assert!(matches!(pkt.frames.as_slice(), [Frame::ConnectionClose { error_code: 3, .. }]));
+
+    let mut h_filt = make_actor(EndpointConfig {
+        outbound_filter: Some(Arc::new(|_, _| false)),
+        ..EndpointConfig::default()
+    })
+    .await;
+    h_filt.actor.send_close_packet(1, Bytes::from_static(b"drop"), Instant::now()).await.unwrap();
+    assert_eq!(h_filt.actor.metrics.snapshot().packets_sent, 0);
+
+    let mut h_conn = make_actor(EndpointConfig::default()).await;
+    h_conn.actor.socket.connect(h_conn.actor.peer_addr).await.unwrap();
+    h_conn.actor.is_connected = true;
+    h_conn.actor.send_close_packet(9, Bytes::from_static(b"conn"), Instant::now()).await.unwrap();
+    assert!(matches!(
+        recv_packet(&h_conn.peer).await.frames.as_slice(),
+        [Frame::ConnectionClose { error_code: 9, .. }]
+    ));
+}
+
+#[tokio::test]
+async fn actor_migrate_socket_readers_forward_packets() {
+    let mut h = make_actor(EndpointConfig::default()).await;
+    let new_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let new_addr = new_socket.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel();
+    h.actor
+        .handle_cmd(ConnCmd::MigrateSocket { new_socket: Arc::new(new_socket), reply: tx })
+        .await;
+    rx.await.unwrap().unwrap();
+    assert!(h.actor.own_socket);
+    let cid = h.actor.cid;
+    let _pkt_tx = h.pkt_tx;
+    let mut peer_addr_rx = h.peer_addr_rx;
+    let mut accept_rx = h.accept_rx;
+    let cmd_tx = h.cmd_tx;
+    let handle = tokio::spawn(h.actor.run());
+
+    // Wrong CID is ignored; valid CID stream packet is received directly via own_socket.
+    h.peer
+        .send_to(
+            &encode_pkt(&Packet { header: PacketHeader { cid: cid + 1, pn: 1 }, frames: vec![] }),
+            new_addr,
+        )
+        .await
+        .unwrap();
+    h.peer
+        .send_to(
+            &encode_pkt(&Packet {
+                header: PacketHeader { cid, pn: 2 },
+                frames: vec![Frame::Stream {
+                    stream_id: 1,
+                    offset: 0,
+                    data: Bytes::from_static(b"hi"),
+                }],
+            }),
+            new_addr,
+        )
+        .await
+        .unwrap();
+    let mut st =
+        tokio::time::timeout(Duration::from_secs(1), accept_rx.recv()).await.unwrap().unwrap();
+    let mut buf = [0u8; 2];
+    st.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"hi");
+
+    // Force failed connect so migrated socket takes the unconnected recv_buf_from branch.
+    let v6_sock = UdpSocket::bind("[::1]:0").await.unwrap();
+    let v6_addr = v6_sock.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel();
+    cmd_tx.send(ConnCmd::MigrateSocket { new_socket: Arc::new(v6_sock), reply: tx }).await.unwrap();
+    rx.await.unwrap().unwrap();
+    let raw_v6 = UdpSocket::bind("[::1]:0").await.unwrap();
+    let raw_v6_addr = raw_v6.local_addr().unwrap();
+    raw_v6
+        .send_to(
+            &encode_pkt(&Packet { header: PacketHeader { cid, pn: 4 }, frames: vec![] }),
+            v6_addr,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), peer_addr_rx.changed()).await.unwrap().unwrap();
+    assert_eq!(*peer_addr_rx.borrow(), raw_v6_addr);
+
+    let (tx, rx) = oneshot::channel();
+    cmd_tx.send(ConnCmd::Close { error_code: 0, reason: Bytes::new(), reply: tx }).await.unwrap();
+    rx.await.unwrap().unwrap();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn actor_incoming_packets_migration_streams_and_close() {
+    let mut h = make_actor(EndpointConfig::default()).await;
+    let t0 = Instant::now();
+    let src2: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+    let pkt = Packet {
+        header: PacketHeader { cid: 7, pn: 1 },
+        frames: vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"hi") }],
+    };
+    let mut eofs = Vec::new();
+    assert_eq!(
+        feed_datagram(&mut h.actor, src2, Bytes::from_static(b"bad"), &mut eofs, t0).await,
+        (false, false, 0)
+    );
+    let (saw_ooo, closed, _) =
+        feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
+    assert!(!closed);
+    assert!(!saw_ooo);
+    assert_eq!(h.actor.peer_addr, src2);
+    assert_eq!(h.actor.metrics.snapshot().migrations, 1);
+    assert!(h.actor.reliability.has_pending_acks());
+    let mut stream = h.accept_rx.try_recv().unwrap();
+    let mut buf = [0u8; 2];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"hi");
+
+    h.actor.closed_streams.insert(1);
+    let pkt = Packet {
+        header: PacketHeader { cid: 7, pn: 2 },
+        frames: vec![Frame::Stream { stream_id: 1, offset: 2, data: Bytes::from_static(b"x") }],
+    };
+    let (_, closed, _) = feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
+    assert!(!closed);
+
+    h.actor.recv_conn_window = 1;
+    let before = h.actor.reliability.pending_ack_count();
+    let pkt = Packet {
+        header: PacketHeader { cid: 7, pn: 3 },
+        frames: vec![Frame::Stream {
+            stream_id: 2,
+            offset: 10,
+            data: Bytes::from_static(b"toolong"),
+        }],
+    };
+    let (saw_ooo, _, _) = feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
+    assert!(!saw_ooo);
+    assert_eq!(h.actor.reliability.pending_ack_count(), before);
+    let s2 = h.accept_rx.try_recv().unwrap();
+    drop(s2);
+
+    h.actor.config.max_concurrent_streams = 1;
+    let pkt = Packet {
+        header: PacketHeader { cid: 7, pn: 4 },
+        frames: vec![Frame::Stream { stream_id: 3, offset: 0, data: Bytes::from_static(b"z") }],
+    };
+    let (saw_ooo, _, _) = feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
+    assert!(!saw_ooo);
+    assert_eq!(h.actor.reliability.pending_ack_count(), before);
+    assert!(h.accept_rx.try_recv().is_err());
+
+    let pkt = Packet {
+        header: PacketHeader { cid: 7, pn: 5 },
+        frames: vec![Frame::ConnectionClose { error_code: 0, reason: Bytes::new() }],
+    };
+    let (saw_ooo, closed, _) =
+        feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
+    assert!(closed);
+    assert!(!saw_ooo);
+
+    h.actor.config.max_concurrent_streams = 1024;
+    h.actor.recv_conn_window = 4096;
+    let pkt = Packet {
+        header: PacketHeader { cid: 7, pn: 6 },
+        frames: vec![Frame::Stream { stream_id: 2, offset: 0, data: Bytes::from_static(b"ok") }],
+    };
+    feed_datagram(&mut h.actor, src2, encode_pkt(&pkt), &mut eofs, t0).await;
+    assert!(h.actor.streams.get(&2).unwrap().app_tx.is_none());
+
+    let st = h.actor.streams.get_mut(&1).unwrap();
+    st.fin_sent = true;
+    h.actor.retire_if_done(1);
+    assert!(h.actor.streams.contains_key(&1));
+    assert!(h.actor.streams.get(&1).unwrap().app_tx.is_some());
+    h.actor.streams.get_mut(&1).unwrap().recv_buf.insert(2, Bytes::new());
+    h.actor.retire_if_done(1);
+    assert!(!h.actor.streams.contains_key(&1));
+    assert!(h.actor.closed_streams.contains(&1));
+    h.actor.retire_if_done(999);
+}
+
+#[tokio::test]
+async fn actor_run_loop_pto_ack_timer_and_pending_drain() {
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let (pkt_tx, pkt_rx) = mpsc::channel(16);
+    let drop_first = Arc::new(AtomicBool::new(true));
+    let df = drop_first.clone();
+    let config = EndpointConfig {
+        rto: Duration::from_millis(20),
+        ack_delay: Duration::from_millis(10),
+        ack_batch_threshold: 1000,
+        outbound_filter: Some(Arc::new(move |pkt, _| {
+            !(pkt.frames.iter().any(|f| matches!(f, Frame::Stream { .. }))
+                && df.swap(false, Ordering::Relaxed))
+        })),
+        ..EndpointConfig::default()
+    };
+    let conn = spawn_connection(
+        (42, peer_addr),
+        ConnectionIngress {
+            socket: socket.clone(),
+            listen_sockets: [Some(socket), None],
+            cur_socket_idx: 0,
+            pkt_rx,
+            batch_pool: new_batch_pool(),
+        },
+        config.clone(),
+        (false, false),
+        BudgetPool::new(&config),
+    );
+    let mut stream = conn.open_stream(1).await.unwrap();
+    stream.write_all(b"pto-data").await.unwrap();
+    stream.finish().await.unwrap();
+    let flush_conn = conn.clone();
+    let flush_task = tokio::spawn(async move { flush_conn.flush().await });
+    let mut acked = false;
+    for _ in 0..20 {
+        let pkt = recv_packet(&peer).await;
+        let is_stream = pkt.frames.iter().any(|f| matches!(f, Frame::Stream { .. }));
+        let ack = Packet {
+            header: PacketHeader { cid: 42, pn: 100 },
+            frames: vec![Frame::Ack {
+                largest_acked: pkt.header.pn,
+                acked_pns: vec![pkt.header.pn],
+            }],
+        };
+        pkt_tx
+            .send(vec![InboundDatagram {
+                src_addr: peer_addr,
+                socket_idx: 0,
+                connected: false,
+                datagram: encode_pkt(&ack),
+            }])
+            .await
+            .unwrap();
+        if is_stream {
+            acked = true;
+        }
+        if acked && conn.stats().packets_retransmitted >= 1 {
+            break;
+        }
+    }
+    let res = tokio::time::timeout(Duration::from_secs(2), flush_task).await.unwrap().unwrap();
+    res.unwrap();
+    assert!(conn.stats().packets_retransmitted >= 1);
+
+    let stream_pkt = Packet {
+        header: PacketHeader { cid: 42, pn: 200 },
+        frames: vec![Frame::Stream { stream_id: 2, offset: 0, data: Bytes::from_static(b"in") }],
+    };
+    pkt_tx
+        .send(vec![InboundDatagram {
+            src_addr: peer_addr,
+            socket_idx: 0,
+            connected: false,
+            datagram: encode_pkt(&stream_pkt),
+        }])
+        .await
+        .unwrap();
+    let ack = recv_packet(&peer).await;
+    assert!(matches!(ack.frames[0], Frame::Ack { largest_acked: 200, .. }));
+    drop(conn);
+
+    // Drain ready_send_streams at loop start then exit when cmd channel closes.
+    let mut h = make_actor(EndpointConfig::default()).await;
+    let _s = h.actor.add_stream(1);
+    h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+        stream_id: 1,
+        data: Bytes::from_static(b"drain"),
+    });
+    let ActorHarness { actor, peer, cmd_tx, .. } = h;
+    let handle = tokio::spawn(actor.run());
+    drop(cmd_tx);
+    let pkt = recv_packet(&peer).await;
+    assert!(matches!(pkt.frames[0], Frame::Stream { .. }));
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn actor_drop_closes_budgets_and_wakes_blocked_writer() {
+    let mut h = make_actor(EndpointConfig::default()).await;
+    let mut stream = h.actor.add_stream(1);
+    let conn_flow = h.actor.conn_flow.clone();
+    let stream_shared = h.actor.streams[&1].shared.clone();
+    let metrics = h.actor.metrics.clone();
+    conn_flow.conn_budget.try_reserve(conn_flow.conn_budget.limit()).unwrap();
+    stream_shared.try_reserve_stream(stream_shared.budget.limit()).unwrap();
+
+    let pn = h.actor.reliability.alloc_pn();
+    h.actor.reliability.on_packet_sent(
+        pn,
+        Instant::now(),
+        vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"pending") }],
+    );
+    let (tx, mut rx) = oneshot::channel();
+    h.actor.handle_cmd(ConnCmd::Flush { reply: tx }).await;
+    assert!(rx.try_recv().is_err());
+
+    let writer = tokio::spawn(async move { stream.write_all(b"blocked").await });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!writer.is_finished(), "writer must block on exhausted budgets");
+
+    let ActorHarness { actor, .. } = h;
+    drop(actor);
+
+    let err = tokio::time::timeout(Duration::from_secs(1), writer)
+        .await
+        .expect("blocked writer must wake when actor drops")
+        .expect("writer task panicked")
+        .expect_err("blocked writer must fail after actor drop");
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(rx.await.unwrap().unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    assert!(conn_flow.conn_budget.is_closed());
+    assert!(stream_shared.budget.is_closed());
+    assert!(stream_shared.stopped.load(Ordering::Acquire));
+    assert!(metrics.closed.load(Ordering::Acquire));
+}

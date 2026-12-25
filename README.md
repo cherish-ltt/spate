@@ -133,7 +133,7 @@ async fn main() -> std::io::Result<()> {
 ## 补充文档
 
 - [docs/protocol.md](docs/protocol.md) — 线缆协议格式、帧定义及与 QUIC（RFC 9000）的对照说明
-- [docs/architecture.md](docs/architecture.md) — 并发架构、可靠性状态机与连接迁移流程
+- [docs/architecture.md](docs/architecture.md) — 并发架构、连接模块分工、可靠性状态机与连接迁移流程
 - [docs/production-guide.md](docs/production-guide.md) — 生产配置项、DoS 资源限额、监控指标与系统调优
 - [docs/benchmarks.md](docs/benchmarks.md) — 基准测试复现方法、全量实测数据与调优演进
 - [docs/blackbox-testing.md](docs/blackbox-testing.md) — 黑盒测试覆盖矩阵、缺陷复现与限时阶梯压测实测

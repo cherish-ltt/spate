@@ -546,7 +546,7 @@ impl ConnectionActor {
             self.process_stream_signals();
             let send_now = Instant::now();
             if !self.retx_queue.is_empty() {
-                self.drain_retx_queue(send_now, 32, false).await;
+                self.drain_retx_queue(send_now, 64, false).await;
                 self.sync_reliability_metrics();
             }
             if self.retx_queue.is_empty()
@@ -554,7 +554,7 @@ impl ConnectionActor {
                 && self.can_send_more()
                 && self.can_pace_send(send_now)
             {
-                self.drain_ready_streams(send_now, 32).await;
+                self.drain_ready_streams(send_now, 64).await;
                 self.sync_reliability_metrics();
                 self.maybe_notify_flush_waiters();
             }

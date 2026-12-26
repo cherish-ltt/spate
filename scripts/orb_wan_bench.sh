@@ -23,6 +23,7 @@ SINGLE_LOSS_DIR="data"
 ALLOW_FRAG=0
 RATE_MBPS=100
 QUEUE_LIMIT=10000
+QUEUE_LIMIT_SET=0
 JSON_OUT=""
 MD_OUT=""
 COMPARE_JSON=""
@@ -60,7 +61,7 @@ while [[ $# -gt 0 ]]; do
         --duration-secs) DURATION_SECS="$2"; shift 2 ;;
         --bytes) FIXED_BYTES="$2"; shift 2 ;;
         --rate-mbps) RATE_MBPS="$2"; shift 2 ;;
-        --queue-limit) QUEUE_LIMIT="$2"; shift 2 ;;
+        --queue-limit) QUEUE_LIMIT="$2"; QUEUE_LIMIT_SET=1; shift 2 ;;
         --timeout-secs) TIMEOUT_SECS="$2"; shift 2 ;;
         --rtt) SINGLE_RTT="$2"; shift 2 ;;
         --loss) SINGLE_LOSS="$2"; shift 2 ;;
@@ -102,6 +103,16 @@ if [[ "$(uname -s)" != "Linux" ]]; then
         esac
     done
     exec orb -m "${ORB_MACHINE}" bash -lc 'export SPATE_FEC_MODE="$1"; shift; cd "$1" && shift && exec bash scripts/orb_wan_bench.sh "$@"' -- "${SPATE_FEC_MODE:-}" "${VM_REPO}" "${REWRITTEN_ARGS[@]}"
+fi
+
+# When --rate-mbps > 100 and --queue-limit was not explicitly passed, scale netem queue limit
+# proportionally so high-BDP (e.g. 500 Mbps x 200 ms) links do not suffer spurious netem tail-drops,
+# while preserving the exact default limit=10000 at --rate-mbps 100.
+if [[ "${QUEUE_LIMIT_SET}" -eq 0 && "${RATE_MBPS}" -gt 100 ]]; then
+    QUEUE_LIMIT=$(( (RATE_MBPS * 100) ))
+    if [[ "${QUEUE_LIMIT}" -lt 50000 ]]; then
+        QUEUE_LIMIT=50000
+    fi
 fi
 
 export PATH="/usr/sbin:/sbin:${HOME}/.cargo/bin:${PATH}"

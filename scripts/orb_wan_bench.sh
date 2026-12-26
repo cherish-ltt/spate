@@ -101,7 +101,7 @@ if [[ "$(uname -s)" != "Linux" ]]; then
                 ;;
         esac
     done
-    exec orb -m "${ORB_MACHINE}" bash -lc 'cd "$1" && shift && exec bash scripts/orb_wan_bench.sh "$@"' -- "${VM_REPO}" "${REWRITTEN_ARGS[@]}"
+    exec orb -m "${ORB_MACHINE}" bash -lc 'export SPATE_FEC_MODE="$1"; shift; cd "$1" && shift && exec bash scripts/orb_wan_bench.sh "$@"' -- "${SPATE_FEC_MODE:-}" "${VM_REPO}" "${REWRITTEN_ARGS[@]}"
 fi
 
 export PATH="/usr/sbin:/sbin:${HOME}/.cargo/bin:${PATH}"
@@ -221,7 +221,7 @@ run_one_round() {
     local cli_out="${WORKDIR}/cli_${rtt_ms}_${loss_pct}_${loss_dir}_${round}.log"
     rm -f "${srv_out}" "${cli_out}"
 
-    sudo ip netns exec "${NS_S}" "${BIN_PATH}" server \
+    sudo env "SPATE_FEC_MODE=${SPATE_FEC_MODE:-}" ip netns exec "${NS_S}" "${BIN_PATH}" server \
         --bind "${IP_S}:0" \
         --timeout-secs "${TIMEOUT_SECS}" \
         >"${srv_out}" 2>&1 &
@@ -257,7 +257,7 @@ run_one_round() {
     fi
 
     local cli_rc=0
-    sudo ip netns exec "${NS_C}" "${BIN_PATH}" client \
+    sudo env "SPATE_FEC_MODE=${SPATE_FEC_MODE:-}" ip netns exec "${NS_C}" "${BIN_PATH}" client \
         --connect "${ready_addr}" \
         "${payload_args[@]}" \
         --seed "${seed}" \

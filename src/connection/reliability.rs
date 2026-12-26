@@ -353,6 +353,18 @@ impl ReliabilityState {
     pub(super) fn pacing_rate_bps(&self) -> Option<f64> {
         self.fast_loss_threshold.and_then(|_| self.bbr.pacing_rate_bps())
     }
+    /// Observed non-congestive loss rate (0.0..=1.0), returning 0.0 while bottleneck queuing
+    /// is detected so adaptive FEC never amplifies congestive loss.
+    #[inline]
+    pub(super) fn non_congested_loss_rate(&self) -> f64 {
+        if self.fast_loss_threshold.is_some() {
+            if self.bbr.is_non_congested(self.srtt) { self.bbr.loss_rate() } else { 0.0 }
+        } else if !self.is_congested() {
+            (self.loss_ewma as f64) / 1024.0
+        } else {
+            0.0
+        }
+    }
     #[inline]
     pub(super) fn mark_app_limited(&mut self) {
         let until = self.delivered_bytes.saturating_add(self.inflight_bytes as u64);
@@ -412,22 +424,8 @@ impl ReliabilityState {
     }
 
     /// Reassigns an in-flight retransmission's PN to the newest monotonic PN right before
-    /// wire transmission (keeping its duplicate group and `sent_at` accurate). If `old_pn` is
-    /// already the newest PN, only refreshes `sent_at`.
+    /// wire transmission (keeping its duplicate group and `sent_at` accurate).
     pub(crate) fn reassign_inflight_pn(&mut self, old_pn: u64, now: Instant) -> u64 {
-        if old_pn + 1 == self.next_pn {
-            if let Some((sent_at, _, _)) = self.inflight_packets.get_mut(&old_pn) {
-                *sent_at = now;
-                let meta = SendMeta {
-                    delivered_at_send: self.delivered_bytes,
-                    delivered_time_at_send: self.delivered_time.unwrap_or(now),
-                    first_sent_time: self.first_sent_time.unwrap_or(now),
-                    is_app_limited: self.app_limited_until > self.delivered_bytes,
-                };
-                self.send_meta.insert(old_pn, meta);
-            }
-            return old_pn;
-        }
         let Some((_, wire_bytes, frames)) = self.remove_inflight(old_pn) else {
             return old_pn;
         };

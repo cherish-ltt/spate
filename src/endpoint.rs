@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::budget::{BudgetPool, RECV_CONN_FLOOR, SEND_CONN_FLOOR, broken_pipe, pool_split};
-use crate::connection::{Connection, ConnectionIngress, spawn_connection};
+use crate::connection::{Connection, ConnectionIngress, FecMode, spawn_connection};
 use crate::protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
 use crate::udp_batch::{RxSlab, try_recv_batch};
 
@@ -176,6 +176,8 @@ pub struct EndpointConfig {
     /// 可选的空闲保活间隔（默认 `None`）。须为正值且短于已配置的 `idle_timeout`。
     /// 仅在无可靠报文在途时重发当前 `MaxData` 通告；探测本身不延长本端空闲时限。
     pub keep_alive_interval: Option<Duration>,
+    /// Systematic XOR FEC redundancy mode (defaults to [`FecMode::Off`]).
+    pub fec_mode: FecMode,
     pub log_migrations: bool,
     pub outbound_filter: Option<OutboundFilter>,
 }
@@ -210,6 +212,7 @@ impl Default for EndpointConfig {
             max_accept_backlog: 1_024,
             idle_timeout: Some(Duration::from_secs(30)),
             keep_alive_interval: None,
+            fec_mode: FecMode::Off,
             log_migrations: false,
             outbound_filter: None,
         }
@@ -237,6 +240,7 @@ impl EndpointConfig {
             || self.max_send_buffer_bytes == Some(0)
             || self.max_accept_backlog == 0
             || self.idle_timeout.is_some_and(|d| d.is_zero())
+            || !self.fec_mode.is_valid()
         {
             return Err(invalid_input("invalid endpoint configuration limit"));
         }

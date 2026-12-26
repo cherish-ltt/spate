@@ -29,6 +29,9 @@ pub const FRAME_TYPE_WINDOW_PROBE: u8 = 0x07;
 /// Frame type identifier for [`Frame::PmtuProbe`].
 pub const FRAME_TYPE_PMTU_PROBE: u8 = 0x08;
 
+/// Frame type identifier for [`Frame::FecParity`].
+pub const FRAME_TYPE_FEC_PARITY: u8 = 0x09;
+
 /// Flag bit in [`Frame::Ack`] indicating a trailing 128-bit dense bitmap is present.
 pub const ACK_FLAG_HAS_BITMAP: u8 = 0x01;
 
@@ -202,6 +205,16 @@ pub enum Frame {
     /// Isolated DPLPMTUD probe frame (`0x08`) carrying `padding` zero bytes; ack-eliciting but
     /// carries no application data and never consumes flow-control credit.
     PmtuProbe { padding: u16 },
+    /// Systematic XOR FEC parity frame (`0x09`) covering `group_k` consecutive single-stream
+    /// packets starting at `base_pn`. Non-ack-eliciting and never retransmitted.
+    FecParity {
+        base_pn: u64,
+        group_k: u8,
+        stream_id: u64,
+        xor_offset: u64,
+        xor_len: u16,
+        parity_data: Bytes,
+    },
 }
 
 /// A complete spate UDP packet.
@@ -328,6 +341,7 @@ impl Frame {
             Frame::StopSending { .. } => 9,
             Frame::WindowProbe { .. } => 9,
             Frame::PmtuProbe { padding } => 3 + *padding as usize,
+            Frame::FecParity { parity_data, .. } => 30 + parity_data.len(),
         }
     }
 
@@ -424,6 +438,27 @@ impl Packet {
                     buf.put_u16(*padding);
                     buf.put_bytes(0, *padding as usize);
                 },
+                Frame::FecParity {
+                    base_pn,
+                    group_k,
+                    stream_id,
+                    xor_offset,
+                    xor_len,
+                    parity_data,
+                } => {
+                    let Ok(len) = u16::try_from(parity_data.len()) else {
+                        buf.truncate(start);
+                        return Err(ProtocolError::PayloadTooLarge(parity_data.len()));
+                    };
+                    buf.put_u8(FRAME_TYPE_FEC_PARITY);
+                    buf.put_u64(*base_pn);
+                    buf.put_u8(*group_k);
+                    buf.put_u64(*stream_id);
+                    buf.put_u64(*xor_offset);
+                    buf.put_u16(*xor_len);
+                    buf.put_u16(len);
+                    buf.put_slice(parity_data);
+                },
                 other => {
                     let mut tmp = [0u8; 17];
                     let n = other.put_control_wire(&mut tmp);
@@ -461,6 +496,22 @@ impl Packet {
                     let padding = buf.get_u16();
                     buf.advance(padding as usize);
                     Frame::PmtuProbe { padding }
+                },
+                FRAME_TYPE_FEC_PARITY => {
+                    let base_pn = buf.get_u64();
+                    let group_k = buf.get_u8();
+                    let stream_id = buf.get_u64();
+                    let xor_offset = buf.get_u64();
+                    let xor_len = buf.get_u16();
+                    let plen = buf.get_u16() as usize;
+                    Frame::FecParity {
+                        base_pn,
+                        group_k,
+                        stream_id,
+                        xor_offset,
+                        xor_len,
+                        parity_data: buf.split_to(plen),
+                    }
                 },
                 other => return Err(ProtocolError::UnknownFrameType(other)),
             });
@@ -508,6 +559,10 @@ impl Packet {
                         return Err(ProtocolError::TruncatedFrame);
                     }
                     buf = &rest[skip..];
+                },
+                FRAME_TYPE_FEC_PARITY => {
+                    let skip = 29 + u16_at(rest, 27)?;
+                    buf = rest.get(skip..).ok_or(ProtocolError::TruncatedFrame)?;
                 },
                 other => return Err(ProtocolError::UnknownFrameType(other)),
             }
@@ -739,6 +794,33 @@ mod tests {
         trunc_probe.put_u16(100);
         trunc_probe.put_slice(&[0u8; 10]);
         assert_eq!(Packet::decode(&trunc_probe), Err(ProtocolError::TruncatedFrame));
+
+        let mut trunc_fec = BytesMut::new();
+        trunc_fec.put_u64(1);
+        trunc_fec.put_u64(1);
+        trunc_fec.put_u8(FRAME_TYPE_FEC_PARITY);
+        trunc_fec.put_slice(&[0u8; 20]);
+        assert_eq!(Packet::decode(&trunc_fec), Err(ProtocolError::TruncatedFrame));
+    }
+
+    #[test]
+    fn fec_parity_roundtrip_and_non_ack_eliciting() {
+        let frame = Frame::FecParity {
+            base_pn: 91,
+            group_k: 8,
+            stream_id: 1,
+            xor_offset: 12345,
+            xor_len: 3,
+            parity_data: Bytes::from_static(b"xyz"),
+        };
+        assert!(!frame.is_ack_eliciting());
+        assert!(!frame.is_reliable_control());
+        let pkt = Packet { header: PacketHeader { cid: 42, pn: 99 }, frames: vec![frame] };
+        let mut buf = BytesMut::new();
+        pkt.encode(&mut buf).unwrap();
+        assert_eq!(buf.len(), pkt.encoded_len());
+        let decoded = Packet::decode_bytes(buf.freeze()).unwrap();
+        assert_eq!(decoded, pkt);
     }
 
     #[test]

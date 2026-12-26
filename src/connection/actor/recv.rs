@@ -7,13 +7,14 @@ use socket2::SockAddr;
 
 use super::{CloseInfo, ConnectionActor};
 use crate::budget::RECV_STREAM_FLOOR;
+use crate::connection::fec::{FecParityBlock, RecoveredStream};
 use crate::connection::reliability::{AckInput, MAX_ACK_RANGES};
 use crate::endpoint::{
     InboundDatagram, OWN_SOCKET_IDX, PktBatch, drain_slab_burst, recycle_pkt_batch, take_pkt_batch,
 };
 use crate::protocol::{
     ACK_FLAG_HAS_BITMAP, ACK_FLAG_TRUNCATED, AckRange, FRAME_TYPE_ACK, FRAME_TYPE_CONNECTION_CLOSE,
-    FRAME_TYPE_MAX_DATA, FRAME_TYPE_MAX_STREAM_DATA, FRAME_TYPE_PMTU_PROBE,
+    FRAME_TYPE_FEC_PARITY, FRAME_TYPE_MAX_DATA, FRAME_TYPE_MAX_STREAM_DATA, FRAME_TYPE_PMTU_PROBE,
     FRAME_TYPE_STOP_SENDING, FRAME_TYPE_STREAM, FRAME_TYPE_WINDOW_PROBE, PACKET_HEADER_LEN, Packet,
     get_varint_bytes,
 };
@@ -216,6 +217,12 @@ impl ConnectionActor {
                 let stream_id = u64::from_be_bytes(buf[17..25].try_into().expect("8B"));
                 let offset = u64::from_be_bytes(buf[25..33].try_into().expect("8B"));
                 buf.advance(35);
+                let fec_recovered = if self.fec_decoder.has_active_or_enabled(self.config.fec_mode)
+                {
+                    self.fec_decoder.on_source(pn, stream_id, offset, &buf)
+                } else {
+                    None
+                };
                 let (eof, dropped) = self.handle_stream_frame(stream_id, offset, buf, now);
                 if eof {
                     eof_streams.push(stream_id);
@@ -223,7 +230,11 @@ impl ConnectionActor {
                 if pn >= self.reliability.largest_received_pn {
                     self.update_peer_route(socket_idx, connected, src_addr);
                 }
-                let saw_ooo = !dropped && self.reliability.on_ack_eliciting_received_at(pn, now);
+                let mut saw_ooo =
+                    !dropped && self.reliability.on_ack_eliciting_received_at(pn, now);
+                if let Some(rec) = fec_recovered {
+                    saw_ooo |= self.deliver_fec_recovered(rec, eof_streams, now);
+                }
                 return (saw_ooo, false, dg_len);
             }
         }
@@ -283,6 +294,25 @@ impl ConnectionActor {
                     let padding = buf.get_u16() as usize;
                     buf.advance(padding);
                 },
+                FRAME_TYPE_FEC_PARITY => {
+                    let base_pn = buf.get_u64();
+                    let group_k = buf.get_u8();
+                    let stream_id = buf.get_u64();
+                    let xor_offset = buf.get_u64();
+                    let xor_len = buf.get_u16();
+                    let plen = buf.get_u16() as usize;
+                    let block = FecParityBlock {
+                        base_pn,
+                        group_k,
+                        stream_id,
+                        xor_offset,
+                        xor_len,
+                        parity_data: buf.split_to(plen),
+                    };
+                    if let Some(rec) = self.fec_decoder.on_parity(block) {
+                        self.deliver_fec_recovered(rec, eof_streams, now);
+                    }
+                },
                 _ => break,
             }
         }
@@ -294,6 +324,23 @@ impl ConnectionActor {
             && !data_dropped
             && self.reliability.on_ack_eliciting_received_at(pn, now);
         (saw_ooo, saw_ack, dg_len)
+    }
+
+    fn deliver_fec_recovered(
+        &mut self,
+        rec: RecoveredStream,
+        eof_streams: &mut Vec<u64>,
+        now: Instant,
+    ) -> bool {
+        let (eof, dropped) = self.handle_stream_frame(rec.stream_id, rec.offset, rec.data, now);
+        if eof {
+            eof_streams.push(rec.stream_id);
+        }
+        if !dropped {
+            self.metrics.fec_recovered.fetch_add(1, Ordering::Relaxed);
+            return self.reliability.on_ack_eliciting_received_at(rec.pn, now);
+        }
+        false
     }
 
     fn handle_stream_frame(

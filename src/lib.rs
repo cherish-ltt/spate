@@ -256,7 +256,7 @@ pub mod protocol;
 pub mod stream;
 mod udp_batch;
 
-pub use connection::{CloseInfo, Connection, ConnectionStats};
+pub use connection::{CloseInfo, Connection, ConnectionStats, FecMode};
 pub use endpoint::{Endpoint, EndpointConfig, EndpointStats, OutboundFilter};
 pub use protocol::{Frame, Packet, PacketHeader, ProtocolError};
 pub use stream::{RecvStream, SendStream, Stream};

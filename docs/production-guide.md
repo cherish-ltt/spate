@@ -104,6 +104,7 @@ match conn.closed().await {
 | `cwnd_bytes` / `inflight_bytes` | 当前拥塞窗口 / 可靠性层跟踪的在途字节。后者计入协议头、可靠控制帧和仍在途的副本，不计纯 ACK |
 | `send_buffered_bytes` / `recv_buffered_bytes` | 发送预算中的应用字节（已接受但尚未连续确认，副本不重复扣减）/ 已接收但应用尚未读取的字节 |
 | `pmtu_chunk_size` | 当前普通 `Stream` 帧的载荷上限（字节），不含包头、帧头。起始为 `max_chunk_size`，探测得到 ACK 才升档；本端迁移或检测到对端地址变化时恢复配置值 |
+| `fec_parity_sent` / `fec_recovered` | 累计发送的系统码 XOR FEC 校验包数 / 通过 FEC 重建恢复的丢包数（`fec_mode = FecMode::Off` 时恒为 `0`） |
 
 例如，刚打开流、只发出了可靠流控帧时，`send_buffered_bytes` 可以为 `0` 而 `inflight_bytes` 大于 `0`。单个保活 `MaxData` 在确认前也计入 `25` 个在途字节，不占应用发送预算。当 `conn.is_closed()` 为真时，再读取的 `active_streams` 和 `inflight_bytes` 均为 `0`；累计计数和关闭前最后一批 ACK 更新的 RTT 仍可查询。
 

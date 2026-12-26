@@ -34,6 +34,8 @@ Spate 采用大端序定长包头 + TLV（Type-Length-Value）帧结构，完全
 | `0x05` | `MaxData` | `max_offset(u64)` | 可靠控制帧：通告连接级接收窗口上限（绝对字节偏移），仅接受单调增大值；需 ACK 并由 PTO/RTO 重发 |
 | `0x06` | `StopSending` | `stream_id(u64)` | 可靠控制帧：通知对端停止向该流发送数据；需 ACK 并由 PTO/RTO 重发 |
 | `0x07` | `WindowProbe` | `stream_id(u64)` | 不可靠探测帧：请求对端回复当前流/连接接收窗口上限（以可靠控制帧回复）；不触发 ACK，不纳入重传 |
+| `0x08` | `PmtuProbe` | `padding_len(u16)` + `zeros([0u8; padding_len])` | 独立 DPLPMTUD 探测帧（触发 ACK，不携带业务数据、不占用流控信用） |
+| `0x09` | `FecParity` | `base_pn(u64)` + `group_k(u8)` + `stream_id(u64)` + `xor_offset(u64)` + `xor_len(u16)` + `parity_len(u16)` + `parity_data([u8; parity_len])` | 可选系统码 XOR FEC 校验帧（覆盖连续 `group_k` 个单流源包）；不触发 ACK、不重传，默认关闭（`EndpointConfig::fec_mode = FecMode::Off`） |
 
 解码器 `Packet::decode_bytes` 对截断包头、未知帧类型、载荷长度越界与 `count * 8` 整数溢出均进行显式边界检查，安全返回 `Err(ProtocolError)`，绝不 panic。
 

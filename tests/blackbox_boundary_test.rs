@@ -162,7 +162,7 @@ fn boundary_protocol_roundtrip_extreme_fields() {
                 offset: u64::MAX,
                 data: Bytes::from(vec![0xAB; u16::MAX as usize]),
             },
-            Frame::Ack { largest_acked: u64::MAX, acked_pns: vec![0, 1, u64::MAX] },
+            Frame::ack_from_pns(u64::MAX, 123, &[0, 1, u64::MAX]),
             Frame::ConnectionClose {
                 error_code: u16::MAX,
                 reason: Bytes::from(vec![b'r'; u16::MAX as usize]),
@@ -192,7 +192,7 @@ fn boundary_protocol_roundtrip_extreme_fields() {
     let control_only = Packet {
         header: PacketHeader { cid: 1, pn: 2 },
         frames: vec![
-            Frame::Ack { largest_acked: 0, acked_pns: vec![] },
+            Frame::ack_from_pns(0, 0, &[]),
             Frame::ConnectionClose { error_code: 0, reason: Bytes::new() },
         ],
     };
@@ -237,7 +237,7 @@ fn boundary_protocol_rejects_truncation_and_oversized_frames() {
 
     let mut truncated_ack = vec![0u8; PACKET_HEADER_LEN];
     truncated_ack.push(FRAME_TYPE_ACK);
-    truncated_ack.extend_from_slice(&[0u8; 9]);
+    truncated_ack.extend_from_slice(&[0u8; 3]);
     assert_eq!(Packet::decode(&truncated_ack), Err(ProtocolError::TruncatedFrame));
 
     let mut truncated_close = vec![0u8; PACKET_HEADER_LEN];
@@ -271,11 +271,18 @@ fn boundary_protocol_rejects_truncation_and_oversized_frames() {
 
     let oversized_acks = Packet {
         header: PacketHeader { cid: 1, pn: 1 },
-        frames: vec![Frame::Ack { largest_acked: 0, acked_pns: vec![0; u16::MAX as usize + 1] }],
+        frames: vec![Frame::Ack {
+            largest_acked: 1000,
+            ack_delay_us: 0,
+            first_range: 0,
+            ranges: vec![spate_udp::protocol::AckRange { gap: 0, len: 0 }; u8::MAX as usize + 1],
+            bitmap: None,
+            truncated: false,
+        }],
     };
     assert_eq!(
         oversized_acks.encode(&mut BytesMut::new()),
-        Err(ProtocolError::TooManyAckedPns(u16::MAX as usize + 1))
+        Err(ProtocolError::TooManyAckedPns(u8::MAX as usize + 1))
     );
 
     let oversized_close = Packet {
@@ -319,7 +326,7 @@ fn boundary_protocol_fuzz_decode_never_panics_and_roundtrips() {
         header: PacketHeader { cid: 7, pn: 1 },
         frames: vec![
             Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"fuzz") },
-            Frame::Ack { largest_acked: 1, acked_pns: vec![1] },
+            Frame::ack_from_pns(1, 0, &[1]),
         ],
     };
     let mut encoded = BytesMut::new();

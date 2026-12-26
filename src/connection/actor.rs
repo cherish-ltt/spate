@@ -1,0 +1,751 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use bytes::{Bytes, BytesMut};
+use rustc_hash::FxHashMap;
+use socket2::SockAddr;
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time;
+
+use self::send::PendingTx;
+use super::auto_tune::AutoTuneWindow;
+use super::handle::{
+    CloseInfo, ConnCmd, Connection, ConnectionIngress, ConnectionInner, ConnectionMetrics,
+};
+use super::pacer::BytePacer;
+use super::pmtu::PmtuState;
+use super::reliability::{PtoMode, ReliabilityState};
+use crate::budget::{
+    AUTO_TUNE_BASE_BYTES, BudgetPool, BudgetSnapshot, INITIAL_PEER_CONN_WINDOW,
+    INITIAL_PEER_STREAM_WINDOW, SEND_CONN_FLOOR,
+};
+use crate::endpoint::{BatchPool, EndpointConfig, PktBatch, recv_datagram_into_slab};
+use crate::protocol::Frame;
+use crate::stream::{
+    ConnFlowShared, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd, stream_send_limit,
+};
+use crate::udp_batch::RxSlab;
+
+mod flow;
+mod recv;
+mod send;
+mod wire;
+
+const WRITE_CHANNEL_CAPACITY: usize = 8;
+
+struct StreamState {
+    send_offset: u64,
+    fin_sent: bool,
+    send_queue: VecDeque<Bytes>,
+    queued_bytes: usize,
+    fin_queued: bool,
+    in_ready_queue: bool,
+    recv_buf: StreamRecvBuffer,
+    app_tx: Option<mpsc::UnboundedSender<Bytes>>,
+    recv_end: u64,
+    bytes_read: u64,
+    adv_read: u64,
+    sent_max_stream_data: u64,
+    recv_stopped: bool,
+    peer_fin_seen: bool,
+    peer_max_stream_data: u64,
+    peer_blocked: bool,
+    stopped_by_peer: bool,
+    send_budget: Option<SendBudget>,
+    shared: Arc<StreamShared>,
+}
+
+impl StreamState {
+    fn new(app_tx: mpsc::UnboundedSender<Bytes>, shared: Arc<StreamShared>) -> Self {
+        Self {
+            send_offset: 0,
+            fin_sent: false,
+            send_queue: VecDeque::new(),
+            queued_bytes: 0,
+            fin_queued: false,
+            in_ready_queue: false,
+            recv_buf: StreamRecvBuffer::new(),
+            app_tx: Some(app_tx),
+            recv_end: 0,
+            bytes_read: 0,
+            adv_read: 0,
+            sent_max_stream_data: 0,
+            recv_stopped: false,
+            peer_fin_seen: false,
+            peer_max_stream_data: INITIAL_PEER_STREAM_WINDOW,
+            peer_blocked: false,
+            stopped_by_peer: false,
+            send_budget: Some(SendBudget::default()),
+            shared,
+        }
+    }
+
+    #[inline]
+    fn enqueue_ready(&mut self, stream_id: u64, ready: &mut VecDeque<u64>) {
+        if !self.in_ready_queue && (!self.send_queue.is_empty() || self.fin_queued) {
+            self.in_ready_queue = true;
+            ready.push_back(stream_id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SendBudget {
+    acked_offset: u64,
+    written_end: u64,
+    acked_ranges: BTreeMap<u64, u64>,
+}
+
+impl SendBudget {
+    fn record_ack(&mut self, offset: u64, len: u64) -> u64 {
+        let end = offset.saturating_add(len).min(self.written_end);
+        if end <= offset || end <= self.acked_offset {
+            return 0;
+        }
+        let (old, mut start, mut finish) = (self.acked_offset, offset.max(self.acked_offset), end);
+        while let Some((&k, &re)) =
+            self.acked_ranges.range(..=finish).rev().find(|&(_, &re)| re >= start)
+        {
+            self.acked_ranges.remove(&k);
+            start = start.min(k);
+            finish = finish.max(re);
+        }
+        if start == self.acked_offset {
+            self.acked_offset = finish;
+            while self.acked_ranges.first_key_value().is_some_and(|(&k, _)| k <= self.acked_offset)
+            {
+                if let Some((_, re)) = self.acked_ranges.pop_first() {
+                    self.acked_offset = self.acked_offset.max(re);
+                }
+            }
+        } else {
+            self.acked_ranges.insert(start, finish);
+        }
+        self.acked_offset - old
+    }
+}
+
+type BuiltActor = (
+    ConnectionActor,
+    watch::Receiver<SocketAddr>,
+    mpsc::Sender<ConnCmd>,
+    mpsc::UnboundedReceiver<Stream>,
+    Arc<ConnectionMetrics>,
+);
+
+pub(crate) fn spawn_connection(
+    addr: (u64, SocketAddr),
+    ingress: ConnectionIngress,
+    config: EndpointConfig,
+    flags: (bool, bool),
+    budget: Arc<BudgetPool>,
+) -> Connection {
+    let (actor, peer_addr_rx, cmd_tx, rx, metrics) =
+        ConnectionActor::build(addr, ingress, config, flags, budget);
+    let inner = ConnectionInner {
+        cid: addr.0,
+        peer_addr_rx,
+        cmd_tx,
+        accept_stream_rx: tokio::sync::Mutex::new(rx),
+        metrics,
+        actor_handle: tokio::spawn(actor.run()),
+    };
+    Connection { inner: Arc::new(inner) }
+}
+
+struct ConnectionActor {
+    cid: u64,
+    socket: Arc<UdpSocket>,
+    listen_sockets: [Option<Arc<UdpSocket>>; 2],
+    cur_socket_idx: u8,
+    peer_addr: SocketAddr,
+    peer_sockaddr: SockAddr,
+    peer_addr_tx: watch::Sender<SocketAddr>,
+    pkt_rx: mpsc::Receiver<PktBatch>,
+    recv_error: Arc<OnceLock<io::ErrorKind>>,
+    batch_pool: BatchPool,
+    cmd_rx: mpsc::Receiver<ConnCmd>,
+    write_tx: mpsc::Sender<StreamWriteCmd>,
+    write_rx: mpsc::Receiver<StreamWriteCmd>,
+    accept_stream_tx: mpsc::UnboundedSender<Stream>,
+    reliability: ReliabilityState,
+    streams: FxHashMap<u64, StreamState>,
+    // 已退役 ID → 已归还连接信用的末偏移。已见 FIN 时无需再结算迟到数据。
+    closed_streams: FxHashMap<u64, u64>,
+    send_buf: BytesMut,
+    merge_slab: BytesMut,
+    tx_batch: Vec<PendingTx>,
+    eof_scratch: Vec<u64>,
+    recv_rx: RxSlab,
+    own_socket: bool,
+    flush_waiters: Vec<oneshot::Sender<io::Result<()>>>,
+    metrics: Arc<ConnectionMetrics>,
+    last_activity: Instant,
+    pmtu: PmtuState,
+    ready_send_streams: VecDeque<u64>,
+    pending_max_stream_data: BTreeSet<u64>,
+    pending_stop_sending: BTreeSet<u64>,
+    early_peer_stops: BTreeSet<u64>,
+    pending_max_data: bool,
+    sent_max_data: u64,
+    conn_adv_read: u64,
+    conn_bytes_recvd: u64,
+    conn_bytes_read: u64,
+    conn_unread_bytes: usize,
+    conn_ooo_bytes: usize,
+    conn_data_sent: u64,
+    peer_max_data: u64,
+    blocked_send_streams: BTreeSet<u64>,
+    flow_probe_at: Option<Instant>,
+    flow_probe_backoff: Duration,
+    conn_flow: Arc<ConnFlowShared>,
+    orphan_budgets: FxHashMap<u64, SendBudget>,
+    send_buffered_bytes: usize,
+    send_active: bool,
+    recv_active: bool,
+    send_idle_at: Option<Instant>,
+    recv_idle_at: Option<Instant>,
+    send_auto_tune: AutoTuneWindow,
+    recv_auto_tune: AutoTuneWindow,
+    active_recv_streams: usize,
+    recv_conn_window: u64,
+    budget_pool: Arc<BudgetPool>,
+    budget_rx: watch::Receiver<BudgetSnapshot>,
+    stream_send_limit: usize,
+    retired_recv_credits: FxHashMap<u64, (Arc<StreamShared>, usize)>,
+    pacer: BytePacer,
+    config: EndpointConfig,
+    is_server: bool,
+    is_connected: bool,
+}
+
+impl Drop for ConnectionActor {
+    fn drop(&mut self) {
+        self.terminate_actor(CloseInfo::ActorStopped);
+        self.budget_pool.set_active(
+            if self.send_active { -1 } else { 0 },
+            if self.recv_active { -1 } else { 0 },
+        );
+    }
+}
+
+impl ConnectionActor {
+    fn build(
+        (cid, peer_addr): (u64, SocketAddr),
+        ingress: ConnectionIngress,
+        config: EndpointConfig,
+        (is_server, is_connected): (bool, bool),
+        budget_pool: Arc<BudgetPool>,
+    ) -> BuiltActor {
+        let ConnectionIngress {
+            socket,
+            listen_sockets,
+            cur_socket_idx,
+            pkt_rx,
+            recv_error,
+            batch_pool,
+        } = ingress;
+        let (peer_addr_tx, peer_addr_rx) = watch::channel(peer_addr);
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (write_tx, write_rx) = mpsc::channel(WRITE_CHANNEL_CAPACITY);
+        let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
+        let metrics = Arc::new(ConnectionMetrics::default());
+        let now = Instant::now();
+        let initial_send_limit =
+            config.max_send_buffer_bytes.map_or(SEND_CONN_FLOOR, |c| SEND_CONN_FLOOR.min(c)).max(1);
+        let initial_recv_window =
+            flow::initial_recv_window(budget_pool.snapshot(), config.max_conn_recv_bytes) as u64;
+        let initial_max_cwnd = config.max_inflight_bytes.unwrap_or(AUTO_TUNE_BASE_BYTES);
+        let reliability = ReliabilityState::new(
+            config.initial_cwnd_bytes,
+            config.min_cwnd_bytes,
+            initial_max_cwnd,
+            config.fast_loss_threshold,
+        );
+        let pmtu = PmtuState::new(config.max_chunk_size);
+        metrics.cwnd_bytes.store(reliability.cwnd_bytes(), Ordering::Relaxed);
+        metrics.pmtu_chunk_size.store(pmtu.chunk_size, Ordering::Relaxed);
+        let budget_rx = budget_pool.subscribe();
+        let actor = Self {
+            cid,
+            socket,
+            listen_sockets,
+            cur_socket_idx,
+            peer_addr,
+            peer_sockaddr: SockAddr::from(peer_addr),
+            peer_addr_tx,
+            pkt_rx,
+            recv_error,
+            batch_pool,
+            cmd_rx,
+            write_tx,
+            write_rx,
+            accept_stream_tx,
+            reliability,
+            streams: FxHashMap::default(),
+            closed_streams: FxHashMap::default(),
+            send_buf: BytesMut::new(),
+            merge_slab: BytesMut::new(),
+            tx_batch: Vec::new(),
+            eof_scratch: Vec::new(),
+            recv_rx: RxSlab::new(),
+            own_socket: false,
+            flush_waiters: Vec::new(),
+            metrics: metrics.clone(),
+            last_activity: now,
+            pmtu,
+            ready_send_streams: VecDeque::new(),
+            pending_max_stream_data: BTreeSet::new(),
+            pending_stop_sending: BTreeSet::new(),
+            early_peer_stops: BTreeSet::new(),
+            pending_max_data: true,
+            sent_max_data: 0,
+            conn_adv_read: 0,
+            conn_bytes_recvd: 0,
+            conn_bytes_read: 0,
+            conn_unread_bytes: 0,
+            conn_ooo_bytes: 0,
+            conn_data_sent: 0,
+            peer_max_data: INITIAL_PEER_CONN_WINDOW,
+            blocked_send_streams: BTreeSet::new(),
+            flow_probe_at: None,
+            flow_probe_backoff: Duration::ZERO,
+            conn_flow: ConnFlowShared::new(initial_send_limit),
+            orphan_budgets: FxHashMap::default(),
+            send_buffered_bytes: 0,
+            send_active: false,
+            recv_active: false,
+            send_idle_at: None,
+            recv_idle_at: None,
+            send_auto_tune: AutoTuneWindow::new(now),
+            recv_auto_tune: AutoTuneWindow::new(now),
+            active_recv_streams: 0,
+            recv_conn_window: initial_recv_window,
+            budget_pool,
+            budget_rx,
+            stream_send_limit: stream_send_limit(initial_send_limit, 0),
+            retired_recv_credits: FxHashMap::default(),
+            pacer: BytePacer::new(now),
+            config,
+            is_server,
+            is_connected,
+        };
+        (actor, peer_addr_rx, cmd_tx, accept_stream_rx, metrics)
+    }
+
+    #[inline]
+    fn can_send_more(&self) -> bool {
+        self.reliability.can_send()
+    }
+
+    #[inline]
+    fn can_pace_send(&mut self, now: Instant) -> bool {
+        self.reliability.inflight_bytes() == 0
+            || self.pacer.ready(now, self.reliability.srtt(), self.reliability.cwnd_bytes())
+    }
+
+    #[inline]
+    fn pacing_deadline(&mut self, now: Instant) -> Option<Instant> {
+        if self.ready_send_streams.is_empty() || !self.can_send_more() {
+            return None;
+        }
+        self.pacer.next_ready_at(now, self.reliability.srtt(), self.reliability.cwnd_bytes())
+    }
+
+    fn keep_alive_deadline(&self) -> Option<Instant> {
+        let interval = self.config.keep_alive_interval?;
+        // 在途可靠帧本就会触发 ACK 和 PTO，静默对端也只保留一轮保活探测。
+        if self.reliability.inflight_len() != 0 {
+            return None;
+        }
+        self.last_activity.checked_add(interval)
+    }
+
+    async fn handle_loss_timer(&mut self, now: Instant) -> bool {
+        if let Some(deadline) = self.flow_probe_at
+            && now >= deadline
+        {
+            self.send_flow_probe(now).await;
+        }
+        if let Some(timeout) = self.config.idle_timeout
+            && now.saturating_duration_since(self.last_activity) >= timeout
+        {
+            self.terminate_actor(CloseInfo::IdleTimeout);
+            return true;
+        }
+        if self.reliability.inflight_len() > 0 {
+            let ack_delay = self.config.ack_delay;
+            let pto = self.reliability.pto_timeout(self.config.rto, ack_delay);
+            self.pmtu.check_timeout(now, pto);
+            let mode = if self.reliability.srtt().is_none() {
+                PtoMode::InitialProbe
+            } else {
+                PtoMode::Adaptive
+            };
+            let retransmit =
+                self.reliability.collect_expired_retransmissions_inner(self.cid, now, pto, mode);
+            let pkts = if retransmit.is_empty() {
+                self.reliability.collect_tail_probe(self.cid, now, ack_delay)
+            } else {
+                retransmit
+            };
+            self.send_retransmissions_batch(pkts, now).await;
+            self.sync_reliability_metrics();
+        } else if self.keep_alive_deadline().is_some_and(|deadline| now >= deadline) {
+            // 复用已通告的上限，不增加流控信用。仅收到回包才为本次探测续期。
+            self.emit_single_frame(Frame::MaxData { max_offset: self.sent_max_data }, now, false)
+                .await;
+            self.sync_inflight_bytes();
+        }
+        false
+    }
+
+    fn drain_write_cmds(&mut self, first: Option<StreamWriteCmd>) {
+        let mut any = first.is_some_and(|cmd| self.enqueue_write_cmd_inner(cmd));
+        while let Ok(write_cmd) = self.write_rx.try_recv() {
+            any |= self.enqueue_write_cmd_inner(write_cmd);
+        }
+        if any {
+            self.update_stream_limits();
+            self.sync_flow_metrics();
+        }
+    }
+
+    fn process_stream_signals(&mut self) -> bool {
+        let credits = self.conn_flow.credits_dirty.swap(false, Ordering::AcqRel);
+        if credits {
+            self.process_stream_credits();
+        }
+        let dropped = self.conn_flow.dropped_dirty.swap(false, Ordering::AcqRel);
+        if dropped {
+            self.process_dropped_streams();
+        }
+        if credits || dropped {
+            self.sync_flow_metrics();
+        }
+        credits || dropped
+    }
+
+    async fn drain_cmds(&mut self, first: Option<ConnCmd>) -> (bool, usize) {
+        let (mut cur, mut opened) = (first, 0usize);
+        while let Some(cmd) = cur.take().or_else(|| self.cmd_rx.try_recv().ok()) {
+            opened += usize::from(matches!(cmd, ConnCmd::OpenStream { .. }));
+            if self.handle_cmd(cmd).await {
+                return (true, opened);
+            }
+        }
+        (false, opened)
+    }
+
+    async fn run(mut self) {
+        let ack_delay = self.config.ack_delay;
+        let ack_timer = time::sleep(ack_delay);
+        tokio::pin!(ack_timer);
+        let mut ack_timer_armed = false;
+        let loss_timer = time::sleep(Duration::from_secs(3600));
+        tokio::pin!(loss_timer);
+        let mut armed_loss_deadline: Option<Instant> = None;
+        let mut budget_rx = self.budget_rx.clone();
+        let conn_flow = self.conn_flow.clone();
+
+        loop {
+            while let Ok(batch) = self.pkt_rx.try_recv() {
+                if self.handle_pkt_batch(batch, &mut ack_timer_armed).await {
+                    return;
+                }
+            }
+            if self.drain_cmds(None).await.0 {
+                return;
+            }
+            self.drain_write_cmds(None);
+            self.process_stream_signals();
+            let send_now = Instant::now();
+            if !self.ready_send_streams.is_empty()
+                && self.can_send_more()
+                && self.can_pace_send(send_now)
+            {
+                self.drain_ready_streams(send_now, 32).await;
+                self.sync_reliability_metrics();
+                self.maybe_notify_flush_waiters();
+            }
+            let now = Instant::now();
+            self.maybe_sync_budget_activity();
+            self.maybe_decay_auto_tune(now);
+            self.flush_control_frames(now).await;
+            self.sync_flow_probe(Some(now), false);
+
+            ack_timer_armed &= self.reliability.has_pending_acks();
+            if self.reliability.has_pending_acks() && !ack_timer_armed {
+                ack_timer.as_mut().reset(time::Instant::from_std(now + ack_delay));
+                ack_timer_armed = true;
+            }
+
+            let ack_delay = self.config.ack_delay;
+            let pacing_deadline = self.pacing_deadline(now);
+            let pto_deadline =
+                self.reliability.inflight_packets.first_key_value().map(|(_, (t, _, _))| {
+                    *t + self.reliability.pto_timeout(self.config.rto, ack_delay)
+                });
+            let tlp_deadline = if self.reliability.tlp_probe_done {
+                None
+            } else {
+                self.reliability.tlp_timeout(ack_delay).and_then(|tlp| {
+                    self.reliability
+                        .inflight_packets
+                        .last_key_value()
+                        .map(|(_, (t, _, _))| *t + tlp)
+                })
+            };
+            let next_deadline = pacing_deadline
+                .into_iter()
+                .chain(pto_deadline)
+                .chain(tlp_deadline)
+                .chain(self.config.idle_timeout.and_then(|t| self.last_activity.checked_add(t)))
+                .chain(self.keep_alive_deadline())
+                .chain(self.flow_probe_at)
+                .chain(self.send_idle_at)
+                .chain(self.recv_idle_at)
+                .chain(self.send_auto_tune.next_decay_at())
+                .chain(self.recv_auto_tune.next_decay_at())
+                .min();
+            if let Some(d) = next_deadline
+                && armed_loss_deadline
+                    .is_none_or(|a| a.saturating_duration_since(d) > Duration::from_micros(100))
+            {
+                loss_timer
+                    .as_mut()
+                    .reset(time::Instant::from_std(now + d.saturating_duration_since(now)));
+            }
+            armed_loss_deadline = next_deadline;
+
+            let notified = conn_flow.credit_notify.notified();
+            tokio::pin!(notified);
+
+            tokio::select! {
+                biased;
+
+                maybe_batch = self.pkt_rx.recv() => {
+                    let Some(batch) = maybe_batch else {
+                        let info = match self.recv_error.get() {
+                            Some(&kind) => CloseInfo::TransportError { kind },
+                            None => CloseInfo::EndpointClosed,
+                        };
+                        self.terminate_actor(info);
+                        break;
+                    };
+                    if self.handle_pkt_batch(batch, &mut ack_timer_armed).await { break; }
+                }
+                recv_res = recv_datagram_into_slab(
+                    &self.socket,
+                    &mut self.recv_rx.slab,
+                    self.is_connected.then_some(self.peer_addr),
+                ), if self.own_socket => {
+                    let Ok(src_addr) = recv_res else {
+                        self.own_socket = false;
+                        continue;
+                    };
+                    let batch = self.collect_own_batch(src_addr);
+                    if !batch.is_empty() && self.handle_pkt_batch(batch, &mut ack_timer_armed).await {
+                        break;
+                    }
+                }
+                maybe_cmd = self.cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else { break; };
+                    let (stop, opened) = self.drain_cmds(Some(cmd)).await;
+                    if stop { break; }
+                    if opened >= 2 { tokio::task::yield_now().await; }
+                }
+                _ = &mut ack_timer, if ack_timer_armed => {
+                    self.flush_pending_acks(Instant::now()).await;
+                    ack_timer_armed = false;
+                }
+                _ = &mut loss_timer, if armed_loss_deadline.is_some() => {
+                    armed_loss_deadline = None;
+                    if self.handle_loss_timer(Instant::now()).await { break; }
+                }
+                Some(write_cmd) = self.write_rx.recv() => {
+                    self.drain_write_cmds(Some(write_cmd));
+                }
+                changed = budget_rx.changed() => {
+                    if changed.is_ok() {
+                        self.apply_budget_snapshot();
+                        self.flush_control_frames(Instant::now()).await;
+                    }
+                }
+                _ = &mut notified => {
+                    self.drain_write_cmds(None);
+                    if self.process_stream_signals() {
+                        self.flush_control_frames(Instant::now()).await;
+                    }
+                }
+                _ = tokio::task::yield_now(), if !self.ready_send_streams.is_empty() && self.can_send_more() && pacing_deadline.is_none() => {}
+            }
+        }
+    }
+
+    async fn handle_cmd(&mut self, cmd: ConnCmd) -> bool {
+        match cmd {
+            ConnCmd::OpenStream { stream_id, reply } => {
+                let res = if self.streams.contains_key(&stream_id)
+                    || self.closed_streams.contains_key(&stream_id)
+                {
+                    Err(io::Error::new(io::ErrorKind::AlreadyExists, "stream already exists"))
+                } else if self.streams.len() >= self.config.max_concurrent_streams {
+                    Err(io::Error::other("max concurrent streams exceeded"))
+                } else {
+                    Ok(self.add_stream(stream_id))
+                };
+                let _ = reply.send(res);
+            },
+            ConnCmd::MigrateSocket { new_socket, reply } => {
+                self.is_connected = new_socket.connect(self.peer_addr).await.is_ok();
+                self.own_socket = true;
+                self.socket = new_socket;
+                self.reset_pmtu();
+                let _ = reply.send(Ok(()));
+            },
+            ConnCmd::Flush { reply } => {
+                // 命令通道可能先于 Drop 通知被轮询，不能让 flush 越过补发的 FIN。
+                if self.conn_flow.dropped_dirty.load(Ordering::Acquire) {
+                    self.process_stream_signals();
+                }
+                if self.is_flushed() {
+                    let _ = reply.send(Ok(()));
+                } else {
+                    self.flush_waiters.push(reply);
+                }
+            },
+            ConnCmd::Close { error_code, reason, reply } => {
+                let res =
+                    Box::pin(self.send_close_packet(error_code, reason.clone(), Instant::now()))
+                        .await;
+                let ok = res.is_ok();
+                if ok {
+                    self.terminate_actor(CloseInfo::Local { error_code, reason });
+                }
+                let _ = reply.send(res);
+                return ok;
+            },
+        }
+        false
+    }
+
+    fn add_stream(&mut self, stream_id: u64) -> Stream {
+        let (app_tx, app_rx) = mpsc::unbounded_channel();
+        self.update_stream_limits();
+        let shared = StreamShared::new(stream_id, self.stream_send_limit, self.conn_flow.clone());
+        self.streams.insert(stream_id, StreamState::new(app_tx, shared.clone()));
+        self.metrics.active_streams.store(self.streams.len(), Ordering::Relaxed);
+        self.pending_max_stream_data.insert(stream_id);
+        if self.early_peer_stops.remove(&stream_id) {
+            self.handle_stop_sending(stream_id);
+        }
+        Stream::new(app_rx, self.write_tx.clone(), shared)
+    }
+
+    fn retire_if_done(&mut self, stream_id: u64) {
+        let done = self.streams.get_mut(&stream_id).is_some_and(|state| {
+            let recv_done = state.recv_buf.is_eof() || state.recv_stopped;
+            if recv_done {
+                state.app_tx = None;
+                state.fin_sent
+            } else {
+                false
+            }
+        });
+        if !done {
+            return;
+        }
+        let Some(mut state) = self.streams.remove(&stream_id) else {
+            return;
+        };
+        self.metrics.active_streams.store(self.streams.len(), Ordering::Relaxed);
+        self.conn_ooo_bytes = self.conn_ooo_bytes.saturating_sub(state.recv_buf.ooo_bytes());
+        let credited =
+            if state.recv_stopped && !state.peer_fin_seen { state.bytes_read } else { u64::MAX };
+        self.closed_streams.insert(stream_id, credited);
+        self.ready_send_streams.retain(|&id| id != stream_id);
+        self.blocked_send_streams.remove(&stream_id);
+        self.pending_max_stream_data.remove(&stream_id);
+        state.shared.close_stream_budget();
+        let unread = state.recv_end.saturating_sub(state.bytes_read) as usize;
+        if unread > 0 {
+            self.retired_recv_credits.insert(stream_id, (state.shared, unread));
+        }
+        if let Some(budget) = state.send_budget.take()
+            && budget.acked_offset < budget.written_end
+        {
+            self.orphan_budgets.insert(stream_id, budget);
+        }
+        self.update_stream_limits();
+        self.refresh_recv_advertisements();
+        self.sync_flow_probe(None, false);
+        self.sync_flow_metrics();
+    }
+
+    fn reset_pmtu(&mut self) {
+        self.pmtu.reset(self.config.max_chunk_size);
+        self.metrics.pmtu_chunk_size.store(self.pmtu.chunk_size, Ordering::Relaxed);
+    }
+
+    fn sync_inflight_bytes(&self) {
+        self.metrics.inflight_bytes.store(self.reliability.inflight_bytes(), Ordering::Relaxed);
+    }
+
+    fn sync_reliability_metrics(&self) {
+        self.sync_inflight_bytes();
+        self.metrics.cwnd_bytes.store(self.reliability.cwnd_bytes(), Ordering::Relaxed);
+        if let Some(srtt) = self.reliability.srtt() {
+            self.metrics.srtt_us.store(srtt.as_micros() as u64, Ordering::Relaxed);
+        }
+        if let Some(min_rtt) = self.reliability.min_rtt() {
+            self.metrics.min_rtt_us.store(min_rtt.as_micros() as u64, Ordering::Relaxed);
+        }
+        self.sync_flow_metrics();
+    }
+
+    fn is_flushed(&self) -> bool {
+        self.reliability.inflight_len() == 0
+            && self.write_rx.is_empty()
+            && self.pending_stop_sending.is_empty()
+            && self.ready_send_streams.is_empty()
+            && self.blocked_send_streams.is_empty()
+            && self.streams.values().all(|s| s.send_queue.is_empty() && !s.fin_queued)
+    }
+
+    fn terminate_actor(&mut self, info: CloseInfo) {
+        // 正常结束后还会执行 Drop；首次关闭才发布原因并释放资源。
+        if self.metrics.close_reason.set(info).is_err() {
+            return;
+        }
+        for waiter in self.flush_waiters.drain(..) {
+            let _ = waiter
+                .send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed")));
+        }
+        self.conn_flow.conn_budget.close();
+        for state in self.streams.values_mut() {
+            state.app_tx = None;
+            state.shared.stopped.store(true, Ordering::Release);
+            state.shared.close_stream_budget();
+        }
+        self.sync_flow_metrics();
+        self.metrics.close_notify.notify_waiters();
+    }
+
+    fn maybe_notify_flush_waiters(&mut self) {
+        if self.flush_waiters.is_empty() || !self.is_flushed() {
+            return;
+        }
+        self.flush_waiters.drain(..).for_each(|w| {
+            let _ = w.send(Ok(()));
+        });
+    }
+}
+
+#[cfg(test)]
+mod test_cases;

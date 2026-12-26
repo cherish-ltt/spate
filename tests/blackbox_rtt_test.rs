@@ -167,7 +167,9 @@ impl PacketCapture {
     fn filter(self: &Arc<Self>) -> OutboundFilter {
         let capture = self.clone();
         Arc::new(move |pkt, _| {
-            capture.max_packet.fetch_max(pkt.encoded_len(), Ordering::Relaxed);
+            if !pkt.frames.iter().any(|frame| matches!(frame, Frame::PmtuProbe { .. })) {
+                capture.max_packet.fetch_max(pkt.encoded_len(), Ordering::Relaxed);
+            }
             for frame in &pkt.frames {
                 if let Frame::Stream { data, .. } = frame {
                     capture.max_stream_data.fetch_max(data.len(), Ordering::Relaxed);

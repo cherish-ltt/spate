@@ -151,7 +151,7 @@ impl PeerState {
             let pn = self.alloc_pn(cid);
             packets.push(Packet {
                 header: PacketHeader { cid, pn },
-                frames: vec![Frame::Ack { largest_acked: largest, acked_pns: chunk.to_vec() }],
+                frames: vec![Frame::ack_from_pns(largest, 0, chunk)],
             });
         }
         packets
@@ -708,7 +708,7 @@ async fn budget_brutal_unknown_cid_pure_ack_does_not_create_route() {
 
     let pure_ack = Packet {
         header: PacketHeader { cid: 0xFB91, pn: 1 },
-        frames: vec![Frame::Ack { largest_acked: 0, acked_pns: vec![0] }],
+        frames: vec![Frame::ack_from_pns(0, 0, &[0])],
     };
     send(&pure_ack).await;
     assert!(
@@ -721,7 +721,7 @@ async fn budget_brutal_unknown_cid_pure_ack_does_not_create_route() {
     let mixed = Packet {
         header: PacketHeader { cid: 0xFB91, pn: 2 },
         frames: vec![
-            Frame::Ack { largest_acked: 0, acked_pns: vec![0] },
+            Frame::ack_from_pns(0, 0, &[0]),
             Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"hello") },
         ],
     };
@@ -744,7 +744,7 @@ async fn budget_brutal_unknown_cid_pure_ack_does_not_create_route() {
 
     let pure_ack_other = Packet {
         header: PacketHeader { cid: 0xFB92, pn: 1 },
-        frames: vec![Frame::Ack { largest_acked: 5, acked_pns: vec![5] }],
+        frames: vec![Frame::ack_from_pns(5, 0, &[5])],
     };
     send(&pure_ack_other).await;
     assert!(

@@ -42,7 +42,9 @@ struct StreamRecord {
     expected: Vec<u8>,
     data: Vec<u8>,
     seen: Vec<bool>,
+    acked: Vec<bool>,
     filled: usize,
+    acked_bytes: u64,
     max_end: u64,
     saw_fin: bool,
 }
@@ -54,7 +56,9 @@ impl StreamRecord {
             expected,
             data: vec![0u8; len],
             seen: vec![false; len],
+            acked: vec![false; len],
             filled: 0,
+            acked_bytes: 0,
             max_end: 0,
             saw_fin: false,
         }
@@ -65,11 +69,14 @@ impl StreamRecord {
     }
 }
 
+type StreamRange = (u64, usize, usize);
+
 struct PeerState {
     client_addr: Option<SocketAddr>,
     discovered: bool,
     next_pn: HashMap<u64, u64>,
     streams: HashMap<(u64, u64), StreamRecord>,
+    pkt_ranges: HashMap<(u64, u64), Vec<StreamRange>>,
     pending_control: HashMap<u64, Vec<u64>>,
     pending_stream: HashMap<(u64, u64), Vec<u64>>,
     auto_ack: HashSet<(u64, u64)>,
@@ -84,6 +91,7 @@ impl PeerState {
             discovered: false,
             next_pn: HashMap::new(),
             streams,
+            pkt_ranges: HashMap::new(),
             pending_control: HashMap::new(),
             pending_stream: HashMap::new(),
             auto_ack: HashSet::new(),
@@ -126,6 +134,7 @@ impl PeerState {
                     record.filled += 1;
                 }
             }
+            self.pkt_ranges.entry((cid, pn)).or_default().push((*stream_id, start, end));
         }
         if packet.frames.iter().any(Frame::is_ack_eliciting) {
             if stream_ids.is_empty() {
@@ -145,6 +154,20 @@ impl PeerState {
         }
         pns.sort_unstable();
         pns.dedup();
+        for &pn in &pns {
+            if let Some(ranges) = self.pkt_ranges.get(&(cid, pn)) {
+                for &(stream_id, start, end) in ranges {
+                    if let Some(record) = self.streams.get_mut(&(cid, stream_id)) {
+                        for flag in &mut record.acked[start..end] {
+                            if !*flag {
+                                *flag = true;
+                                record.acked_bytes += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut packets = Vec::new();
         for chunk in pns.chunks(128) {
             let largest = *chunk.iter().max().expect("non-empty chunk");
@@ -159,6 +182,12 @@ impl PeerState {
 
     fn max_end(&self, cid: u64, stream_id: u64) -> u64 {
         self.streams.get(&(cid, stream_id)).map_or(0, |record| record.max_end)
+    }
+
+    fn unacked_end(&self, cid: u64, stream_id: u64) -> u64 {
+        self.streams
+            .get(&(cid, stream_id))
+            .map_or(0, |record| record.max_end.saturating_sub(record.acked_bytes))
     }
 
     fn is_complete(&self, cid: u64, stream_id: u64) -> bool {
@@ -376,6 +405,10 @@ impl RawBudgetPeer {
 
     fn max_end(&self, cid: u64, stream_id: u64) -> u64 {
         self.state.lock().expect("peer state").max_end(cid, stream_id)
+    }
+
+    fn unacked_end(&self, cid: u64, stream_id: u64) -> u64 {
+        self.state.lock().expect("peer state").unacked_end(cid, stream_id)
     }
 
     fn is_complete(&self, cid: u64, stream_id: u64) -> bool {
@@ -606,11 +639,11 @@ async fn budget_brutal_multi_stream_send_shares_rebalance() {
         assert!(peer.is_complete(cid, released));
         for &sid in &stream_ids[idx + 1..] {
             peer.wait_state(
-                |p| p.max_end(cid, sid) >= share,
+                |p| p.unacked_end(cid, sid) >= share,
                 "remaining streams to fill new share",
             )
             .await;
-            assert_eq!(peer.max_end(cid, sid), share);
+            assert_eq!(peer.unacked_end(cid, sid), share);
         }
         assert!(conn.stats().send_buffered_bytes <= send_budget);
     }
@@ -619,13 +652,14 @@ async fn budget_brutal_multi_stream_send_shares_rebalance() {
     let released = stream_ids[2];
     let last = stream_ids[3];
     peer.enable_auto_ack(cid, released).await;
-    peer.wait_state(
-        |p| p.is_complete(cid, released) && p.max_end(cid, last) >= send_budget_u64,
+    peer.wait_state_conn(
+        &conn,
+        |p| p.is_complete(cid, released) && p.unacked_end(cid, last) >= send_budget_u64,
         "stream 3 completion and stream 4 full budget",
     )
     .await;
     assert!(peer.is_complete(cid, released));
-    assert_eq!(peer.max_end(cid, last), send_budget_u64);
+    assert_eq!(peer.unacked_end(cid, last), send_budget_u64);
     assert!(conn.stats().send_buffered_bytes <= send_budget);
 
     peer.enable_auto_ack(cid, last).await;

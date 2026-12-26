@@ -334,23 +334,46 @@ async fn actor_stop_sending_stops_writes_but_keeps_reads_and_releases_budget() {
 }
 
 #[test]
-fn send_budget_merges_contiguous_acks_and_caps_at_written_end() {
-    let mut budget =
-        SendBudget { acked_offset: 0, written_end: 1000, acked_ranges: BTreeMap::new() };
+fn send_budget_releases_out_of_order_sacks_deduplicated_and_caps_at_written_end() {
+    let mut budget = SendBudget {
+        acked_offset: 0,
+        written_end: 1000,
+        acked_bytes: 0,
+        acked_ranges: BTreeMap::new(),
+    };
+    // Out-of-order SACK releases immediately without waiting for prefix hole [0, 200).
+    assert_eq!(budget.record_ack(200, 100), 100);
+    assert_eq!(budget.acked_offset, 0);
+    assert_eq!(budget.acked_bytes, 100);
+    // Duplicate SACK on same range releases 0.
     assert_eq!(budget.record_ack(200, 100), 0);
+    // Partial overlap [150, 350) covers [200, 300) already acked -> only 100 newly acked.
+    assert_eq!(budget.record_ack(150, 200), 100);
+    assert_eq!(budget.acked_bytes, 200);
+    // Prefix [0, 100) advances acked_offset to 100.
     assert_eq!(budget.record_ack(0, 100), 100);
     assert_eq!(budget.acked_offset, 100);
-    assert_eq!(budget.record_ack(100, 100), 200);
-    assert_eq!(budget.acked_offset, 300);
+    assert_eq!(budget.acked_bytes, 300);
+    // Bridge [100, 150) merges with [150, 350) -> acked_offset jumps to 350, newly acked = 50.
+    assert_eq!(budget.record_ack(100, 50), 50);
+    assert_eq!(budget.acked_offset, 350);
+    assert_eq!(budget.acked_bytes, 350);
+    assert!(budget.acked_ranges.is_empty());
+    // Re-acknowledging below acked_offset releases 0.
     assert_eq!(budget.record_ack(200, 100), 0);
     assert_eq!(budget.record_ack(0, 100), 0);
-    assert_eq!(budget.record_ack(300, 5000), 700);
+    // Out-of-order range [600, 700) then oversized [300, 5300) capped at written_end=1000.
+    assert_eq!(budget.record_ack(600, 100), 100);
+    assert_eq!(budget.record_ack(300, 5000), 550);
     assert_eq!(budget.acked_offset, 1000);
+    assert_eq!(budget.acked_bytes, 1000);
+    assert!(budget.is_complete());
+    assert_eq!(budget.remaining_unacked(), 0);
     assert_eq!(budget.record_ack(1000, 10), 0);
 }
 
 #[tokio::test]
-async fn actor_releases_send_budget_once_per_contiguous_ack() {
+async fn actor_releases_send_budget_immediately_on_out_of_order_sack_without_double_release() {
     let mut h = make_actor(EndpointConfig::default()).await;
     let _s = h.actor.add_stream(1);
     let conn_flow = h.actor.conn_flow.clone();
@@ -373,19 +396,58 @@ async fn actor_releases_send_budget_once_per_contiguous_ack() {
         t0,
         vec![Frame::Stream { stream_id: 1, offset: 100, data: Bytes::from(vec![b'x'; 100]) }],
     );
+    // Out-of-order SACK for pn=2 immediately releases its 100B without HoL blocking on pn=1.
     let _ = h.actor.reliability.on_ack_received(7, 2, &[2], t0);
     h.actor.release_acked_send_budget();
-    assert_eq!(conn_flow.conn_budget.used(), base_conn + 200);
-    assert_eq!(stream_shared.budget.used(), 200);
+    assert_eq!(conn_flow.conn_budget.used(), base_conn + 100);
+    assert_eq!(stream_shared.budget.used(), 100);
+    assert_eq!(h.actor.send_buffered_bytes, 100);
+    // Prefix pn=1 arrives and releases the remaining 100B.
     let _ = h.actor.reliability.on_ack_received(7, 1, &[1], t0);
     h.actor.release_acked_send_budget();
     assert_eq!(conn_flow.conn_budget.used(), base_conn);
     assert_eq!(stream_shared.budget.used(), 0);
     assert_eq!(h.actor.send_buffered_bytes, 0);
+    // Duplicate ACK for both packets releases 0.
     let _ = h.actor.reliability.on_ack_received(7, 2, &[1, 2], t0);
     h.actor.release_acked_send_budget();
     assert_eq!(conn_flow.conn_budget.used(), base_conn);
     assert_eq!(stream_shared.budget.used(), 0);
+}
+
+#[tokio::test]
+async fn actor_stop_sending_releases_only_unacked_remainder_after_ooo_sack() {
+    let mut h = make_actor(EndpointConfig::default()).await;
+    let _s = h.actor.add_stream(5);
+    let conn_flow = h.actor.conn_flow.clone();
+    let stream_shared = h.actor.streams[&5].shared.clone();
+    let base_conn = conn_flow.conn_budget.used();
+    stream_shared.try_reserve_stream(300).unwrap();
+    conn_flow.conn_budget.try_reserve(300).unwrap();
+    h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+        stream_id: 5,
+        data: Bytes::from(vec![b'y'; 300]),
+    });
+    let t0 = Instant::now();
+    h.actor.reliability.on_packet_sent(
+        1,
+        t0,
+        vec![Frame::Stream { stream_id: 5, offset: 0, data: Bytes::from(vec![b'y'; 100]) }],
+    );
+    h.actor.reliability.on_packet_sent(
+        2,
+        t0,
+        vec![Frame::Stream { stream_id: 5, offset: 100, data: Bytes::from(vec![b'y'; 200]) }],
+    );
+    // SACK pn=2 (200B) while pn=1 (100B) is still unacked.
+    let _ = h.actor.reliability.on_ack_received(7, 2, &[2], t0);
+    h.actor.release_acked_send_budget();
+    assert_eq!(conn_flow.conn_budget.used(), base_conn + 100);
+    assert_eq!(h.actor.send_buffered_bytes, 100);
+    // StopSending must release exactly the remaining 100B, never double-releasing the 200B SACK.
+    assert!(h.actor.handle_stop_sending(5));
+    assert_eq!(conn_flow.conn_budget.used(), base_conn);
+    assert_eq!(h.actor.send_buffered_bytes, 0);
 }
 
 #[tokio::test]

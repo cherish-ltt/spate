@@ -80,8 +80,12 @@ impl ConnectionActor {
         let conn_window = self.recv_conn_window;
         let conn_threshold = (conn_window / 8).max(1);
         let new_conn_limit = self.conn_bytes_read.saturating_add(conn_window);
+        let expanded_fast_reader =
+            self.conn_bytes_read > 0 && conn_window > AUTO_TUNE_BASE_BYTES as u64;
         if new_conn_limit > self.sent_max_data
             && (self.conn_bytes_recvd >= self.sent_max_data
+                || (expanded_fast_reader
+                    && new_conn_limit.saturating_sub(self.sent_max_data) >= conn_threshold)
                 || self.conn_bytes_read.saturating_sub(self.conn_adv_read) >= conn_threshold)
         {
             self.pending_max_data = true;
@@ -92,10 +96,16 @@ impl ConnectionActor {
         self.refresh_conn_advertisement();
         let stream_window = self.recv_stream_window(self.active_recv_streams);
         let stream_threshold = (stream_window / 8).max(1);
+        let expanded_fast_reader =
+            self.conn_bytes_read > 0 && self.recv_conn_window > AUTO_TUNE_BASE_BYTES as u64;
         for (&stream_id, state) in &self.streams {
+            let new_stream_limit = state.bytes_read.saturating_add(stream_window);
             if !state.recv_stopped
-                && state.bytes_read.saturating_add(stream_window) > state.sent_max_stream_data
+                && new_stream_limit > state.sent_max_stream_data
                 && (state.recv_end >= state.sent_max_stream_data
+                    || (expanded_fast_reader
+                        && new_stream_limit.saturating_sub(state.sent_max_stream_data)
+                            >= stream_threshold)
                     || state.bytes_read.saturating_sub(state.adv_read) >= stream_threshold)
             {
                 self.pending_max_stream_data.insert(stream_id);
@@ -136,7 +146,8 @@ impl ConnectionActor {
             self.reliability.srtt(),
             recv_share,
         );
-        let decayed = self.recv_auto_tune.maybe_decay(now, self.reliability.srtt());
+        let decayed =
+            self.recv_auto_tune.maybe_decay(now, self.reliability.srtt(), self.conn_unread_bytes);
         if expanded || decayed {
             self.apply_budget_snapshot();
         }
@@ -302,7 +313,7 @@ impl ConnectionActor {
         }
         if let Some(budget) = self.orphan_budgets.get_mut(&stream_id) {
             let delta = budget.record_ack(offset, len) as usize;
-            if budget.acked_offset >= budget.written_end {
+            if budget.is_complete() {
                 self.orphan_budgets.remove(&stream_id);
             }
             return delta;
@@ -431,9 +442,7 @@ impl ConnectionActor {
         state.fin_queued = false;
         state.fin_sent = true;
         state.in_ready_queue = false;
-        let remaining =
-            state.send_budget.take().map_or(0, |b| b.written_end.saturating_sub(b.acked_offset))
-                as usize;
+        let remaining = state.send_budget.take().map_or(0, |b| b.remaining_unacked()) as usize;
         self.ready_send_streams.retain(|&id| id != stream_id);
         self.blocked_send_streams.remove(&stream_id);
         if remaining > 0 {
@@ -518,8 +527,8 @@ impl ConnectionActor {
 
     pub(super) fn maybe_decay_auto_tune(&mut self, now: Instant) {
         let srtt = self.reliability.srtt();
-        let decayed =
-            self.send_auto_tune.maybe_decay(now, srtt) | self.recv_auto_tune.maybe_decay(now, srtt);
+        let decayed = self.send_auto_tune.maybe_decay(now, srtt, self.send_buffered_bytes)
+            | self.recv_auto_tune.maybe_decay(now, srtt, self.conn_unread_bytes);
         if decayed {
             self.apply_budget_snapshot();
         }

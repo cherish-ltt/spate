@@ -494,7 +494,12 @@ impl BbrState {
             let bdp_cwnd = ((bdp as f64) * (CWND_GAIN + loss_headroom)).round() as usize;
             if matches!(self.mode, BbrMode::Startup) {
                 let ramp = if cwnd_utilized {
-                    current_cwnd.saturating_add(sample.acked_bytes)
+                    let step = if self.is_non_congested(sample.srtt) {
+                        sample.acked_bytes.saturating_mul(2)
+                    } else {
+                        sample.acked_bytes
+                    };
+                    current_cwnd.saturating_add(step)
                 } else {
                     current_cwnd
                 };

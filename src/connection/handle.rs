@@ -61,7 +61,7 @@ pub struct ConnectionStats {
     /// 当前路径已生效的流数据分块上限（字节），不含包头、帧头或未确认的探测目标。
     pub pmtu_chunk_size: usize,
     /// Bytes currently counted against the connection send buffer budget: accepted but not yet
-    /// contiguously acknowledged by the peer.
+    /// acknowledged by the peer.
     pub send_buffered_bytes: usize,
     /// Unread bytes currently buffered inside Spate for this connection.
     ///

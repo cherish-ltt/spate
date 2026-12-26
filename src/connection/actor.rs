@@ -98,23 +98,47 @@ impl StreamState {
 struct SendBudget {
     acked_offset: u64,
     written_end: u64,
+    acked_bytes: u64,
     acked_ranges: BTreeMap<u64, u64>,
 }
 
 impl SendBudget {
+    #[inline]
+    fn remaining_unacked(&self) -> u64 {
+        self.written_end.saturating_sub(self.acked_bytes)
+    }
+
+    #[inline]
+    fn is_complete(&self) -> bool {
+        self.acked_bytes >= self.written_end
+    }
+
+    /// Records an acknowledged byte range `[offset, offset + len)` and immediately returns the
+    /// exact number of newly acknowledged (deduplicated) bytes, even when out-of-order SACKs sit
+    /// behind an earlier gap. Total returned bytes are strictly bounded by `written_end`.
     fn record_ack(&mut self, offset: u64, len: u64) -> u64 {
         let end = offset.saturating_add(len).min(self.written_end);
         if end <= offset || end <= self.acked_offset {
             return 0;
         }
-        let (old, mut start, mut finish) = (self.acked_offset, offset.max(self.acked_offset), end);
+        let req_start = offset.max(self.acked_offset);
+        let req_end = end;
+        let (mut start, mut finish) = (req_start, req_end);
+        let mut already_acked = 0u64;
         while let Some((&k, &re)) =
             self.acked_ranges.range(..=finish).rev().find(|&(_, &re)| re >= start)
         {
             self.acked_ranges.remove(&k);
+            let ov_start = req_start.max(k);
+            let ov_end = req_end.min(re);
+            if ov_end > ov_start {
+                already_acked += ov_end - ov_start;
+            }
             start = start.min(k);
             finish = finish.max(re);
         }
+        let newly_acked = (req_end - req_start).saturating_sub(already_acked);
+        self.acked_bytes = self.acked_bytes.saturating_add(newly_acked);
         if start == self.acked_offset {
             self.acked_offset = finish;
             while self.acked_ranges.first_key_value().is_some_and(|(&k, _)| k <= self.acked_offset)
@@ -126,7 +150,7 @@ impl SendBudget {
         } else {
             self.acked_ranges.insert(start, finish);
         }
-        self.acked_offset - old
+        newly_acked
     }
 }
 
@@ -746,7 +770,7 @@ impl ConnectionActor {
             self.retired_recv_credits.insert(stream_id, (state.shared, unread));
         }
         if let Some(budget) = state.send_budget.take()
-            && budget.acked_offset < budget.written_end
+            && !budget.is_complete()
         {
             self.orphan_budgets.insert(stream_id, budget);
         }

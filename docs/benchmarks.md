@@ -211,6 +211,59 @@ A 为主线 `4122d11`，B 为 `v0.3.2026122516` 的发版候选。实测后按 U
 > 2. **4 档双向丢包重传与放大显著**：`100ms/5%/bidir` 重传 `9.97%`（`1.99x`）、`200ms/5%/bidir` 重传 `10.49%`（`2.10x`）、`100ms/20%/bidir` 重传高达 `31.90%`、双向总字节放大 `1.526x`；
 > 3. **Linux 缺 `IP_PMTUDISC_DO` 分片雪崩**：开启 `--allow-frag` 放行未置 DF 位的 IPv4 分片时，4096B/9181B DPLPMTUD 探测包被拆片误判成功，5% 丢包下触发 `89.25%` 重传风暴与 `0.259 MiB/s` 崩盘。
 
+### 2.11 Stage 1–7 广域网 `tc netem` 弱网优化演进与双标尺对比
+
+在与 §2.10 相同的 OrbStack Debian 13（`7.2.12-orbstack` arm64、4 vCPU、`ip netns` + veth `MTU = 1500B` + `tc clsact u32` 非分片校验 + 全量 SHA-256）隔离环境中，Stage 1–7（`e28c1eb` → `acf7e70`）完成协议止血、BBRv2 拥塞控制、统一 `BytePacer`、非连续 SACK 预算释放、`reassign_inflight_pn` 单调 PN 修复、可选有界 XOR FEC 及高带宽突发/按 CID 聚批路由优化。
+
+#### 100 Mbps 12 档矩阵演进（`--rate-mbps 100 --rounds 3 --duration-secs 5`）
+
+| 阶段 | 主干提交 | 全矩阵 GeoMean | vs 原始基线 | 平均重传率（全 12 档重传/丢包比） | 双向字节放大比 |
+| :--- | :--- | ---: | ---: | :--- | ---: |
+| Stage 1 原始基线 | `e28c1eb`（PR #38） | `6.938 MiB/s`（58.20 Mbps） | 基线 | `13.86%`（`1.12x–5.95x`） | `1.221x` |
+| Stage 3 协议止血 | `baa9345`（PR #40） | `7.202 MiB/s`（60.41 Mbps） | `+3.81%` | `9.34%`（`0.99x–1.03x`） | `1.167x` |
+| Stage 4 BBRv2 + Pacing | `2066d43`（PR #41） | `8.651 MiB/s`（72.57 Mbps） | `+24.69%` | `9.32%`（`0.97x–1.04x`） | `1.168x` |
+| Stage 5 非连续 SACK 释放 | `c5950da`（PR #42） | `9.531 MiB/s`（79.95 Mbps） | `+37.38%` | `9.32%`（`0.98x–1.04x`） | `1.168x` |
+| Stage 6 `min_rtt` 去污 | `11b1674`（PR #43） | **`9.640 MiB/s`**（80.87 Mbps） | **`+38.94%`** | `9.32%`（`0.97x–1.01x`） | `1.168x` |
+| Stage 7 高带宽与聚批路由 | `acf7e70`（PR #44） | **`9.576 MiB/s`**（80.33 Mbps） | **`+38.03%`** | `9.34%`（`0.99x–1.03x`） | `1.167x` |
+
+- Stage 6 修复 `reassign_inflight_pn` 同 PN 重刷 `sent_at` 导致的虚假 `min_rtt` 污染后，`100ms/20%/bidir` 3 轮中位数由 `8.650 MiB/s`（`7.777–9.570`）收敛至 **`9.488 MiB/s`**（`9.391–9.707`，10 轮中位 `9.520 MiB/s`，`min_rtt` 稳定 `99.6–100.5ms`）。
+- Stage 7 在 100 Mbps 下 `data` 8 档 GeoMean `9.579 MiB/s`、`bidir` 4 档 GeoMean `9.569 MiB/s`，与 Stage 6 差异在 `0.6%` 噪声内，零退化且贴近 100 Mbps 物理有效线速上限。
+
+#### 500 Mbps 12 档矩阵完整对比（`--rate-mbps 500 --queue-limit 50000 --rounds 3 --duration-secs 5`）
+
+| 场景 (RTT/丢包/方向) | 原始基线 `e28c1eb` | Stage 6 `11b1674` | **Stage 7 `acf7e70`** | vs Stage 6 | **vs 原始基线** | Stage 7 重传率 (vs 丢包倍数) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `100ms/1%/data` | `20.471 MiB/s` | `28.100 MiB/s` | **`50.840 MiB/s`**（426.48 Mbps） | `+80.9%` | **`2.48x`** | `1.01%`（`1.01x`） |
+| `100ms/5%/data` | `14.378 MiB/s` | `27.959 MiB/s` | **`49.568 MiB/s`**（415.81 Mbps） | `+77.3%` | **`3.45x`** | `5.03%`（`1.01x`） |
+| `100ms/10%/data` | `11.787 MiB/s` | `27.624 MiB/s` | **`47.720 MiB/s`**（400.31 Mbps） | `+72.7%` | **`4.05x`** | `9.95%`（`0.99x`） |
+| `100ms/20%/data` | `9.338 MiB/s` | `26.828 MiB/s` | **`44.767 MiB/s`**（375.53 Mbps） | `+66.9%` | **`4.79x`** | `20.04%`（`1.00x`） |
+| `200ms/1%/data` | `10.671 MiB/s` | `30.010 MiB/s` | **`44.396 MiB/s`**（372.42 Mbps） | `+47.9%` | **`4.16x`** | `1.01%`（`1.01x`） |
+| `200ms/5%/data` | `8.210 MiB/s` | `26.647 MiB/s` | **`43.050 MiB/s`**（361.13 Mbps） | `+61.6%` | **`5.24x`** | `4.99%`（`1.00x`） |
+| `200ms/10%/data` | `6.238 MiB/s` | `25.008 MiB/s` | **`40.130 MiB/s`**（336.63 Mbps） | `+60.5%` | **`6.43x`** | `10.03%`（`1.00x`） |
+| `200ms/20%/data` | `4.197 MiB/s` | `20.854 MiB/s` | **`29.934 MiB/s`**（251.11 Mbps） | `+43.5%` | **`7.13x`** | `19.99%`（`1.00x`） |
+| `100ms/5%/bidir` | `12.142 MiB/s` | `27.868 MiB/s` | **`49.449 MiB/s`**（414.81 Mbps） | `+77.4%` | **`4.07x`** | `4.99%`（`1.00x`） |
+| `100ms/20%/bidir` | `7.674 MiB/s` | `26.473 MiB/s` | **`44.252 MiB/s`**（371.22 Mbps） | `+67.2%` | **`5.77x`** | `20.10%`（`1.01x`） |
+| `200ms/5%/bidir` | `7.129 MiB/s` | `26.153 MiB/s` | **`41.779 MiB/s`**（350.46 Mbps） | `+59.7%` | **`5.86x`** | `5.06%`（`1.01x`） |
+| `200ms/10%/bidir` | `5.197 MiB/s` | `24.477 MiB/s` | **`39.794 MiB/s`**（333.81 Mbps） | `+62.6%` | **`7.66x`** | `10.01%`（`1.00x`） |
+| **全矩阵 GeoMean** | **`9.280 MiB/s`** | **`24.678 MiB/s`** | **`43.425 MiB/s`**（364.28 Mbps） | **`+76.0%`** | **`4.68x`** | 平均 `9.35%` / 放大 `1.170x` |
+
+#### 单 Endpoint 多连接并发扩展性（500 Mbps / 100ms / 1% / data）
+
+使用 `examples/wan_netem_bench.rs` 的 `--conns N` 单 Endpoint 多连接模式实测（`DemuxRouter` 按 `CID` 聚批路由）：
+
+| 并发连接数 | 聚合 Goodput | 折合 Mbps | 重传率 | Client CPU / RSS | Server CPU / RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 conn | **`49.866 MiB/s`** | `418.3 Mbps` | `1.01%` | `48.6%` / `85.2 MiB` | `32.2%` / `30.7 MiB` |
+| 4 conns | **`51.310 MiB/s`** | `430.4 Mbps` | `1.03%` | `61.7%` / `90.5 MiB` | `43.0%` / `27.9 MiB` |
+| 8 conns | **`51.224 MiB/s`** | `429.7 Mbps` | `1.02%` | `65.5%` / `90.1 MiB` | `45.7%` / `28.6 MiB` |
+
+#### 自适应系统码 XOR FEC A/B 实测结论（默认 `FecMode::Off`）
+
+- **100 Mbps 12 档持续大流（`Off` vs `Adaptive { loss_threshold_pct: 10, group_size: 8 }`）**：全矩阵 GeoMean 由 `9.640` 降至 `8.978 MiB/s`（**`-6.9%`**）；`10%` 档位恢复 `874–1101` 包、`20%` 档位恢复 `1266–1499` 包并将 ARQ 重传压至 `16.50%–16.85%`，但校验包带宽占用导致 Goodput 净降 `-6.7% ~ -17.2%`（双向放大比 `1.168x → 1.198x`）。`1%` 档位严格 0 触发（`fec_tx = 0`）。
+- **500 Mbps 持续大流（`200ms/data`）**：`10%` 丢包 `25.425 → 20.724 MiB/s`（`-18.5%`），`20%` 丢包 `21.089 → 17.193 MiB/s`（`-18.5%`）。
+- **高丢包短流（`100 Mbps / 200ms / 20%`，256 KiB，5 轮）**：完成时间中位数 / 最大值由 `1115.3ms / 1502.2ms` 缩短至 `Adaptive` `1078.4ms / 1151.4ms`、`TailOnly` `933.6ms / 1104.9ms`。
+- **结论**：带宽受限/持续大流下默认开启 XOR FEC 会净损 Goodput，因此默认配置锁定 `EndpointConfig::fec_mode = FecMode::Off`（0% 冗余、零额外内存）；`FecMode::Adaptive` 与 `FecMode::TailOnly`（解码器单连接硬封顶 16 组 + 64 源包）保留供高丢包、延迟敏感短流按需显式启用。
+
 ## 3. 带 RTT 黑盒测试实测
 
 ### 3.1 发版前验证（`tests/blackbox_rtt_test.rs`）
@@ -332,7 +385,7 @@ OrbStack Debian 13 arm64 额外对照（A 为 `ce8b53b`，B 为合并候选，�
 
 | 测试套件 | 用例数 | 默认运行 | 覆盖重点 |
 | :--- | ---: | :--- | :--- |
-| 单元测试（`src/`） | 82 | 是 | 协议编解码、重组缓冲、预算池、可靠性状态机、`AutoTuneWindow`、双栈绑定、取消写入、满通道补 FIN、信用去重、保活在途字节、最小 RTT 与关闭末批 ACK、端点准入计数 |
+| 单元测试（`src/`） | 99 | 是 | 协议编解码（含 Range+Bitmap ACK、`PmtuProbe`、`FecParity`）、重组缓冲、预算池、BBRv2 与 `BytePacer`、可靠性状态机（RACK-TLP / Spurious Loss / $O(k)$ 退役索引 / 单调 PN）、`SendBudget` 非连续 SACK 释放、`AutoTuneWindow`、XOR FEC、双栈绑定与按 CID 聚批路由、取消写入、满通道补 FIN、保活与端点准入计数 |
 | 文档测试（`src/lib.rs`） | 4 | 是 | 公开 API 示例，含空闲保活、关闭通知、同流跨任务写入和并发接收 |
 | `tests/smoke_test.rs` | 2 | 是 | 基础收发与优雅关闭、非法配置与畸形包容错 |
 | `tests/blackbox_functional_test.rs` | 10 | 是 | 双向半关闭、多流独立、统计与迁移、空闲超时、自定义分片与在途上限 |
@@ -342,6 +395,7 @@ OrbStack Debian 13 arm64 额外对照（A 为 `ce8b53b`，B 为合并候选，�
 | `tests/blackbox_stream_split_test.rs` | 5 | 是 | 跨任务全双工、满窗丢弃读半部后反向回包、自动 FIN 后读完响应、首帧前停止发送、整窗迟到后下一条流恢复 |
 | `tests/blackbox_rtt_test.rs` | 7 | 是 | 10–300ms RTT 回显/批量/流控、PMTU 预热、200ms TLP、公网 MTU 4 MiB、50ms 单连 16 MiB 弹性突破 |
 | `tests/blackbox_elastic_budget_test.rs` | 10 | 是 | 单连 60% 封顶、多连均分与突发新连平滑收缩、收发双向快扩与折半衰减、慢读护栏、显式 `Some` 覆盖、200ms 高 RTT 稳定、竞争防陈旧目标瞬跳 |
+| `tests/blackbox_elastic_scale_test.rs` | 1 | 是 | `1 → 128 → 1` 动态并发弹性伸缩回归测试（验证低并发单连突破、128 并发严格守住全局/单连接有界内存与平滑收缩、回落 1 连接后带宽与预算完整恢复） |
 | `tests/blackbox_dualstack_test.rs` | 14 | 是 | IPv4+IPv6 双栈绑定/回滚、`IPV6_V6ONLY`、跨族迁移、同 CID 并发首包、共享连接限额 |
 | `tests/blackbox_brutal_test.rs` | 6 | 是 | PMTU 黑洞回退、极小窗口、配置 RTO、连续 TLP、淘汰 PN 延迟 ACK、超窗丢弃恢复 |
 | `tests/blackbox_budget_brutal_test.rs` | 5 | 是 | 4 连接/4 流动态份额重平衡、关闭/drop 唤醒阻塞写、未知 CID 纯 ACK 过滤 |
@@ -367,9 +421,10 @@ cargo test --test blackbox_keep_alive_test --test blackbox_lifecycle_test --test
 cargo test --lib connection::actor::test_cases::split
 cargo test --test blackbox_stream_split_test
 
-# 带 RTT 黑盒测试（10–300ms）与动态弹性扩缩容黑盒测试
+# 带 RTT 黑盒测试（10–300ms）与动态弹性扩缩容黑盒测试（含 1->128->1 并发回归）
 cargo test --test blackbox_rtt_test -- --nocapture
 cargo test --test blackbox_elastic_budget_test -- --nocapture
+cargo test --test blackbox_elastic_scale_test -- --nocapture
 
 # Criterion 基准：16 MiB 公网 MTU 大载荷（10–300ms）、短流 RTT、0 RTT 吞吐与丢包
 cargo bench --bench spate_bench -- "spate_rtt_large_throughput" --sample-size 10
@@ -384,6 +439,9 @@ cargo test --test performance_stress_test -- --ignored --nocapture --test-thread
 
 # OrbStack Debian 13 隔离 tc netem 广域网弱网基准（8+4 矩阵，默认 100Mbps 限速，3 轮重复，支持 --compare 对比基线）
 ./scripts/orb_wan_bench.sh --mode matrix --rate-mbps 100 --rounds 3 --duration-secs 5 --json-out /tmp/wan_current.json --compare docs/wan_baseline_main.json
+# 500 Mbps 高带宽 12 档矩阵（--rate-mbps > 100 时默认队列自动放大至 >= 50000）与多连接并发扩展性压测
+./scripts/orb_wan_bench.sh --mode matrix --rate-mbps 500 --queue-limit 50000 --rounds 3 --duration-secs 5
+./scripts/orb_wan_bench.sh --mode single --rtt 100 --loss 1 --loss-dir data --rate-mbps 500 --queue-limit 50000 --conns 4 --rounds 3 --duration-secs 5
 # 不限速对照模式（--rate-mbps 0）或快速单档验证（例如 200ms RTT × 10% 双向丢包）
 ./scripts/orb_wan_bench.sh --mode single --rtt 200 --loss 10 --loss-dir bidir --rate-mbps 100 --rounds 3 --duration-secs 5
 ```

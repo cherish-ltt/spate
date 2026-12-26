@@ -388,17 +388,23 @@ impl ConnectionActor {
         // OOO bytes are accumulating under high-RTT random packet loss, let recv_auto_tune expand
         // from incoming OOO throughput so peer_max_data doesn't HoL-stall while slow readers
         // (unread > ooo) remain strictly bounded at 2 MiB.
+        let in_order_slack = ((self.recv_conn_window as usize) / 4).max(64 * 1024);
         if ooo_added > 0
             && self.conn_bytes_read > 0
-            && self.conn_unread_bytes <= self.conn_ooo_bytes + 64 * 1024
+            && self.conn_unread_bytes.saturating_sub(self.conn_ooo_bytes) <= in_order_slack
         {
             let recv_share = self.recv_pool_share();
-            if self.recv_auto_tune.record_progress(
+            let expanded = self.recv_auto_tune.record_progress(
                 ooo_added,
                 now,
                 self.reliability.srtt(),
                 recv_share,
-            ) {
+            ) || self.recv_auto_tune.record_pressure_expand(
+                self.conn_ooo_bytes,
+                now,
+                recv_share,
+            );
+            if expanded {
                 self.apply_budget_snapshot();
             }
         }

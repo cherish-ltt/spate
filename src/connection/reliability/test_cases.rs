@@ -856,3 +856,46 @@ fn bbr_delivery_rate_estimator_feeds_pacing_rate_and_handles_app_limited() {
         rel.bbr.btl_bw_bps()
     );
 }
+
+#[test]
+fn reliability_auxiliary_maps_empty_after_full_retirement() {
+    let mut rel = ReliabilityState::new(128 * 1024, 16 * 1024, 16 * 1024 * 1024, Some(3));
+    let t0 = Instant::now();
+    let payload = Bytes::from(vec![b'm'; 1200]);
+
+    // Send 16 packets, trigger fast-retransmission & alias creation, then retire everything.
+    let mut sent_pns = Vec::new();
+    for i in 0..16u64 {
+        let pn = rel.alloc_pn();
+        sent_pns.push(pn);
+        rel.on_packet_sent(
+            pn,
+            t0 + Duration::from_millis(i),
+            vec![Frame::Stream { stream_id: 1, offset: i * 1200, data: payload.clone() }],
+        );
+    }
+    // ACK higher PNs [3..16] so the first 3 PNs exceed the 3-packet loss threshold.
+    let acked_hi = &sent_pns[3..];
+    let largest_hi = *acked_hi.last().unwrap();
+    let (retx, _) =
+        rel.on_ack_inner(1, (largest_hi, acked_hi), t0 + Duration::from_millis(80), true);
+    assert_eq!(retx.len(), 3, "expected 3 fast-retransmitted packets");
+    assert!(!rel.retx_aliases.is_empty(), "expected retx aliases to be created");
+
+    // Reassign PNs (as drain_retx_queue does) and ACK all remaining inflight packets.
+    let mut final_pns = Vec::new();
+    for pkt in retx {
+        let new_pn = rel.reassign_inflight_pn(pkt.header.pn, t0 + Duration::from_millis(210));
+        final_pns.push(new_pn);
+    }
+    let largest = *final_pns.iter().max().unwrap();
+    let _ = rel.on_ack_inner(1, (largest, &final_pns), t0 + Duration::from_millis(300), true);
+
+    assert!(rel.inflight_packets.is_empty(), "inflight_packets leaked");
+    assert_eq!(rel.inflight_bytes(), 0, "inflight_bytes must return to 0");
+    assert!(rel.send_meta.is_empty(), "send_meta leaked");
+    assert!(rel.dup_group.is_empty(), "dup_group leaked");
+    assert!(rel.group_members.is_empty(), "group_members leaked");
+    assert!(rel.retx_aliases.is_empty(), "retx_aliases leaked");
+    assert!(rel.group_aliases.is_empty(), "group_aliases leaked");
+}

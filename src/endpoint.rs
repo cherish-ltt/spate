@@ -24,6 +24,7 @@ const BATCH_POOL_CAP: usize = 64;
 const PACKET_OVERHEAD_BYTES: usize = 16 + 1 + 8 + 8 + 2; // PacketHeader(16) + StreamFrameHdr(19)
 const DUAL_STACK_ZERO_PORT_ATTEMPTS: usize = 5;
 pub(crate) const OWN_SOCKET_IDX: u8 = u8::MAX;
+const RECV_BATCH_SLICE_CAP: usize = 64;
 
 /// One inbound datagram paired with the listen-socket slot index that received it.
 pub(crate) struct InboundDatagram {
@@ -568,7 +569,7 @@ struct DemuxRouter {
     routes: FxHashMap<u64, mpsc::Sender<PktBatch>>,
     recv_error: Arc<OnceLock<io::ErrorKind>>,
     recv_error_notify: Arc<Notify>,
-    pending: Option<(u64, mpsc::Sender<PktBatch>, PktBatch)>,
+    pending_batches: FxHashMap<u64, (mpsc::Sender<PktBatch>, PktBatch)>,
     batch_pool: BatchPool,
     metrics: Arc<EndpointMetrics>,
     budget: Arc<BudgetPool>,
@@ -591,7 +592,7 @@ impl DemuxRouter {
             routes: FxHashMap::default(),
             recv_error: Arc::default(),
             recv_error_notify: Arc::new(Notify::new()),
-            pending: None,
+            pending_batches: FxHashMap::default(),
             batch_pool: new_batch_pool(),
             metrics,
             budget,
@@ -622,17 +623,28 @@ impl DemuxRouter {
     }
 
     fn flush(&mut self) {
-        if let Some((cid, tx, batch)) = self.pending.take()
-            && let Err(err) = tx.try_send(batch)
-        {
-            match err {
-                mpsc::error::TrySendError::Closed(b) => {
-                    self.routes.remove(&cid);
-                    self.sync_active_connections();
-                    recycle_pkt_batch(&self.batch_pool, b);
-                },
-                mpsc::error::TrySendError::Full(b) => recycle_pkt_batch(&self.batch_pool, b),
+        if self.pending_batches.is_empty() {
+            return;
+        }
+        let mut closed_any = false;
+        for (cid, (tx, batch)) in self.pending_batches.drain() {
+            if batch.is_empty() {
+                recycle_pkt_batch(&self.batch_pool, batch);
+                continue;
             }
+            if let Err(err) = tx.try_send(batch) {
+                match err {
+                    mpsc::error::TrySendError::Closed(b) => {
+                        self.routes.remove(&cid);
+                        closed_any = true;
+                        recycle_pkt_batch(&self.batch_pool, b);
+                    },
+                    mpsc::error::TrySendError::Full(b) => recycle_pkt_batch(&self.batch_pool, b),
+                }
+            }
+        }
+        if closed_any {
+            self.sync_active_connections();
         }
     }
 
@@ -670,20 +682,39 @@ impl DemuxRouter {
             return false;
         }
         let cid = u64::from_be_bytes(datagram[0..8].try_into().expect("8-byte header prefix"));
-        if self.pending.as_ref().is_some_and(|(pcid, _, _)| *pcid == cid) {
+        if self.pending_batches.contains_key(&cid) {
             let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
-            if let Some((_, _, batch)) = self.pending.as_mut() {
+            let mut closed = false;
+            if let Some((tx, batch)) = self.pending_batches.get_mut(&cid) {
                 batch.push(entry);
+                if batch.len() >= RECV_BATCH_SLICE_CAP {
+                    let full_batch = std::mem::replace(batch, take_pkt_batch(&self.batch_pool));
+                    if let Err(err) = tx.try_send(full_batch) {
+                        match err {
+                            mpsc::error::TrySendError::Closed(b) => {
+                                closed = true;
+                                recycle_pkt_batch(&self.batch_pool, b);
+                            },
+                            mpsc::error::TrySendError::Full(b) => {
+                                recycle_pkt_batch(&self.batch_pool, b);
+                            },
+                        }
+                    }
+                }
+            }
+            if closed {
+                self.pending_batches.remove(&cid);
+                self.routes.remove(&cid);
+                self.sync_active_connections();
             }
             return false;
         }
         if let Some(tx) = self.routes.get(&cid) {
             if !tx.is_closed() {
                 let tx = tx.clone();
-                self.flush();
                 let mut batch = take_pkt_batch(&self.batch_pool);
                 batch.push(self.inbound_datagram(socket_idx, src_addr, datagram));
-                self.pending = Some((cid, tx, batch));
+                self.pending_batches.insert(cid, (tx, batch));
                 return false;
             }
             self.routes.remove(&cid);
@@ -806,7 +837,7 @@ pub(crate) fn drain_slab_burst(
     mut on_datagram: impl FnMut(SocketAddr, Bytes),
 ) {
     on_datagram(src_addr, rx.slab.split().freeze());
-    let mut rem = 63usize;
+    let mut rem = 127usize;
     while rem > 0 {
         match try_recv_batch(socket, rx, connected_peer, rem, &mut on_datagram) {
             Ok(0) | Err(_) => break,

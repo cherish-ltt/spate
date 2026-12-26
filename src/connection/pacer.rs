@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 const PACING_MIN_BURST_BYTES: usize = 16 * 1024;
 const PACING_DEFAULT_BURST_BYTES: usize = 32 * 1024;
-const PACING_MAX_BURST_BYTES: usize = 64 * 1024;
+const PACING_MAX_BURST_BYTES: usize = 256 * 1024;
 const PACING_BURST_HORIZON_SECS: f64 = 0.004;
 const PACING_MIN_SRTT: Duration = Duration::from_millis(1);
 

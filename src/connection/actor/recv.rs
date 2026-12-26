@@ -186,7 +186,7 @@ impl ConnectionActor {
         let pkts = self.reliability.collect_fast_retransmissions(self.cid, now, true);
         if !pkts.is_empty() {
             self.retx_queue.extend(pkts);
-            self.drain_retx_queue(now, 32, false).await;
+            self.drain_retx_queue(now, 64, false).await;
         }
         // Immediately fill freed cwnd/budget slots in the same ACK batch rather than
         // waiting for the next select loop iteration.
@@ -195,7 +195,7 @@ impl ConnectionActor {
             && self.can_send_more()
             && self.can_pace_send(now)
         {
-            self.drain_ready_streams(now, 32).await;
+            self.drain_ready_streams(now, 64).await;
         }
     }
 

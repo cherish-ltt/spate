@@ -317,7 +317,8 @@ impl ConnectionActor {
             return;
         }
         acked.sort_unstable_by_key(|&(sid, off, _)| (sid, off));
-        let (mut freed_total, mut cur) = (0usize, None::<(u64, usize)>);
+        let (mut freed_total, mut acked_bytes_total, mut cur) =
+            (0usize, 0usize, None::<(u64, usize)>);
         let flush_sid = |streams: &FxHashMap<u64, StreamState>, (sid, delta): (u64, usize)| {
             if delta > 0
                 && let Some(st) = streams.get(&sid)
@@ -327,6 +328,7 @@ impl ConnectionActor {
             }
         };
         for &(sid, off, len) in &acked {
+            acked_bytes_total = acked_bytes_total.saturating_add(len as usize);
             let delta = self.record_stream_ack(sid, off, len);
             freed_total += delta;
             match &mut cur {
@@ -346,15 +348,23 @@ impl ConnectionActor {
         if freed_total > 0 {
             self.release_conn_budget(freed_total);
             self.send_buffered_bytes = self.send_buffered_bytes.saturating_sub(freed_total);
+        }
+        // Drive send-side auto-tune from total acknowledged stream bytes (including out-of-order
+        // SACKs) so high-RTT random packet loss does not stall window expansion behind a single
+        // HoL gap while slow senders still stay strictly guarded by per-RTT byte rate.
+        let progress = freed_total.max(acked_bytes_total);
+        if progress > 0 {
             let send_share = self.send_pool_share();
             if self.send_auto_tune.record_progress(
-                freed_total,
+                progress,
                 Instant::now(),
                 self.reliability.srtt(),
                 send_share,
             ) {
                 self.apply_budget_snapshot();
             }
+        }
+        if freed_total > 0 {
             self.update_stream_limits();
             self.sync_flow_metrics();
         }
@@ -496,7 +506,7 @@ impl ConnectionActor {
         )
     }
 
-    fn recv_pool_share(&self) -> usize {
+    pub(super) fn recv_pool_share(&self) -> usize {
         let s = self.budget_pool.snapshot();
         conn_pool_share(
             self.recv_active,

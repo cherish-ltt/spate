@@ -216,7 +216,7 @@ impl ConnectionActor {
                 let stream_id = u64::from_be_bytes(buf[17..25].try_into().expect("8B"));
                 let offset = u64::from_be_bytes(buf[25..33].try_into().expect("8B"));
                 buf.advance(35);
-                let (eof, dropped) = self.handle_stream_frame(stream_id, offset, buf);
+                let (eof, dropped) = self.handle_stream_frame(stream_id, offset, buf, now);
                 if eof {
                     eof_streams.push(stream_id);
                 }
@@ -240,7 +240,7 @@ impl ConnectionActor {
                     let (stream_id, offset, len) =
                         (buf.get_u64(), buf.get_u64(), buf.get_u16() as usize);
                     let (eof, dropped) =
-                        self.handle_stream_frame(stream_id, offset, buf.split_to(len));
+                        self.handle_stream_frame(stream_id, offset, buf.split_to(len), now);
                     if eof {
                         eof_streams.push(stream_id);
                     }
@@ -296,7 +296,13 @@ impl ConnectionActor {
         (saw_ooo, saw_ack, dg_len)
     }
 
-    fn handle_stream_frame(&mut self, stream_id: u64, offset: u64, data: Bytes) -> (bool, bool) {
+    fn handle_stream_frame(
+        &mut self,
+        stream_id: u64,
+        offset: u64,
+        data: Bytes,
+        now: Instant,
+    ) -> (bool, bool) {
         let Some(end) = offset.checked_add(data.len() as u64) else {
             return (false, true);
         };
@@ -311,7 +317,7 @@ impl ConnectionActor {
             let stream = self.add_stream(stream_id);
             let _ = self.accept_stream_tx.send(stream);
         }
-        let (eof, peer_filled_window) = {
+        let (eof, peer_filled_window, ooo_added) = {
             let state = self.streams.get_mut(&stream_id).expect("stream present");
             let (stream_end, bytes_read, recv_stopped) =
                 (state.recv_end, state.bytes_read, state.recv_stopped);
@@ -370,12 +376,31 @@ impl ConnectionActor {
             let eof = state.recv_buf.is_eof();
             let peer_filled_window =
                 self.conn_bytes_recvd >= self.sent_max_data || end >= state.sent_max_stream_data;
+            let ooo_added = new_ooo.saturating_sub(prev_ooo);
             self.conn_ooo_bytes =
                 self.conn_ooo_bytes.saturating_add(new_ooo).saturating_sub(prev_ooo);
-            (eof, new_bytes > 0 && peer_filled_window)
+            (eof, new_bytes > 0 && peer_filled_window, ooo_added)
         };
         if peer_filled_window {
             self.refresh_recv_advertisements();
+        }
+        // When a fast reader has already drained all contiguous bytes (no unread backlog) and
+        // OOO bytes are accumulating under high-RTT random packet loss, let recv_auto_tune expand
+        // from incoming OOO throughput so peer_max_data doesn't HoL-stall while slow readers
+        // (unread > ooo) remain strictly bounded at 2 MiB.
+        if ooo_added > 0
+            && self.conn_bytes_read > 0
+            && self.conn_unread_bytes <= self.conn_ooo_bytes + 64 * 1024
+        {
+            let recv_share = self.recv_pool_share();
+            if self.recv_auto_tune.record_progress(
+                ooo_added,
+                now,
+                self.reliability.srtt(),
+                recv_share,
+            ) {
+                self.apply_budget_snapshot();
+            }
         }
         (eof, false)
     }

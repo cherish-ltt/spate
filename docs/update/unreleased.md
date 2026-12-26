@@ -16,3 +16,9 @@
   - **Spurious Loss 检测与自适应乱序容忍**：记录近期快速重传原 PN，收到迟到 ACK 判定为 Spurious Loss 时恢复当轮误降的 `cwnd`、衰减 `loss_ewma`，并动态上调 `pkt_thresh`（`3→12`）与 `reo_wnd`（`srtt/8 → srtt/2`）。
   - **$O(k)$ 退役反向索引**：新增 `group_members` / `group_aliases` 反向索引并将 `retx_aliases` 改为有界 `BTreeMap`（淘汰最老 PN 时同步维护反向索引），彻底消除 `remove_dup_group` 的 $O(N)$ 双表全扫描瓶颈。
   - **重传 Pacing 化与批量发包协同**：新增高优先级 `retx_queue`，重传包优先于新数据并经统一 `BytePacer` 平滑发送（PTO/TLP 保留 1–2 包有界豁免，实际发包时重分配单调 PN 防排队假判丢）；同时修复有待发 ACK 时旁路 `drain_ready_streams_batched` 的单包退化。
+- **拥塞控制与 Pacing 升级（Stage 4 吞吐核心突破，GITHUB-33）**：
+  - **BBRv2 带宽-延迟积拥塞控制与 Delivery Rate 估算器**：新增独立模块 `src/connection/bbr.rs`，基于 `SendMeta` 递交率快照（`delivered_bytes` / `delivered_time` / `first_sent_time` / `is_app_limited`）与 3 槽窗口最大值滤波估算瓶颈带宽 `max_bw` 与最小传播时延 `min_rtt`，实现 `Startup → Drain → ProbeBw(Cruise/Refill/Up/Down) → ProbeRtt` 状态机，彻底替代原有丢包乘性减窗混合拥塞控制。
+  - **抗随机丢包不萎缩与防 Bufferbloat 双重机制**：追踪包级 `loss_rate_ewma`，在非拥塞态（`srtt` 贴近 `min_rtt`）下对 `Startup`/`Cruise`/`Refill`/`Up` 施加有界 `1 / (1 - p)`（封顶 `1.35x`）发送率补偿与弹性 `cwnd` 裕度，避免 5%–20% 随机丢包下带宽自衰减；一旦检测到拥塞排队抬升（`srtt` 或 `latest_rtt` 显著偏离 `min_rtt`），立刻切入 `ProbeBw::Down`（`0.75x` 排空队列）并设立/动态收敛 `inflight_hi`，守住 100 Mbps 链路低队列时延。
+  - **统一 `BytePacer` 速率管线**：升级 `src/connection/pacer.rs` 优先接收 BBRv2 `pacing_rate_bps`（冷启动/固定窗口回退 `cwnd / srtt * 1.25`），并将单次发包突发额度动态适配至 `(rate * 4ms).clamp(16 KiB, 64 KiB)`，平滑驱动全路径新包与重传包及 `sendmmsg` 批量发送。
+  - **高丢包乱序感知的弹性流控协同**：在严格维持全局/单连接内存上限、慢读者/慢发者 `2 MiB` 封顶及动态回收不变的前提下，由新确认总字节（含 SACK）与快读者乱序净增字节驱动 `AutoTuneWindow`，消除高 RTT 高丢包下的 HoL 假停滞；在 OrbStack Debian 13 100 Mbps 12 场景 3 轮基准中，全矩阵几何平均有效吞吐由基线 `6.938 MiB/s`（Stage 3 `7.202 MiB/s`）跃升至 **`8.651 MiB/s`**（`+24.69%`），全场景平均重传率 `9.32%`（重传/物理丢包比全部落在 `0.97x–1.04x`）。
+

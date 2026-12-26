@@ -49,7 +49,7 @@ impl AutoTuneWindow {
         self.sample_bytes = self.sample_bytes.saturating_add(bytes);
         self.decay_bytes = self.decay_bytes.saturating_add(bytes);
         let eff = self.target.min(pool_share).max(1);
-        if self.sample_bytes >= eff / 2 && self.target < pool_share {
+        if self.sample_bytes >= eff.saturating_mul(3) / 8 && self.target < pool_share {
             self.target = self.target.saturating_mul(2).min(pool_share).max(AUTO_TUNE_BASE_BYTES);
             self.sample_bytes = 0;
             self.sample_start = now;

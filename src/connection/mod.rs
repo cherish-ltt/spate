@@ -1,5 +1,6 @@
 mod actor;
 mod auto_tune;
+mod bbr;
 mod handle;
 mod pacer;
 mod pmtu;

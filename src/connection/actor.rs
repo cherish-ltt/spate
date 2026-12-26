@@ -17,7 +17,7 @@ use super::auto_tune::AutoTuneWindow;
 use super::handle::{
     CloseInfo, ConnCmd, Connection, ConnectionIngress, ConnectionInner, ConnectionMetrics,
 };
-use super::pacer::BytePacer;
+use super::pacer::{BytePacer, PacingParams};
 use super::pmtu::PmtuState;
 use super::reliability::{PtoMode, ReliabilityState};
 use crate::budget::{
@@ -351,9 +351,17 @@ impl ConnectionActor {
     }
 
     #[inline]
+    pub(super) fn pacing_params(&self) -> PacingParams {
+        PacingParams {
+            explicit_rate_bps: self.reliability.pacing_rate_bps(),
+            srtt: self.reliability.srtt(),
+            cwnd_bytes: self.reliability.cwnd_bytes(),
+        }
+    }
+
+    #[inline]
     fn can_pace_send(&mut self, now: Instant) -> bool {
-        self.reliability.inflight_bytes() == 0
-            || self.pacer.ready(now, self.reliability.srtt(), self.reliability.cwnd_bytes())
+        self.reliability.inflight_bytes() == 0 || self.pacer.ready(now, self.pacing_params())
     }
 
     #[inline]
@@ -363,7 +371,7 @@ impl ConnectionActor {
         if !has_work {
             return None;
         }
-        self.pacer.next_ready_at(now, self.reliability.srtt(), self.reliability.cwnd_bytes())
+        self.pacer.next_ready_at(now, self.pacing_params())
     }
 
     fn keep_alive_deadline(&self) -> Option<Instant> {
@@ -520,6 +528,13 @@ impl ConnectionActor {
                 self.drain_ready_streams(send_now, 32).await;
                 self.sync_reliability_metrics();
                 self.maybe_notify_flush_waiters();
+            }
+            if self.retx_queue.is_empty()
+                && self.ready_send_streams.is_empty()
+                && self.reliability.inflight_bytes() > 0
+                && self.can_send_more()
+            {
+                self.reliability.mark_app_limited();
             }
             let now = Instant::now();
             self.maybe_sync_budget_activity();

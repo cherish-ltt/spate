@@ -260,7 +260,8 @@ impl ConnectionActor {
         if refresh_activity {
             self.last_activity = now;
         }
-        self.pacer.on_sent(now, wire_len, self.reliability.srtt(), self.reliability.cwnd_bytes());
+        let pacing = self.pacing_params();
+        self.pacer.on_sent(now, wire_len, pacing);
         self.metrics.pkts_sent.fetch_add(1, Ordering::Relaxed);
         self.metrics.bytes_sent.fetch_add(wire_len as u64, Ordering::Relaxed);
     }

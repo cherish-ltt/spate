@@ -123,8 +123,8 @@ impl ConnectionActor {
         let mut queued = std::mem::take(&mut self.tx_batch);
         queued.clear();
         let mut inflight_add = 0usize;
-        let cwnd = self.reliability.cwnd_bytes();
-        let srtt = self.reliability.srtt();
+        let pacing = self.pacing_params();
+        let cwnd = pacing.cwnd_bytes;
         let max_frames_bytes =
             (19 + self.pmtu.chunk_size).min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN);
 
@@ -133,7 +133,7 @@ impl ConnectionActor {
             if cur_inflight > 0 && cur_inflight >= cwnd {
                 break;
             }
-            if cur_inflight > 0 && !self.pacer.ready(now, srtt, cwnd) {
+            if cur_inflight > 0 && !self.pacer.ready(now, pacing) {
                 break;
             }
             let Some(stream_id) = self.ready_send_streams.pop_front() else { break };
@@ -163,7 +163,7 @@ impl ConnectionActor {
             );
             let wire_len = 35 + data.len();
             inflight_add += wire_len;
-            self.pacer.on_sent(now, wire_len, srtt, cwnd);
+            self.pacer.on_sent(now, wire_len, pacing);
             queued.push(PendingTx { pn, stream_id: sid, offset, data, header, is_fin });
         }
 
@@ -428,14 +428,13 @@ impl ConnectionActor {
             return;
         }
         let base = self.pmtu.chunk_size.max(1);
-        let srtt = self.reliability.srtt();
-        let cwnd = self.reliability.cwnd_bytes();
+        let pacing = self.pacing_params();
         let limit = budget.min(UDP_TX_BATCH_MAX);
         let mut batch_pkts: Vec<Packet> = Vec::new();
         let mut sent = 0usize;
 
         while sent < limit && self.fatal_transport_error.is_none() {
-            if !bypass_pacer && !self.pacer.ready(now, srtt, cwnd) {
+            if !bypass_pacer && !self.pacer.ready(now, pacing) {
                 break;
             }
             let Some(mut pkt) = self.retx_queue.pop_front() else {
@@ -463,7 +462,7 @@ impl ConnectionActor {
                         [Frame::Stream { data, .. }] => 35 + data.len(),
                         _ => 0,
                     };
-                    self.pacer.on_sent(now, wire_len, srtt, cwnd);
+                    self.pacer.on_sent(now, wire_len, pacing);
                     batch_pkts.push(pkt);
                     if batch_pkts.len() == UDP_TX_BATCH_MAX {
                         self.flush_retx_batch(&mut batch_pkts, now).await;

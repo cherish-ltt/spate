@@ -259,6 +259,7 @@ pub(crate) struct ConnectionIngress {
     pub(crate) cur_socket_idx: u8,
     pub(crate) pkt_rx: mpsc::Receiver<PktBatch>,
     pub(crate) recv_error: Arc<OnceLock<io::ErrorKind>>,
+    pub(crate) recv_error_notify: Arc<Notify>,
     pub(crate) batch_pool: BatchPool,
 }
 

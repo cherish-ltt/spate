@@ -209,6 +209,10 @@ impl ConnectionActor {
             self.metrics.pkts_sent.fetch_add(pkts_sent, Ordering::Relaxed);
             self.metrics.bytes_sent.fetch_add(bytes_sent, Ordering::Relaxed);
         }
+        if self.fatal_transport_error.is_some() {
+            queued.clear();
+            return;
+        }
         for p in queued.drain(..) {
             let wire_len = 35 + p.data.len();
             let mut frames = self.reliability.frame_vec();
@@ -430,7 +434,7 @@ impl ConnectionActor {
         let mut batch_pkts: Vec<Packet> = Vec::new();
         let mut sent = 0usize;
 
-        while sent < limit {
+        while sent < limit && self.fatal_transport_error.is_none() {
             if !bypass_pacer && !self.pacer.ready(now, srtt, cwnd) {
                 break;
             }
@@ -469,6 +473,10 @@ impl ConnectionActor {
                 }
             } else {
                 self.flush_retx_batch(&mut batch_pkts, now).await;
+                if self.fatal_transport_error.is_some() {
+                    self.reliability.recycle_frame_vec(pkt.frames);
+                    break;
+                }
                 self.send_retransmission(pkt, now).await;
             }
         }

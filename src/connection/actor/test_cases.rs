@@ -50,6 +50,7 @@ async fn make_actor(config: EndpointConfig) -> ActorHarness {
         socket,
         pkt_rx,
         recv_error: Arc::default(),
+        recv_error_notify: Arc::new(tokio::sync::Notify::new()),
         batch_pool: new_batch_pool(),
     };
     let (actor, peer_addr_rx, cmd_tx, accept_rx, _) =

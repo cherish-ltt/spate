@@ -345,6 +345,7 @@ async fn actor_run_loop_pto_ack_timer_and_pending_drain() {
             cur_socket_idx: 0,
             pkt_rx,
             recv_error: Arc::default(),
+            recv_error_notify: Arc::new(tokio::sync::Notify::new()),
             batch_pool: new_batch_pool(),
         },
         config.clone(),

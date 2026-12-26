@@ -9,7 +9,7 @@ use bytes::{Bytes, BytesMut};
 use rustc_hash::FxHashMap;
 use socket2::SockAddr;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time;
 
 use self::send::PendingTx;
@@ -168,6 +168,8 @@ struct ConnectionActor {
     peer_addr_tx: watch::Sender<SocketAddr>,
     pkt_rx: mpsc::Receiver<PktBatch>,
     recv_error: Arc<OnceLock<io::ErrorKind>>,
+    recv_error_notify: Arc<Notify>,
+    fatal_transport_error: Option<io::ErrorKind>,
     batch_pool: BatchPool,
     cmd_rx: mpsc::Receiver<ConnCmd>,
     write_tx: mpsc::Sender<StreamWriteCmd>,
@@ -249,6 +251,7 @@ impl ConnectionActor {
             cur_socket_idx,
             pkt_rx,
             recv_error,
+            recv_error_notify,
             batch_pool,
         } = ingress;
         let (peer_addr_tx, peer_addr_rx) = watch::channel(peer_addr);
@@ -282,6 +285,8 @@ impl ConnectionActor {
             peer_addr_tx,
             pkt_rx,
             recv_error,
+            recv_error_notify,
+            fatal_transport_error: None,
             batch_pool,
             cmd_rx,
             write_tx,
@@ -484,6 +489,14 @@ impl ConnectionActor {
         let conn_flow = self.conn_flow.clone();
 
         loop {
+            if let Some(kind) = self.fatal_transport_error {
+                if !self.own_socket {
+                    // Wait for run_demux to drop routes and zero active_connections first.
+                    while self.pkt_rx.recv().await.is_some() {}
+                }
+                self.terminate_actor(CloseInfo::TransportError { kind });
+                return;
+            }
             while let Ok(batch) = self.pkt_rx.try_recv() {
                 if self.handle_pkt_batch(batch, &mut ack_timer_armed).await {
                     return;

@@ -48,6 +48,27 @@ pub(super) fn stream_wire_header(
 }
 
 impl ConnectionActor {
+    #[inline]
+    fn record_transport_send_error(&mut self, err: &io::Error) {
+        // On Linux, sending on a connected UDP socket consumes the kernel's queued ICMP
+        // `ECONNREFUSED` (`SO_ERROR`), which would otherwise prevent `run_demux`'s `recv`
+        // from observing the fatal error. Propagate it only after the peer has previously
+        // communicated (`pkts_recv > 0`) or during active transport recovery, so initial
+        // pre-handshake writes (e.g., to an unreachable port before any peer response)
+        // preserve existing non-fatal behavior until `run_demux` or caller timeout handles it.
+        if self.is_connected
+            && matches!(err.kind(), io::ErrorKind::ConnectionRefused)
+            && self.metrics.pkts_recv.load(Ordering::Relaxed) > 0
+        {
+            let kind = err.kind();
+            self.fatal_transport_error = Some(kind);
+            if !self.own_socket {
+                let _ = self.recv_error.set(kind);
+                self.recv_error_notify.notify_one();
+            }
+        }
+    }
+
     pub(super) async fn emit_control_batch(&mut self, frames: Vec<Frame>, now: Instant) {
         let pn = self.reliability.alloc_pn();
         if self.filter_allows_pkt(pn, &frames, &[]) {
@@ -63,7 +84,7 @@ impl ConnectionActor {
         self.reliability.on_packet_sent(pn, now, frames);
     }
 
-    pub(super) async fn send_batch_wire(&self, items: &[BatchSendItem<'_>]) -> (u64, u64) {
+    pub(super) async fn send_batch_wire(&mut self, items: &[BatchSendItem<'_>]) -> (u64, u64) {
         let mut idx = 0usize;
         let total = items.len();
         let (mut pkts_sent, mut bytes_sent) = (0u64, 0u64);
@@ -88,7 +109,10 @@ impl ConnectionActor {
                         break;
                     }
                 },
-                Err(_) => break,
+                Err(e) => {
+                    self.record_transport_send_error(&e);
+                    break;
+                },
             }
         }
         (pkts_sent, bytes_sent)
@@ -200,10 +224,10 @@ impl ConnectionActor {
                         self.pmtu.record_probe_sent(pn, target, now);
                     },
                     Err(ref e2) if is_emsgsize(e2) => self.pmtu.on_emsgsize(),
-                    Err(_) => {},
+                    Err(e2) => self.record_transport_send_error(&e2),
                 }
             },
-            Err(_) => {},
+            Err(e) => self.record_transport_send_error(&e),
         }
     }
 
@@ -272,15 +296,16 @@ impl ConnectionActor {
             let sr = SockRef::from(socket);
             if is_conn { sr.send_vectored(iov) } else { sr.send_to_vectored(iov, peer_sa) }
         };
-        let ok = match socket.try_io(Interest::WRITABLE, send_op) {
-            Ok(_) => true,
+        let send_res = match socket.try_io(Interest::WRITABLE, send_op) {
+            Ok(_) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                socket.async_io(Interest::WRITABLE, send_op).await.is_ok()
+                socket.async_io(Interest::WRITABLE, send_op).await.map(|_| ())
             },
-            Err(_) => false,
+            Err(e) => Err(e),
         };
-        if ok {
-            self.record_wire_sent(wire_len, now, refresh_activity);
+        match send_res {
+            Ok(()) => self.record_wire_sent(wire_len, now, refresh_activity),
+            Err(e) => self.record_transport_send_error(&e),
         }
     }
 
@@ -295,19 +320,20 @@ impl ConnectionActor {
         } else {
             self.socket.try_send_to(wire, self.peer_addr)
         };
-        let ok = match res {
-            Ok(_) => true,
+        let send_res = match res {
+            Ok(_) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if self.is_connected {
-                    self.socket.send(wire).await.is_ok()
+                    self.socket.send(wire).await.map(|_| ())
                 } else {
-                    self.socket.send_to(wire, self.peer_addr).await.is_ok()
+                    self.socket.send_to(wire, self.peer_addr).await.map(|_| ())
                 }
             },
-            Err(_) => false,
+            Err(e) => Err(e),
         };
-        if ok {
-            self.record_wire_sent(wire.len(), now, refresh_activity);
+        match send_res {
+            Ok(()) => self.record_wire_sent(wire.len(), now, refresh_activity),
+            Err(e) => self.record_transport_send_error(&e),
         }
     }
 }

@@ -9,7 +9,7 @@ use bytes::{Bytes, BytesMut};
 use rustc_hash::FxHashMap;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::budget::{BudgetPool, RECV_CONN_FLOOR, SEND_CONN_FLOOR, broken_pipe, pool_split};
@@ -563,6 +563,7 @@ struct DemuxRouter {
     config: EndpointConfig,
     routes: FxHashMap<u64, mpsc::Sender<PktBatch>>,
     recv_error: Arc<OnceLock<io::ErrorKind>>,
+    recv_error_notify: Arc<Notify>,
     pending: Option<(u64, mpsc::Sender<PktBatch>, PktBatch)>,
     batch_pool: BatchPool,
     metrics: Arc<EndpointMetrics>,
@@ -585,6 +586,7 @@ impl DemuxRouter {
             config,
             routes: FxHashMap::default(),
             recv_error: Arc::default(),
+            recv_error_notify: Arc::new(Notify::new()),
             pending: None,
             batch_pool: new_batch_pool(),
             metrics,
@@ -644,6 +646,7 @@ impl DemuxRouter {
             cur_socket_idx: socket_idx as u8,
             pkt_rx,
             recv_error: self.recv_error.clone(),
+            recv_error_notify: self.recv_error_notify.clone(),
             batch_pool: self.batch_pool.clone(),
         };
         let conn = spawn_connection(
@@ -825,9 +828,13 @@ async fn run_demux(
     metrics: Arc<EndpointMetrics>,
 ) {
     let [s0, s1] = router.listen_pair();
+    let recv_error_notify = router.recv_error_notify.clone();
     let (mut rx0, mut rx1) = (RxSlab::new(), RxSlab::new());
 
     let outcome = loop {
+        if let Some(&kind) = router.recv_error.get() {
+            break Err(kind);
+        }
         let [c0, c1] = router.connected_peers;
         tokio::select! {
             res0 = recv_slot(s0.as_ref(), &mut rx0.slab, c0), if s0.is_some() => {
@@ -842,6 +849,11 @@ async fn run_demux(
                     router.drain_slot(1, sock, &mut rx1, src);
                 }
             }
+            () = recv_error_notify.notified() => {
+                if let Some(&kind) = router.recv_error.get() {
+                    break Err(kind);
+                }
+            }
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
                 None => break Ok(None),
                 Some(DemuxCmd::Shutdown { reply }) => break Ok(Some(reply)),
@@ -853,12 +865,13 @@ async fn run_demux(
             }
         }
     };
-    // 先记录致命接收错误，再释放所有路由；正常 close/drop 不写入错误。
+    // 先记录致命接收错误并清零活跃连接数，再释放所有路由；这样任一连接观测到 pkt_rx 关闭时，
+    // active_connections 已为 0 且 recv_error 已就绪。正常 close/drop 不写入错误。
     if let Err(kind) = outcome {
         let _ = router.recv_error.set(kind);
     }
+    metrics.active_connections.store(0, Ordering::Release);
     drop((s0, s1, router));
-    metrics.active_connections.store(0, Ordering::Relaxed);
     if let Ok(Some(reply)) = outcome {
         let _ = reply.send(());
     }

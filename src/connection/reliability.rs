@@ -13,6 +13,19 @@ pub(super) const MAX_ACK_RANGES: usize = 128;
 const RECV_WINDOW_WORDS: usize = 16;
 const RECV_WINDOW_BITS: usize = RECV_WINDOW_WORDS * 64; // 1024 PNs
 const MAX_RETX_ALIASES: usize = 4096;
+const DEFAULT_PKT_THRESH: u64 = 3;
+const MAX_PKT_THRESH: u64 = 12;
+const INITIAL_REO_WND_NUM: u32 = 1; // srtt * 1 / 8
+const MAX_REO_WND_NUM: u32 = 4; // srtt * 4 / 8 = srtt / 2
+const MAX_PTO_PROBES: usize = 2;
+
+#[derive(Clone, Copy, Debug)]
+struct RetxAlias {
+    gid: u64,
+    sent_at: Instant,
+    wire_bytes: usize,
+    from_loss: bool,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum PtoMode {
@@ -223,7 +236,11 @@ pub struct ReliabilityState {
     cwnd_bytes: usize,
     min_cwnd_bytes: usize,
     max_cwnd_bytes: usize,
+    prior_cwnd_bytes: Option<usize>,
     fast_loss_threshold: Option<u64>,
+    pkt_thresh: u64,
+    reo_wnd_num: u32,
+    spurious_losses: u64,
     srtt: Option<Duration>,
     latest_rtt: Option<Duration>,
     min_rtt: Option<Duration>,
@@ -232,7 +249,9 @@ pub struct ReliabilityState {
     pub(super) tlp_probe_done: bool,
     pub(super) loss_ewma: u32,
     pub(super) dup_group: FxHashMap<u64, u64>,
-    retx_aliases: FxHashMap<u64, (u64, Instant, usize)>,
+    group_members: FxHashMap<u64, Vec<u64>>,
+    retx_aliases: BTreeMap<u64, RetxAlias>,
+    group_aliases: FxHashMap<u64, Vec<u64>>,
     pub(super) acked_stream_data: Vec<(u64, u64, u64)>,
     frame_pool: Vec<Vec<Frame>>,
     scan_scratch: Vec<u64>,
@@ -253,12 +272,15 @@ impl ReliabilityState {
     ) -> Self {
         let max_cwnd_bytes = max_cwnd_bytes.max(1);
         let min_cwnd_bytes = min_cwnd_bytes.clamp(1, max_cwnd_bytes);
+        let pkt_thresh = fast_loss_threshold.unwrap_or(DEFAULT_PKT_THRESH).clamp(1, MAX_PKT_THRESH);
         Self {
             next_pn: 1,
             cwnd_bytes: initial_cwnd_bytes.clamp(min_cwnd_bytes, max_cwnd_bytes),
             min_cwnd_bytes,
             max_cwnd_bytes,
             fast_loss_threshold,
+            pkt_thresh,
+            reo_wnd_num: INITIAL_REO_WND_NUM,
             ..Self::default()
         }
     }
@@ -324,6 +346,26 @@ impl ReliabilityState {
         let entry = self.inflight_packets.remove(&pn)?;
         self.inflight_bytes = self.inflight_bytes.saturating_sub(entry.1);
         Some(entry)
+    }
+
+    /// Reassigns an in-flight retransmission's PN to the newest monotonic PN right before
+    /// wire transmission (keeping its duplicate group and `sent_at` accurate). If `old_pn` is
+    /// already the newest PN, only refreshes `sent_at`.
+    pub(crate) fn reassign_inflight_pn(&mut self, old_pn: u64, now: Instant) -> u64 {
+        if old_pn + 1 == self.next_pn {
+            if let Some((sent_at, _, _)) = self.inflight_packets.get_mut(&old_pn) {
+                *sent_at = now;
+            }
+            return old_pn;
+        }
+        let Some((_, wire_bytes, frames)) = self.remove_inflight(old_pn) else {
+            return old_pn;
+        };
+        let gid = self.unlink_dup_member(old_pn).unwrap_or(old_pn);
+        let new_pn = self.alloc_pn();
+        self.insert_inflight(new_pn, now, wire_bytes, frames);
+        self.link_dup_member(new_pn, gid);
+        new_pn
     }
 
     /// Records a sent packet into `inflight_packets` if and only if it carries at least one
@@ -484,41 +526,117 @@ impl ReliabilityState {
         acked_pns: &[u64],
         now: Instant,
     ) -> Vec<Packet> {
-        let Frame::Ack { largest_acked, ack_delay_us, first_range, ranges, bitmap, truncated } =
+        if let Frame::Ack { largest_acked, ack_delay_us, first_range, ranges, bitmap, truncated } =
             Frame::ack_from_pns(largest_acked, 0, acked_pns)
-        else {
-            unreachable!()
-        };
-        let ack = AckInput {
-            largest_acked,
-            ack_delay_us,
-            first_range,
-            ranges: &ranges,
-            bitmap,
-            truncated,
-        };
-        self.retire_ack_ranges(&ack, now, false, None);
+        {
+            let ack = AckInput {
+                largest_acked,
+                ack_delay_us,
+                first_range,
+                ranges: &ranges,
+                bitmap,
+                truncated,
+            };
+            self.retire_ack_ranges(&ack, now, false, None);
+        }
         self.collect_fast_retransmissions(cid, now, false)
     }
 
     #[inline]
-    fn retire_acked_pn(&mut self, pn: u64) -> Option<(Instant, usize)> {
-        let (sent_at, wire_bytes, retired_frames) = if let Some((sent_at, wire_bytes, mut frames)) =
-            self.remove_inflight(pn)
+    fn link_dup_member(&mut self, pn: u64, gid: u64) {
+        if let Some(prev_gid) = self.dup_group.insert(pn, gid)
+            && prev_gid != gid
         {
-            if !self.dup_group.is_empty()
-                && let Some(gid) = self.dup_group.remove(&pn)
-            {
-                self.remove_dup_group(gid, &mut frames, false);
+            self.unlink_group_member_only(prev_gid, pn);
+        }
+        let members = self.group_members.entry(gid).or_default();
+        if !members.contains(&pn) {
+            members.push(pn);
+        }
+    }
+
+    #[inline]
+    fn unlink_group_member_only(&mut self, gid: u64, pn: u64) {
+        if let Some(members) = self.group_members.get_mut(&gid) {
+            if let Some(pos) = members.iter().position(|&x| x == pn) {
+                members.swap_remove(pos);
             }
-            (sent_at, wire_bytes, frames)
-        } else if let Some((gid, orig_sent_at, orig_wire_bytes)) = self.retx_aliases.remove(&pn) {
-            let mut frames = self.frame_vec();
-            self.remove_dup_group(gid, &mut frames, true);
-            (orig_sent_at, orig_wire_bytes, frames)
-        } else {
-            return None;
-        };
+            if members.is_empty() {
+                self.group_members.remove(&gid);
+            }
+        }
+    }
+
+    #[inline]
+    fn unlink_dup_member(&mut self, pn: u64) -> Option<u64> {
+        let gid = self.dup_group.remove(&pn)?;
+        self.unlink_group_member_only(gid, pn);
+        Some(gid)
+    }
+
+    #[inline]
+    fn unlink_group_alias_only(&mut self, gid: u64, alias_pn: u64) {
+        if let Some(aliases) = self.group_aliases.get_mut(&gid) {
+            if let Some(pos) = aliases.iter().position(|&x| x == alias_pn) {
+                aliases.swap_remove(pos);
+            }
+            if aliases.is_empty() {
+                self.group_aliases.remove(&gid);
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_retx_alias(&mut self, old_pn: u64, alias: RetxAlias) {
+        while self.retx_aliases.len() >= MAX_RETX_ALIASES {
+            let Some((evicted_pn, evicted)) = self.retx_aliases.pop_first() else {
+                break;
+            };
+            self.unlink_group_alias_only(evicted.gid, evicted_pn);
+        }
+        if let Some(prev) = self.retx_aliases.insert(old_pn, alias)
+            && prev.gid != alias.gid
+        {
+            self.unlink_group_alias_only(prev.gid, old_pn);
+        }
+        let aliases = self.group_aliases.entry(alias.gid).or_default();
+        if !aliases.contains(&old_pn) {
+            aliases.push(old_pn);
+        }
+    }
+
+    #[inline]
+    fn on_spurious_loss(&mut self) {
+        self.spurious_losses = self.spurious_losses.saturating_add(1);
+        if let Some(prior_cwnd) = self.prior_cwnd_bytes.take() {
+            self.cwnd_bytes = self.cwnd_bytes.max(prior_cwnd).min(self.max_cwnd_bytes);
+        }
+        if self.fast_loss_threshold.is_some() {
+            self.pkt_thresh = self.pkt_thresh.saturating_add(1).min(MAX_PKT_THRESH);
+        }
+        self.reo_wnd_num = self.reo_wnd_num.saturating_add(1).min(MAX_REO_WND_NUM);
+        // Decay loss_ewma to counteract the false loss penalty.
+        self.loss_ewma = (self.loss_ewma * 31) >> 5;
+    }
+
+    #[inline]
+    fn retire_acked_pn(&mut self, pn: u64, adaptive: bool) -> Option<(Instant, usize)> {
+        let (sent_at, wire_bytes, retired_frames) =
+            if let Some((sent_at, wire_bytes, mut frames)) = self.remove_inflight(pn) {
+                if let Some(gid) = self.unlink_dup_member(pn) {
+                    self.remove_dup_group(gid, &mut frames, false);
+                }
+                (sent_at, wire_bytes, frames)
+            } else {
+                let alias = self.retx_aliases.remove(&pn)?;
+                self.unlink_group_alias_only(alias.gid, pn);
+                if adaptive && alias.from_loss {
+                    self.on_spurious_loss();
+                }
+                let mut frames = self.frame_vec();
+                self.remove_dup_group(alias.gid, &mut frames, true);
+                (alias.sent_at, alias.wire_bytes, frames)
+            };
         for frame in &retired_frames {
             if let Frame::Stream { stream_id, offset, data } = frame
                 && !data.is_empty()
@@ -530,31 +648,30 @@ impl ReliabilityState {
         Some((sent_at, wire_bytes))
     }
 
-    /// Retires all siblings in duplicate group `gid`.
+    /// Retires all siblings and aliases in duplicate group `gid` in O(k) via reverse indices.
     fn remove_dup_group(
         &mut self,
         gid: u64,
         retired_frames: &mut Vec<Frame>,
         collect_frames: bool,
     ) {
-        let mut siblings = std::mem::take(&mut self.group_scratch);
-        siblings.clear();
-        siblings.extend(self.dup_group.iter().filter(|&(_, &g)| g == gid).map(|(&pn, _)| pn));
         let mut collected = !collect_frames;
-        for sib in siblings.drain(..) {
-            self.dup_group.remove(&sib);
-            if let Some((_, _, mut frames)) = self.remove_inflight(sib) {
-                if !collected {
-                    retired_frames.append(&mut frames);
-                    collected = true;
+        if let Some(members) = self.group_members.remove(&gid) {
+            for sib in members {
+                self.dup_group.remove(&sib);
+                if let Some((_, _, mut frames)) = self.remove_inflight(sib) {
+                    if !collected {
+                        retired_frames.append(&mut frames);
+                        collected = true;
+                    }
+                    self.recycle_frame_vec(frames);
                 }
-                self.recycle_frame_vec(frames);
             }
         }
-        siblings.clear();
-        self.group_scratch = siblings;
-        if !self.retx_aliases.is_empty() {
-            self.retx_aliases.retain(|_, (g, _, _)| *g != gid);
+        if let Some(aliases) = self.group_aliases.remove(&gid) {
+            for alias_pn in aliases {
+                self.retx_aliases.remove(&alias_pn);
+            }
         }
     }
 
@@ -562,7 +679,7 @@ impl ReliabilityState {
     fn retire_pn_range(
         &mut self,
         range: std::ops::RangeInclusive<u64>,
-        largest_acked: u64,
+        (largest_acked, adaptive): (u64, bool),
         largest_sent_at: &mut Option<Instant>,
         stats: &mut (usize, usize),
     ) {
@@ -571,20 +688,10 @@ impl ReliabilityState {
         scratch.clear();
         scratch.extend(self.inflight_packets.range(low..=high).map(|(&pn, _)| pn));
         if !self.retx_aliases.is_empty() {
-            if high.saturating_sub(low) <= 16 {
-                for pn in low..=high {
-                    if self.retx_aliases.contains_key(&pn) {
-                        scratch.push(pn);
-                    }
-                }
-            } else {
-                scratch.extend(
-                    self.retx_aliases.keys().copied().filter(|&pn| pn >= low && pn <= high),
-                );
-            }
+            scratch.extend(self.retx_aliases.range(low..=high).map(|(&pn, _)| pn));
         }
         for pn in scratch.drain(..) {
-            if let Some((sent_at, bytes)) = self.retire_acked_pn(pn) {
+            if let Some((sent_at, bytes)) = self.retire_acked_pn(pn, adaptive) {
                 stats.0 += 1;
                 stats.1 = stats.1.saturating_add(bytes);
                 if pn == largest_acked && largest_sent_at.is_none() {
@@ -616,7 +723,12 @@ impl ReliabilityState {
         if probe_pn.is_some_and(|p| p >= low && p <= largest_acked) {
             probe_acked = true;
         }
-        self.retire_pn_range(low..=largest_acked, largest_acked, &mut largest_sent_at, &mut stats);
+        self.retire_pn_range(
+            low..=largest_acked,
+            (largest_acked, adaptive),
+            &mut largest_sent_at,
+            &mut stats,
+        );
 
         for r in ack.ranges {
             let Some(high) = low.checked_sub(r.gap.saturating_add(2)) else {
@@ -626,7 +738,12 @@ impl ReliabilityState {
             if probe_pn.is_some_and(|p| p >= low && p <= high) {
                 probe_acked = true;
             }
-            self.retire_pn_range(low..=high, largest_acked, &mut largest_sent_at, &mut stats);
+            self.retire_pn_range(
+                low..=high,
+                (largest_acked, adaptive),
+                &mut largest_sent_at,
+                &mut stats,
+            );
         }
 
         let mut lowest_covered = low;
@@ -641,7 +758,7 @@ impl ReliabilityState {
                     if probe_pn == Some(pn) {
                         probe_acked = true;
                     }
-                    if let Some((sent_at, bytes)) = self.retire_acked_pn(pn) {
+                    if let Some((sent_at, bytes)) = self.retire_acked_pn(pn, adaptive) {
                         stats.0 += 1;
                         stats.1 = stats.1.saturating_add(bytes);
                         if pn == largest_acked && largest_sent_at.is_none() {
@@ -662,6 +779,8 @@ impl ReliabilityState {
             self.update_rtt(raw_rtt, Duration::from_micros(ack.ack_delay_us));
         }
 
+        // When non-congested (random WAN loss, RTT near min_rtt): keep growth proportional
+        // to acked_bytes so 10-20% random loss does not pin cwnd below BDP.
         let (newly_acked, acked_bytes) = stats;
         let cwnd_utilized =
             !adaptive || self.cwnd_bytes <= 256 * 1024 || inflight_before >= self.cwnd_bytes / 2;
@@ -674,7 +793,7 @@ impl ReliabilityState {
                     if self.cwnd_bytes < AUTO_TUNE_BASE_BYTES {
                         acked_bytes.saturating_mul(2)
                     } else {
-                        (acked_bytes / 4).max(1)
+                        (acked_bytes / 2).max(1)
                     }
                 } else {
                     acked_bytes
@@ -685,22 +804,39 @@ impl ReliabilityState {
         (newly_acked, probe_acked)
     }
 
+    #[inline]
+    pub(crate) fn loss_delay(&self) -> Option<Duration> {
+        let srtt = self.srtt?;
+        let max_rtt = srtt.max(self.latest_rtt.unwrap_or(srtt));
+        let reo_wnd = srtt.saturating_mul(self.reo_wnd_num) / 8;
+        Some((max_rtt + reo_wnd).max(Duration::from_millis(1)))
+    }
+
+    /// Returns the earliest RACK time-based loss deadline for in-flight packets with
+    /// `pn < largest_acked_pn` (RFC 9002 §6.2.1).
+    pub(crate) fn next_loss_time(&self) -> Option<Instant> {
+        let delay = self.loss_delay()?;
+        if self.largest_acked_pn == 0 {
+            return None;
+        }
+        self.inflight_packets
+            .range(..self.largest_acked_pn)
+            .next()
+            .map(|(_, (sent_at, _, _))| *sent_at + delay)
+    }
+
     pub(super) fn collect_fast_retransmissions(
         &mut self,
         cid: u64,
         now: Instant,
         adaptive: bool,
     ) -> Vec<Packet> {
-        let loss_delay = adaptive.then_some(self.srtt).flatten().map(|s| {
-            let m = s.max(self.latest_rtt.unwrap_or(s));
-            (m + m / 8).max(Duration::from_micros(250))
-        });
+        let loss_delay = if adaptive { self.loss_delay() } else { None };
         let floor = self.ack_coverage_floor;
+        let pkt_thresh = self.fast_loss_threshold.map(|_| self.pkt_thresh);
         let is_lost = |pn: u64, sent_at: Instant| {
             let pkt_lost = pn >= floor
-                && self
-                    .fast_loss_threshold
-                    .is_some_and(|t| pn.saturating_add(t) <= self.largest_acked_pn);
+                && pkt_thresh.is_some_and(|t| pn.saturating_add(t) <= self.largest_acked_pn);
             let time_lost = adaptive
                 && pn < self.largest_acked_pn
                 && loss_delay.is_some_and(|d| now.saturating_duration_since(sent_at) >= d);
@@ -708,6 +844,8 @@ impl ReliabilityState {
         };
         let mut lost_pns = std::mem::take(&mut self.scan_scratch);
         lost_pns.clear();
+        // `inflight_packets` is a BTreeMap keyed by PN, so `lost_pns` is naturally ordered
+        // oldest-first (earliest stream gap first) to minimize HoL blocking.
         lost_pns.extend(
             self.inflight_packets
                 .iter()
@@ -718,14 +856,7 @@ impl ReliabilityState {
             self.scan_scratch = lost_pns;
             return Vec::new();
         }
-        // Only send extra redundant copies on fast retransmission when loss is genuinely severe
-        // and the path is not congested; avoid wasting wire bandwidth at low/moderate loss.
-        let fast_extra = match (adaptive && !self.is_congested(), lost_pns.len(), self.loss_ewma) {
-            (true, 1..=8, 601..) => 2,
-            (true, 1..=16, 481..) => 1,
-            _ => 0,
-        };
-        let packets = self.retransmit_pns_inner(cid, &lost_pns, now, (adaptive, false, fast_extra));
+        let packets = self.retransmit_pns_inner(cid, &lost_pns, now, (adaptive, false));
         lost_pns.clear();
         self.scan_scratch = lost_pns;
         packets
@@ -747,17 +878,11 @@ impl ReliabilityState {
                 .saturating_mul(1u32 << self.pto_backoff.min(4))
                 .min(max_initial_pto);
         };
-        let base = srtt
-            + self.rttvar.saturating_mul(4).max(Duration::from_micros(200))
-            + ack_delay
-            + Duration::from_micros(200);
-        let shift = if !self.is_congested() && self.loss_ewma > 400 {
-            0
-        } else {
-            self.pto_backoff.min(if self.is_congested() { 6 } else { 1 })
-        };
+        // RFC 9002 §6.2.1: PTO = smoothed_rtt + max(4 * rttvar, kGranularity) + max_ack_delay
+        let base = srtt + self.rttvar.saturating_mul(4).max(Duration::from_millis(1)) + ack_delay;
+        let shift = self.pto_backoff.min(6);
         let min_pto = Duration::from_micros(300).min(configured_rto);
-        let max_pto = configured_rto.max(base).min(Duration::from_secs(10).max(configured_rto));
+        let max_pto = Duration::from_secs(10).max(configured_rto).max(base);
         base.saturating_mul(1u32 << shift).clamp(min_pto, max_pto)
     }
 
@@ -798,8 +923,9 @@ impl ReliabilityState {
         inflight_frames.extend(stream_frames.iter().cloned());
         let wire_bytes = frames_wire_len(&inflight_frames);
         self.insert_inflight(new_pn, now, wire_bytes, inflight_frames);
-        let gid = *self.dup_group.entry(tail_pn).or_insert(tail_pn);
-        self.dup_group.insert(new_pn, gid);
+        let gid = self.dup_group.get(&tail_pn).copied().unwrap_or(tail_pn);
+        self.link_dup_member(tail_pn, gid);
+        self.link_dup_member(new_pn, gid);
         vec![Packet { header: PacketHeader { cid, pn: new_pn }, frames: stream_frames }]
     }
 
@@ -833,25 +959,18 @@ impl ReliabilityState {
             self.scan_scratch = expired;
             return Vec::new();
         }
-        if matches!(mode, PtoMode::InitialProbe) {
-            expired.truncate(1);
+        match mode {
+            PtoMode::InitialProbe => expired.truncate(1),
+            // RFC 9002 §6.2.4: PTO emits at most 1-2 probe packets (oldest gaps first),
+            // never bulk-retransmitting the entire in-flight window.
+            PtoMode::Adaptive => expired.truncate(MAX_PTO_PROBES),
+            PtoMode::Rto => {},
         }
         let adaptive_pto = !matches!(mode, PtoMode::Rto);
-        let extra = if adaptive_pto {
-            let extra = match (self.is_congested() || expired.len() > 16, self.loss_ewma) {
-                (true, _) => 0,
-                (false, 551..) => 3,
-                (false, 351..) => 2,
-                (false, l) if self.pto_backoff >= 1 || l > 180 => 1,
-                _ => 0,
-            };
+        if adaptive_pto {
             self.pto_backoff = self.pto_backoff.saturating_add(1).min(6);
-            extra
-        } else {
-            0
-        };
-        let packets =
-            self.retransmit_pns_inner(cid, &expired, now, (adaptive_pto, adaptive_pto, extra));
+        }
+        let packets = self.retransmit_pns_inner(cid, &expired, now, (adaptive_pto, adaptive_pto));
         expired.clear();
         self.scan_scratch = expired;
         self.tlp_probe_done |= !packets.is_empty();
@@ -863,25 +982,34 @@ impl ReliabilityState {
         cid: u64,
         lost_pns: &[u64],
         now: Instant,
-        (adaptive, is_pto, extra): (bool, bool, usize),
+        (adaptive, is_pto): (bool, bool),
     ) -> Vec<Packet> {
         if lost_pns.is_empty() {
             return Vec::new();
         }
-        let mut packets = Vec::with_capacity(lost_pns.len() * (1 + extra));
+        let mut packets = Vec::with_capacity(lost_pns.len());
         let mut seen_groups = std::mem::take(&mut self.group_scratch);
         seen_groups.clear();
         let mut entered_recovery = false;
+        let mut unique_losses = 0usize;
         for &old_pn in lost_pns {
             let Some((old_sent_at, old_wire_bytes, mut frames)) = self.remove_inflight(old_pn)
             else {
                 continue;
             };
-            let existing_gid = self.dup_group.remove(&old_pn);
+            let existing_gid = self.unlink_dup_member(old_pn);
             let gid = existing_gid.unwrap_or(old_pn);
             let has_reliable = frames.iter().any(|f| f.is_ack_eliciting());
-            if has_reliable && self.retx_aliases.len() < MAX_RETX_ALIASES {
-                self.retx_aliases.insert(old_pn, (gid, old_sent_at, old_wire_bytes));
+            if has_reliable {
+                self.insert_retx_alias(
+                    old_pn,
+                    RetxAlias {
+                        gid,
+                        sent_at: old_sent_at,
+                        wire_bytes: old_wire_bytes,
+                        from_loss: !is_pto,
+                    },
+                );
             }
             if let Some(g) = existing_gid
                 && seen_groups.contains(&g)
@@ -896,33 +1024,29 @@ impl ReliabilityState {
                 self.recycle_frame_vec(frames);
                 continue;
             }
+            unique_losses += 1;
             let wire_bytes = frames_wire_len(&frames);
-            for copy in 0..=extra {
-                let new_pn = self.alloc_pn();
-                let mut packet_frames = self.frame_vec();
-                packet_frames.extend(frames.iter().cloned());
-                let inflight_frames = if copy == extra {
-                    std::mem::take(&mut frames)
-                } else {
-                    let mut inflight_frames = self.frame_vec();
-                    inflight_frames.extend(frames.iter().cloned());
-                    inflight_frames
-                };
-                self.insert_inflight(new_pn, now, wire_bytes, inflight_frames);
-                self.dup_group.insert(new_pn, gid);
-                packets.push(Packet {
-                    header: PacketHeader { cid, pn: new_pn },
-                    frames: packet_frames,
-                });
-            }
+            let new_pn = self.alloc_pn();
+            let mut packet_frames = self.frame_vec();
+            packet_frames.extend(frames.iter().cloned());
+            self.insert_inflight(new_pn, now, wire_bytes, frames);
+            self.link_dup_member(new_pn, gid);
+            packets
+                .push(Packet { header: PacketHeader { cid, pn: new_pn }, frames: packet_frames });
         }
         seen_groups.clear();
         self.group_scratch = seen_groups;
-        if adaptive && !packets.is_empty() {
-            (0..packets.len().min(16))
+        // Update loss_ewma strictly on real non-PTO loss events (unique lost packets, no dup inflation).
+        if adaptive && !is_pto && unique_losses > 0 {
+            (0..unique_losses.min(16))
                 .for_each(|_| self.loss_ewma = ((self.loss_ewma * 31) + 1024) >> 5);
         }
+        // Keep non-congested recovery mild; when loss is severe and RTT is flat (random WAN
+        // loss, not queue buildup), avoid repeatedly collapsing cwnd during 20% loss epochs.
         if entered_recovery && !(adaptive && is_pto) {
+            if adaptive {
+                self.prior_cwnd_bytes = Some(self.cwnd_bytes);
+            }
             self.cwnd_bytes = if adaptive && !self.is_congested() {
                 (self.cwnd_bytes * 15 / 16).max(self.min_cwnd_bytes)
             } else {

@@ -66,6 +66,9 @@ impl ConnectionActor {
         if saw_ack {
             self.finish_batch_acks(now).await;
         }
+        // Note: on_ack_eliciting_received_at tracks received PNs; when high loss creates
+        // frequent gaps, batching ACKs up to ack_batch_threshold (or on EOF) avoids ACK storms,
+        // while immediate ACK on OOO accelerates fast loss detection on WAN links.
         if !eof_streams.is_empty()
             || saw_ooo
             || self.conn_ooo_bytes > 0
@@ -180,7 +183,19 @@ impl ConnectionActor {
     pub(super) async fn finish_batch_acks(&mut self, now: Instant) {
         self.release_acked_send_budget();
         let pkts = self.reliability.collect_fast_retransmissions(self.cid, now, true);
-        self.send_retransmissions_batch(pkts, now).await;
+        if !pkts.is_empty() {
+            self.retx_queue.extend(pkts);
+            self.drain_retx_queue(now, 32, false).await;
+        }
+        // Immediately fill freed cwnd/budget slots in the same ACK batch rather than
+        // waiting for the next select loop iteration.
+        if self.retx_queue.is_empty()
+            && !self.ready_send_streams.is_empty()
+            && self.can_send_more()
+            && self.can_pace_send(now)
+        {
+            self.drain_ready_streams(now, 32).await;
+        }
     }
 
     pub(super) fn handle_incoming_datagram(

@@ -10,3 +10,9 @@
   - **混合 Range + 128-bit Bitmap 非破坏性 ACK 与显式 `ack_delay_us`**：升级 `Frame::Ack` 线协议为无符号规范 LEB128 编码的 `largest_acked + ack_delay_us + first_range + AckRange[] + 可选 128-bit Bitmap + truncated`；接收端维护零堆分配 1024-bit 滑动窗口 `RecvPnWindow` 实现跨批非破坏性重报，发送端对截断边界外包实施丢包误判保护。
   - **严格 RFC 9002 §5.3 RTT 采样去噪**：仅当 `largest_acked` 本身首次被确认时计算 `raw_rtt`，并扣除 `ack_delay`（下界为 `min_rtt`）更新 `srtt`/`rttvar`，严禁回退使用历史旧包。
   - **优化建连初始接收窗口通告**：在严格保留全局/单连接内存上限及弹性动态分配/回收机制的前提下，建连初期按弹性池配额通告健康初始接收窗口（低并发单连最高 `2 MiB`，小池/高并发严格受限），同步修订 `AGENTS.md` §11.8 广域网降重传优先原则。
+- **协议核心升级（Stage 3 止血第二刀，GITHUB-32）**：
+  - **修复 `pto_timeout` 退避钳制 Bug 与 RFC 9002 §6.2.4 探针规范**：修正高 RTT 下 `max_pto` 被 `base` 锁死导致 `pto_backoff` 失效的缺陷，按 `srtt + max(4*rttvar, 1ms) + ack_delay` 结合 `1 << pto_backoff.min(6)`（上限 `max(10s, configured_rto, base)`）真正指数退避；PTO 锚定最新已发在途包并仅发最早 1–2 个探针（不再整窗重发），配合标准 RACK `next_loss_time` 定时器。
+  - **切除多副本盲发与 `loss_ewma` 自激**：移除快速重传 `fast_extra`、PTO `extra` 与发送热路径 `tail_dup_copies` 盲目多副本复制；`loss_ewma` 仅按真实非 PTO 唯一丢包事件更新。
+  - **Spurious Loss 检测与自适应乱序容忍**：记录近期快速重传原 PN，收到迟到 ACK 判定为 Spurious Loss 时恢复当轮误降的 `cwnd`、衰减 `loss_ewma`，并动态上调 `pkt_thresh`（`3→12`）与 `reo_wnd`（`srtt/8 → srtt/2`）。
+  - **$O(k)$ 退役反向索引**：新增 `group_members` / `group_aliases` 反向索引并将 `retx_aliases` 改为有界 `BTreeMap`（淘汰最老 PN 时同步维护反向索引），彻底消除 `remove_dup_group` 的 $O(N)$ 双表全扫描瓶颈。
+  - **重传 Pacing 化与批量发包协同**：新增高优先级 `retx_queue`，重传包优先于新数据并经统一 `BytePacer` 平滑发送（PTO/TLP 保留 1–2 包有界豁免，实际发包时重分配单调 PN 防排队假判丢）；同时修复有待发 ACK 时旁路 `drain_ready_streams_batched` 的单包退化。

@@ -33,15 +33,15 @@ async fn full_channel_defers_only_fin_until_committed_data_is_drained() {
     assert!(!h.actor.streams[&1].recv_stopped);
     assert!(h.actor.pending_stop_sending.is_empty());
     assert_eq!(h.actor.conn_flow.conn_budget.used(), WRITE_CHANNEL_CAPACITY);
-    let (frame, _, _) = expect_stream_frame(h.actor.next_stream_frame(1, None));
+    let (frame, _) = expect_stream_frame(h.actor.next_stream_frame(1));
     let expected: Vec<_> = (0..WRITE_CHANNEL_CAPACITY as u8).collect();
     assert_eq!(frame, Frame::Stream { stream_id: 1, offset: 0, data: expected.into() });
-    let (fin, _, _) = expect_stream_frame(h.actor.next_stream_frame(1, None));
+    let (fin, _) = expect_stream_frame(h.actor.next_stream_frame(1));
     assert_eq!(
         fin,
         Frame::Stream { stream_id: 1, offset: WRITE_CHANNEL_CAPACITY as u64, data: Bytes::new() }
     );
-    assert!(matches!(h.actor.next_stream_frame(1, None), StreamSendOutcome::Empty));
+    assert!(matches!(h.actor.next_stream_frame(1), StreamSendOutcome::Empty));
     drop(recv);
     assert!(h.actor.process_stream_signals());
     assert!(h.actor.streams.is_empty());
@@ -64,7 +64,7 @@ async fn flush_observes_both_drops_when_other_writers_reserved_all_slots() {
     h.actor.handle_cmd(ConnCmd::Flush { reply }).await;
     assert!(matches!(result.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
     assert!(h.actor.streams[&1].recv_stopped);
-    let (fin, _, _) = expect_stream_frame(h.actor.next_stream_frame(1, None));
+    let (fin, _) = expect_stream_frame(h.actor.next_stream_frame(1));
     assert_eq!(fin, Frame::Stream { stream_id: 1, offset: 0, data: Bytes::new() });
     h.actor.retire_if_done(1);
     assert!(h.actor.streams.is_empty());

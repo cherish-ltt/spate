@@ -27,13 +27,14 @@ async fn actor_window_growth_does_not_advertise_before_peer_consumes() {
     let mut stream = h.accept_rx.try_recv().unwrap();
     h.actor.flush_control_frames(t0).await;
     let adv = recv_packet(&h.peer).await;
-    assert!(adv.frames.contains(&Frame::MaxStreamData { stream_id: 1, max_offset: 64 * 1024 }));
-    assert!(adv.frames.contains(&Frame::MaxData { max_offset: 64 * 1024 }));
+    // Healthy initial receive window is advertised immediately on the first packet.
+    assert!(adv.frames.contains(&Frame::MaxStreamData { stream_id: 1, max_offset: 128 * 1024 }));
+    assert!(adv.frames.contains(&Frame::MaxData { max_offset: 128 * 1024 }));
 
     h.actor.maybe_sync_budget_activity();
     assert_eq!(h.actor.recv_conn_window, 128 * 1024);
     assert_eq!(h.actor.pop_pending_control_frame(), None);
-    assert_eq!(h.actor.sent_max_data, 64 * 1024);
+    assert_eq!(h.actor.sent_max_data, 128 * 1024);
 
     let mut buf = vec![0u8; 16 * 1024];
     let rest = Packet {
@@ -214,8 +215,8 @@ async fn actor_send_flow_control_blocks_unblocks_and_probes() {
     });
     let mut sent = 0usize;
     loop {
-        match h.actor.next_stream_frame(1, None) {
-            StreamSendOutcome::Frame(Frame::Stream { data, .. }, _, false) => {
+        match h.actor.next_stream_frame(1) {
+            StreamSendOutcome::Frame(Frame::Stream { data, .. }, false) => {
                 sent += data.len();
             },
             StreamSendOutcome::Blocked => break,
@@ -249,7 +250,7 @@ async fn actor_send_flow_control_blocks_unblocks_and_probes() {
     assert!(h.actor.ready_send_streams.contains(&1));
     assert_eq!(h.actor.flow_probe_at, None);
     assert_eq!(h.actor.flow_probe_backoff, Duration::ZERO);
-    let (frame, _, is_fin) = expect_stream_frame(h.actor.next_stream_frame(1, None));
+    let (frame, is_fin) = expect_stream_frame(h.actor.next_stream_frame(1));
     assert!(!is_fin);
     assert!(matches!(frame, Frame::Stream { data, .. } if data.len() == 1));
 
@@ -265,25 +266,25 @@ async fn actor_send_flow_control_blocks_unblocks_and_probes() {
         data: Bytes::from(vec![b'y'; 100]),
     });
     loop {
-        match h.actor.next_stream_frame(1, None) {
-            StreamSendOutcome::Frame(_, _, false) => {},
+        match h.actor.next_stream_frame(1) {
+            StreamSendOutcome::Frame(_, false) => {},
             StreamSendOutcome::Blocked => break,
             other => panic!("unexpected outcome {other:?}"),
         }
     }
-    assert!(matches!(h.actor.next_stream_frame(2, None), StreamSendOutcome::Blocked));
+    assert!(matches!(h.actor.next_stream_frame(2), StreamSendOutcome::Blocked));
     assert!(h.actor.blocked_send_streams.contains(&1));
     assert!(h.actor.blocked_send_streams.contains(&2));
 
     h.actor.handle_max_data(INITIAL_PEER_STREAM_WINDOW + 200);
     assert!(h.actor.blocked_send_streams.contains(&1));
     assert!(!h.actor.blocked_send_streams.contains(&2));
-    let (frame, _, _) = expect_stream_frame(h.actor.next_stream_frame(2, None));
+    let (frame, _) = expect_stream_frame(h.actor.next_stream_frame(2));
     assert!(matches!(frame, Frame::Stream { data, .. } if data.len() == 100));
 
     h.actor.handle_max_stream_data(1, INITIAL_PEER_STREAM_WINDOW + 1);
     assert!(h.actor.blocked_send_streams.is_empty());
-    let (frame, _, _) = expect_stream_frame(h.actor.next_stream_frame(1, None));
+    let (frame, _) = expect_stream_frame(h.actor.next_stream_frame(1));
     assert!(matches!(frame, Frame::Stream { data, .. } if data.len() == 1));
 }
 
@@ -322,7 +323,7 @@ async fn actor_stop_sending_stops_writes_but_keeps_reads_and_releases_budget() {
     assert!(state.send_queue.is_empty());
     assert!(!state.fin_queued);
     assert!(state.fin_sent);
-    assert!(matches!(h.actor.next_stream_frame(1, None), StreamSendOutcome::Empty));
+    assert!(matches!(h.actor.next_stream_frame(1), StreamSendOutcome::Empty));
 
     assert_eq!(stream.write(b"x").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     assert_eq!(stream.flush().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);

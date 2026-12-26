@@ -43,6 +43,21 @@ fn sync_activity_side(
     }
 }
 
+pub(super) fn initial_recv_window(
+    snap: crate::budget::BudgetSnapshot,
+    max_conn_recv_bytes: Option<usize>,
+) -> usize {
+    let cap = max_conn_recv_bytes.unwrap_or(usize::MAX);
+    let share = conn_pool_share(
+        true,
+        (snap.recv_pool, snap.recv_active_conns.saturating_add(1), snap.single_conn_ratio),
+        RECV_CONN_FLOOR,
+        max_conn_recv_bytes,
+    );
+    let floor = RECV_CONN_FLOOR.min(cap);
+    (snap.recv_pool / 4).min(share).min(AUTO_TUNE_BASE_BYTES).max(floor).min(cap).max(1)
+}
+
 impl ConnectionActor {
     pub(super) fn sync_flow_metrics(&self) {
         self.metrics.send_buffered.store(self.send_buffered_bytes, Ordering::Relaxed);
@@ -524,6 +539,8 @@ impl ConnectionActor {
         }
         let recv_window = if self.recv_active {
             recv_share.min(self.recv_auto_tune.target()).max(1)
+        } else if self.conn_bytes_recvd == 0 {
+            initial_recv_window(self.budget_pool.snapshot(), self.config.max_conn_recv_bytes)
         } else {
             recv_share
         } as u64;

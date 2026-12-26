@@ -16,12 +16,8 @@ impl ConnectionActor {
         }
     }
 
-    fn next_stream_frame(
-        &mut self,
-        stream_id: u64,
-        probe_target: Option<usize>,
-    ) -> StreamSendOutcome {
-        self.next_stream_frame_capped(stream_id, probe_target, usize::MAX)
+    fn next_stream_frame(&mut self, stream_id: u64) -> StreamSendOutcome {
+        self.next_stream_frame_capped(stream_id, usize::MAX)
     }
 
     async fn emit_packet(&mut self, frames: Vec<Frame>, now: Instant) -> u64 {
@@ -61,9 +57,9 @@ async fn make_actor(config: EndpointConfig) -> ActorHarness {
     ActorHarness { actor, peer, pkt_tx, cmd_tx, accept_rx, peer_addr_rx }
 }
 
-fn expect_stream_frame(outcome: StreamSendOutcome) -> (Frame, Option<usize>, bool) {
+fn expect_stream_frame(outcome: StreamSendOutcome) -> (Frame, bool) {
     match outcome {
-        StreamSendOutcome::Frame(frame, armed, is_fin) => (frame, armed, is_fin),
+        StreamSendOutcome::Frame(frame, is_fin) => (frame, is_fin),
         StreamSendOutcome::Blocked | StreamSendOutcome::Empty => {
             panic!("expected stream frame")
         },

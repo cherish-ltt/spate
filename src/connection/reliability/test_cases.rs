@@ -3,12 +3,6 @@ use bytes::Bytes;
 use super::*;
 
 impl ReliabilityState {
-    pub(crate) fn take_ack_frame_with_redundancy(&mut self, max_pns: usize) -> Option<Frame> {
-        let mut scratch = [0u64; MAX_ACK_PNS_PER_FRAME];
-        let (largest_acked, count) = self.take_ack_pns_slice(max_pns, true, &mut scratch)?;
-        Some(Frame::Ack { largest_acked, acked_pns: scratch[..count].to_vec() })
-    }
-
     fn on_ack_inner(
         &mut self,
         cid: u64,
@@ -16,7 +10,20 @@ impl ReliabilityState {
         now: Instant,
         adaptive: bool,
     ) -> (Vec<Packet>, usize) {
-        let newly = self.retire_ack_frame(ack, now, adaptive);
+        let Frame::Ack { largest_acked, ack_delay_us, first_range, ranges, bitmap, truncated } =
+            Frame::ack_from_pns(ack.0, 0, ack.1)
+        else {
+            unreachable!()
+        };
+        let input = AckInput {
+            largest_acked,
+            ack_delay_us,
+            first_range,
+            ranges: &ranges,
+            bitmap,
+            truncated,
+        };
+        let (newly, _) = self.retire_ack_ranges(&input, now, adaptive, None);
         (self.collect_fast_retransmissions(cid, now, adaptive), newly)
     }
 
@@ -50,7 +57,7 @@ fn reliability_pn_monotonic_and_ack_not_tracked() {
     assert_eq!((pn1, pn2, pn3), (1, 2, 3));
 
     // ACK-only packet must not enter inflight_packets
-    rel.on_packet_sent(pn1, t0, vec![Frame::Ack { largest_acked: 0, acked_pns: vec![] }]);
+    rel.on_packet_sent(pn1, t0, vec![Frame::ack_from_pns(0, 0, &[])]);
     assert_eq!(rel.inflight_len(), 0);
 
     // Packet with Stream + Ack enters inflight_packets
@@ -58,7 +65,7 @@ fn reliability_pn_monotonic_and_ack_not_tracked() {
         pn2,
         t0,
         vec![
-            Frame::Ack { largest_acked: 1, acked_pns: vec![1] },
+            Frame::ack_from_pns(1, 0, &[1]),
             Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"payload") },
         ],
     );
@@ -76,7 +83,7 @@ fn reliability_rto_extracts_only_stream_frames_with_fresh_pn() {
         pn1,
         t0,
         vec![
-            Frame::Ack { largest_acked: 5, acked_pns: vec![5] },
+            Frame::ack_from_pns(5, 0, &[5]),
             Frame::Stream { stream_id: 7, offset: 12, data: Bytes::from_static(b"retransmit me") },
         ],
     );
@@ -136,20 +143,32 @@ fn reliability_fast_retransmit_and_epoch_cwnd_recovery() {
 }
 
 #[test]
-fn reliability_ack_generation_batches_and_caps() {
+fn reliability_ack_generation_non_destructive_and_hybrid_bitmap() {
     let mut rel = ReliabilityState::new(8, 2, 16, None);
+    let t0 = Instant::now();
     assert!(rel.take_ack_frame(10).is_none());
 
     for pn in [3, 1, 2, 5] {
-        rel.on_ack_eliciting_received(pn);
+        rel.on_ack_eliciting_received_at(pn, t0);
     }
     assert_eq!(rel.pending_ack_count(), 4);
 
-    let f1 = rel.take_ack_frame(2).unwrap();
-    assert_eq!(f1, Frame::Ack { largest_acked: 5, acked_pns: vec![3, 5] });
-    let f2 = rel.take_ack_frame(10).unwrap();
-    assert_eq!(f2, Frame::Ack { largest_acked: 5, acked_pns: vec![1, 2] });
+    let f1 = rel.take_ack_frame_at(10, t0 + Duration::from_micros(250)).unwrap();
     assert!(!rel.has_pending_acks());
+    assert!(f1.ack_contains(5));
+    assert!(!f1.ack_contains(4));
+    assert!(f1.ack_contains(3));
+    assert!(f1.ack_contains(2));
+    assert!(f1.ack_contains(1));
+    assert!(matches!(f1, Frame::Ack { largest_acked: 5, ack_delay_us: 250, .. }));
+
+    // Non-destructive cross-batch re-reporting: receiving pn=6 still reports 1..=3 and 5..=6.
+    rel.on_ack_eliciting_received_at(6, t0 + Duration::from_millis(1));
+    let f2 = rel.take_ack_frame_at(10, t0 + Duration::from_millis(2)).unwrap();
+    for expected in [1, 2, 3, 5, 6] {
+        assert!(f2.ack_contains(expected), "expected pn {expected} to remain acknowledged");
+    }
+    assert!(!f2.ack_contains(4));
 }
 
 #[test]
@@ -199,28 +218,26 @@ fn reliability_redundant_ack_pto_and_timeout_branches() {
         rel.pto_timeout(Duration::from_millis(300), Duration::ZERO),
         Duration::from_millis(300)
     );
-    assert_eq!(rel.take_ack_frame_with_redundancy(16), None);
+    assert_eq!(rel.take_ack_frame(16), None);
     assert_eq!(rel.take_ack_frame(0), None);
 
     for pn in 1..=6 {
         rel.on_ack_eliciting_received(pn);
     }
-    assert!(rel.take_ack_frame(2).is_some());
-    assert_eq!(
-        rel.take_ack_frame_with_redundancy(16),
-        Some(Frame::Ack { largest_acked: 6, acked_pns: vec![1, 2, 3, 4, 5, 6] })
-    );
-    assert_eq!(rel.take_ack_frame_with_redundancy(16), None);
+    let f = rel.take_ack_frame(16).unwrap();
+    for pn in 1..=6 {
+        assert!(f.ack_contains(pn));
+    }
+    assert_eq!(rel.take_ack_frame(16), None);
 
-    rel.on_ack_eliciting_received(10);
-    rel.on_ack_eliciting_received(135);
-    rel.on_ack_eliciting_received(150);
-    rel.on_ack_eliciting_received(300);
-    rel.on_ack_eliciting_received(120);
-    assert_eq!(
-        rel.take_ack_frame(16),
-        Some(Frame::Ack { largest_acked: 300, acked_pns: vec![10, 120, 135, 150, 300] })
-    );
+    for pn in [10, 135, 150, 300, 120] {
+        rel.on_ack_eliciting_received(pn);
+    }
+    let f2 = rel.take_ack_frame(16).unwrap();
+    for pn in [1, 2, 3, 4, 5, 6, 10, 120, 135, 150, 300] {
+        assert!(f2.ack_contains(pn), "expected pn {pn} in non-destructive snapshot");
+    }
+    assert!(!f2.ack_contains(200));
 
     rel.srtt = Some(Duration::from_millis(100));
     rel.min_rtt = Some(Duration::from_millis(10));
@@ -285,7 +302,7 @@ fn reliability_pto_duplicate_tail_and_adaptive_cwnd_paths() {
         t0,
         vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"x") }],
     );
-    rel.insert_inflight(999, t0, 27, vec![Frame::Ack { largest_acked: 0, acked_pns: vec![] }]);
+    rel.insert_inflight(999, t0, 27, vec![Frame::ack_from_pns(0, 0, &[])]);
     let retx = rel.collect_pto_retransmissions(2, t0 + pto, pto);
     assert_eq!(retx.len(), 1);
     assert_eq!(retx[0].header.pn, 2);
@@ -509,7 +526,7 @@ fn adaptive_cwnd_growth_guarded_when_app_limited_above_ramp() {
         t0,
         vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from(vec![b'a'; 10_000]) }],
     );
-    let _ = rel.retire_ack_frame((1, &[1]), t0 + Duration::from_millis(50), true);
+    let _ = rel.on_ack_inner(1, (1, &[1]), t0 + Duration::from_millis(50), true);
     assert_eq!(rel.cwnd_bytes(), 1024 * 1024);
 
     // When inflight >= cwnd/2, adaptive ACK grows cwnd past 2 MiB up to dynamic max_cwnd_bytes.
@@ -525,6 +542,118 @@ fn adaptive_cwnd_growth_guarded_when_app_limited_above_ramp() {
         );
     }
     assert!(rel.inflight_bytes() >= rel.cwnd_bytes() / 2);
-    let _ = rel.retire_ack_frame((2, &[2]), t0 + Duration::from_millis(110), true);
+    let _ = rel.on_ack_inner(1, (2, &[2]), t0 + Duration::from_millis(110), true);
     assert!(rel.cwnd_bytes() > 1024 * 1024);
+}
+
+#[test]
+fn rtt_denoising_ignores_stale_ooo_and_subtracts_ack_delay() {
+    let mut rel = ReliabilityState::new(128 * 1024, 16 * 1024, 4 * 1024 * 1024, Some(3));
+    let t0 = Instant::now();
+    for pn in 1..=3 {
+        let _ = rel.alloc_pn();
+        rel.on_packet_sent(
+            pn,
+            t0 + Duration::from_millis((pn - 1) * 10),
+            vec![Frame::Stream {
+                stream_id: 1,
+                offset: pn * 10,
+                data: Bytes::from_static(b"data"),
+            }],
+        );
+    }
+    // Establish min_rtt = 100ms on pn=3 (sent at t0+20ms, acked at t0+120ms, ack_delay=0).
+    let ack1 = AckInput {
+        largest_acked: 3,
+        ack_delay_us: 0,
+        first_range: 0,
+        ranges: &[],
+        bitmap: None,
+        truncated: false,
+    };
+    let (newly, _) = rel.retire_ack_ranges(&ack1, t0 + Duration::from_millis(120), true, None);
+    assert_eq!(newly, 1);
+    assert_eq!(rel.srtt(), Some(Duration::from_millis(100)));
+    assert_eq!(rel.min_rtt(), Some(Duration::from_millis(100)));
+
+    // Late ACK arrives with largest_acked=3 (already retired!) and newly acks old pn=1 at t0+500ms.
+    // Strict RFC 9002: MUST NOT pollute srtt with stale pn=1!
+    let ack2 = AckInput {
+        largest_acked: 3,
+        ack_delay_us: 0,
+        first_range: 0,
+        ranges: &[AckRange { gap: 0, len: 0 }], // acknowledges pn=1
+        bitmap: None,
+        truncated: false,
+    };
+    let (newly2, _) = rel.retire_ack_ranges(&ack2, t0 + Duration::from_millis(500), true, None);
+    assert_eq!(newly2, 1);
+    assert_eq!(rel.srtt(), Some(Duration::from_millis(100)));
+
+    // Newly acked pn=4 with raw_rtt=110ms and ack_delay=10ms -> adjusted_rtt=100ms (srtt unchanged).
+    let pn4 = rel.alloc_pn();
+    rel.on_packet_sent(
+        pn4,
+        t0 + Duration::from_millis(600),
+        vec![Frame::Stream { stream_id: 1, offset: 40, data: Bytes::from_static(b"data") }],
+    );
+    let ack3 = AckInput {
+        largest_acked: pn4,
+        ack_delay_us: 10_000,
+        first_range: 0,
+        ranges: &[],
+        bitmap: None,
+        truncated: false,
+    };
+    let (newly3, _) = rel.retire_ack_ranges(&ack3, t0 + Duration::from_millis(710), true, None);
+    assert_eq!(newly3, 1);
+    assert_eq!(rel.srtt(), Some(Duration::from_millis(100)));
+}
+
+#[test]
+fn dense_loss_ack_uses_bitmap_and_truncation_protects_older_inflight() {
+    let mut rx = ReliabilityState::new(128 * 1024, 16 * 1024, 4 * 1024 * 1024, Some(3));
+    let t0 = Instant::now();
+    // Simulate heavy alternating loss across 600 PNs (every odd PN received -> 300 ranges).
+    for pn in (1..=600).step_by(2) {
+        rx.on_ack_eliciting_received_at(pn, t0);
+    }
+    let frame = rx.take_ack_frame_at(MAX_ACK_RANGES, t0).unwrap();
+    let Frame::Ack { largest_acked, first_range, ranges, bitmap, truncated, .. } = &frame else {
+        panic!("expected Ack");
+    };
+    assert_eq!(*largest_acked, 599);
+    assert_eq!(*first_range, 0);
+    assert_eq!(ranges.len(), MAX_ACK_RANGES);
+    assert!(bitmap.is_some(), "dense loss should spill into 128-bit trailing bitmap");
+    assert!(*truncated, "older PNs beyond 128 ranges + 128-bit bitmap should set truncated=true");
+    // Verify newest PNs + bitmap region are accurately covered.
+    for pn in (221..=599).step_by(2) {
+        assert!(frame.ack_contains(pn), "expected pn {pn} covered");
+    }
+
+    // Sender must not declare packets older than the truncated ACK's coverage floor as lost
+    // via packet-threshold before loss_delay elapses.
+    let mut tx = ReliabilityState::new(128 * 1024, 16 * 1024, 4 * 1024 * 1024, Some(3));
+    for pn in 1..=600 {
+        let _ = tx.alloc_pn();
+        tx.on_packet_sent(
+            pn,
+            t0,
+            vec![Frame::Stream { stream_id: 1, offset: pn * 4, data: Bytes::from_static(b"abcd") }],
+        );
+    }
+    let ack = AckInput {
+        largest_acked: *largest_acked,
+        ack_delay_us: 0,
+        first_range: *first_range,
+        ranges,
+        bitmap: *bitmap,
+        truncated: *truncated,
+    };
+    tx.retire_ack_ranges(&ack, t0 + Duration::from_millis(50), true, None);
+    let retx = tx.collect_fast_retransmissions(1, t0 + Duration::from_millis(50), true);
+    // Packet pn=1 (below truncation floor) must still be inflight and not falsely retransmitted.
+    assert!(tx.inflight_packets.contains_key(&1));
+    assert!(!retx.is_empty());
 }

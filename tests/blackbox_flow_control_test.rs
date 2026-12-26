@@ -406,12 +406,10 @@ async fn flow_control_send_buffer_budget_blocks_and_releases_on_ack() {
                 record_stream_frames(&pkt, &mut received, &mut seen, &mut filled, &mut saw_fin);
                 if !pending_pns.is_empty() {
                     let largest = *pending_pns.iter().max().expect("pending pn");
+                    let pns = std::mem::take(&mut pending_pns);
                     let ack = Packet {
                         header: PacketHeader { cid, pn: raw_pn },
-                        frames: vec![Frame::Ack {
-                            largest_acked: largest,
-                            acked_pns: std::mem::take(&mut pending_pns),
-                        }],
+                        frames: vec![Frame::ack_from_pns(largest, 0, &pns)],
                     };
                     raw_pn += 1;
                     raw.send_to(&encode_packet(&ack), client_addr).await.expect("send raw ack");
@@ -498,12 +496,10 @@ async fn flow_control_default_send_budget_blocks_and_releases_on_ack() {
                 record_stream_frames(&pkt, &mut received, &mut seen, &mut filled, &mut saw_fin);
                 if !pending_pns.is_empty() {
                     let largest = *pending_pns.iter().max().expect("pending pn");
+                    let pns = std::mem::take(&mut pending_pns);
                     let ack = Packet {
                         header: PacketHeader { cid, pn: raw_pn },
-                        frames: vec![Frame::Ack {
-                            largest_acked: largest,
-                            acked_pns: std::mem::take(&mut pending_pns),
-                        }],
+                        frames: vec![Frame::ack_from_pns(largest, 0, &pns)],
                     };
                     raw_pn += 1;
                     raw.send_to(&encode_packet(&ack), client_addr).await.expect("send raw ack");
@@ -637,12 +633,10 @@ async fn flow_control_single_stream_budget_scales_with_stream_count() {
     );
 
     // ACK stream 2's marker so it becomes idle and stream 1 regains the full 1 MiB budget.
+    let s2_pn = stream2_pn.expect("stream 2 pn");
     let ack = Packet {
         header: PacketHeader { cid, pn: raw_pn },
-        frames: vec![Frame::Ack {
-            largest_acked: stream2_pn.expect("stream 2 pn"),
-            acked_pns: vec![stream2_pn.expect("stream 2 pn")],
-        }],
+        frames: vec![Frame::ack_from_pns(s2_pn, 0, &[s2_pn])],
     };
     raw_pn += 1;
     raw.send_to(&encode_packet(&ack), client_addr).await.expect("ack stream 2 marker");
@@ -677,10 +671,7 @@ async fn flow_control_single_stream_budget_scales_with_stream_count() {
                     record_stream_frames(&pkt, &mut received, &mut seen, &mut filled, &mut saw_fin);
                     let ack = Packet {
                         header: PacketHeader { cid, pn: raw_pn },
-                        frames: vec![Frame::Ack {
-                            largest_acked: pkt.header.pn,
-                            acked_pns: vec![pkt.header.pn],
-                        }],
+                        frames: vec![Frame::ack_from_pns(pkt.header.pn, 0, &[pkt.header.pn])],
                     };
                     raw_pn += 1;
                     raw.send_to(&encode_packet(&ack), client_addr).await.expect("send raw ack");
@@ -878,7 +869,7 @@ impl RawSendPeer {
         }
         let pns = std::mem::take(&mut stream.pending_pns);
         let largest = *pns.iter().max().expect("pending pns");
-        self.send_frame(cid, Frame::Ack { largest_acked: largest, acked_pns: pns }).await;
+        self.send_frame(cid, Frame::ack_from_pns(largest, 0, &pns)).await;
     }
 
     fn assert_complete(&self, cid: u64) {

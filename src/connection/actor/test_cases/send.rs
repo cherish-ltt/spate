@@ -6,16 +6,18 @@ use crate::connection::reliability::frames_wire_len;
 async fn actor_pmtu_and_fast_retransmission_paths() {
     let mut h = make_actor(EndpointConfig::default()).await;
     let t0 = Instant::now();
-    assert_eq!(h.actor.pmtu.next_target(), None);
+    assert_eq!(h.actor.pmtu.next_target(0, false), None);
     h.actor.pmtu.acked_packets = PMTU_WARMUP_ACKS;
-    assert_eq!(h.actor.pmtu.next_target(), Some(4096));
-    h.actor.pmtu.probe = Some((99, 4096));
-    assert_eq!(h.actor.pmtu.next_target(), None);
+    assert_eq!(h.actor.pmtu.next_target(0, false), Some(4096));
+    assert_eq!(h.actor.pmtu.next_target(100, false), None);
+    assert_eq!(h.actor.pmtu.next_target(0, true), None);
+    h.actor.pmtu.probe = Some((99, 4096, t0));
+    assert_eq!(h.actor.pmtu.next_target(0, false), None);
     h.actor.pmtu.probe = None;
     h.actor.pmtu.chunk_size = 4096;
-    assert_eq!(h.actor.pmtu.next_target(), Some(PMTU_MAX_CANDIDATE));
+    assert_eq!(h.actor.pmtu.next_target(0, false), Some(PMTU_MAX_CANDIDATE));
 
-    h.actor.pmtu.probe = Some((1, 1));
+    h.actor.pmtu.probe = Some((1, 1, t0));
     h.actor.pmtu.attempts = 3;
     h.actor.pmtu.reset(4096);
     assert_eq!(h.actor.pmtu.chunk_size, 4096);
@@ -25,26 +27,26 @@ async fn actor_pmtu_and_fast_retransmission_paths() {
     h.actor.config.max_chunk_size = PMTU_MAX_CANDIDATE;
     h.actor.pmtu.reset(h.actor.config.max_chunk_size);
     assert!(h.actor.pmtu.done);
-    assert_eq!(h.actor.pmtu.next_target(), None);
+    assert_eq!(h.actor.pmtu.next_target(0, false), None);
 
     h.actor.config.max_chunk_size = 1337;
     h.actor.pmtu.reset(h.actor.config.max_chunk_size);
-    h.actor.pmtu.probe = Some((50, 4096));
+    h.actor.pmtu.probe = Some((50, 4096, t0));
     let mut eofs = Vec::new();
     let peer_addr = h.actor.peer_addr;
     let ack_pkt = Packet {
         header: PacketHeader { cid: 7, pn: 1 },
-        frames: vec![Frame::Ack { largest_acked: 50, acked_pns: vec![50] }],
+        frames: vec![Frame::ack_from_pns(50, 0, &[50])],
     };
     feed_datagram(&mut h.actor, peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0).await;
     assert_eq!(h.actor.pmtu.chunk_size, 4096);
     assert_eq!(h.actor.pmtu.probe, None);
     assert!(!h.actor.pmtu.done);
 
-    h.actor.pmtu.probe = Some((51, PMTU_MAX_CANDIDATE));
+    h.actor.pmtu.probe = Some((51, PMTU_MAX_CANDIDATE, t0));
     let ack_pkt = Packet {
         header: PacketHeader { cid: 7, pn: 2 },
-        frames: vec![Frame::Ack { largest_acked: 51, acked_pns: vec![] }],
+        frames: vec![Frame::ack_from_pns(51, 0, &[])],
     };
     feed_datagram(&mut h.actor, peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0).await;
     assert_eq!(h.actor.pmtu.chunk_size, PMTU_MAX_CANDIDATE);
@@ -68,7 +70,7 @@ async fn actor_pmtu_and_fast_retransmission_paths() {
     let peer_addr = h.actor.peer_addr;
     let ack_pkt = Packet {
         header: PacketHeader { cid: 7, pn: 99 },
-        frames: vec![Frame::Ack { largest_acked: 5, acked_pns: vec![4] }],
+        frames: vec![Frame::ack_from_pns(5, 0, &[4])],
     };
     let mut eofs = Vec::new();
     feed_datagram(&mut h.actor, peer_addr, encode_pkt(&ack_pkt), &mut eofs, t0).await;
@@ -79,6 +81,7 @@ async fn actor_pmtu_and_fast_retransmission_paths() {
 
 #[tokio::test]
 async fn actor_pmtu_separates_probe_from_normal_frames_and_backs_off() {
+    let t0 = Instant::now();
     let mut h = make_actor(EndpointConfig::default()).await;
     let _s = h.actor.add_stream(1);
     h.actor.pmtu.acked_packets = PMTU_WARMUP_ACKS;
@@ -88,47 +91,37 @@ async fn actor_pmtu_separates_probe_from_normal_frames_and_backs_off() {
             data: Bytes::from(vec![b'x'; 1024]),
         });
     }
-    let (frame, armed_probe, is_fin) =
-        expect_stream_frame(h.actor.next_stream_frame(1, h.actor.pmtu.next_target()));
+    // Business Stream frames always stay within chunk_size (never probe oversized Stream frames).
+    let (frame, is_fin) = expect_stream_frame(h.actor.next_stream_frame(1));
     assert!(!is_fin);
-    assert!(armed_probe.is_none());
     assert!(matches!(frame, Frame::Stream { data, .. } if data.len() == 1337));
-    let (frame2, armed2, _) =
-        expect_stream_frame(h.actor.next_stream_frame(1, h.actor.pmtu.next_target()));
-    assert!(armed2.is_none());
+    let (frame2, _) = expect_stream_frame(h.actor.next_stream_frame(1));
     assert!(matches!(frame2, Frame::Stream { data, .. } if data.len() == 1337));
-    let (frame3, armed3, _) =
-        expect_stream_frame(h.actor.next_stream_frame(1, h.actor.pmtu.next_target()));
-    assert!(armed3.is_none());
+    let (frame3, _) = expect_stream_frame(h.actor.next_stream_frame(1));
     assert!(matches!(frame3, Frame::Stream { data, .. } if data.len() == 398));
-
-    let mut h = make_actor(EndpointConfig::default()).await;
-    let _s = h.actor.add_stream(1);
-    h.actor.pmtu.acked_packets = PMTU_WARMUP_ACKS;
-    h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
-        stream_id: 1,
-        data: Bytes::from(vec![b'p'; 4096]),
-    });
-    let (probe_frame, armed_probe, _) =
-        expect_stream_frame(h.actor.next_stream_frame(1, h.actor.pmtu.next_target()));
-    assert_eq!(armed_probe, Some(4096));
-    assert!(matches!(probe_frame, Frame::Stream { data, .. } if data.len() == 4096));
 
     let mut pmtu = PmtuState::new(1337);
     pmtu.acked_packets = PMTU_WARMUP_ACKS;
-    assert_eq!(pmtu.next_target(), Some(4096));
-    pmtu.probe = Some((1, 4096));
-    pmtu.attempts = 1;
-    pmtu.on_probe_loss(0, false);
+    assert_eq!(pmtu.next_target(0, false), Some(4096));
+    pmtu.record_probe_sent(1, 4096, t0);
+    pmtu.on_probe_loss();
     assert_eq!(pmtu.next_probe_at, PMTU_WARMUP_ACKS + (PMTU_WARMUP_ACKS << 1));
-    assert_eq!(pmtu.next_target(), None);
+    assert_eq!(pmtu.next_target(0, false), None);
     pmtu.acked_packets = pmtu.next_probe_at;
-    assert_eq!(pmtu.next_target(), Some(4096));
-    pmtu.probe = Some((2, 4096));
-    pmtu.attempts = PMTU_MAX_PROBE_ATTEMPTS;
-    pmtu.on_probe_loss(0, false);
+    assert_eq!(pmtu.next_target(0, false), Some(4096));
+    pmtu.record_probe_sent(2, 4096, t0);
+    assert_eq!(pmtu.attempts, PMTU_MAX_PROBE_ATTEMPTS);
+    pmtu.on_probe_loss();
     assert!(pmtu.done);
-    assert_eq!(pmtu.next_target(), None);
+    assert_eq!(pmtu.next_target(0, false), None);
+
+    // EMSGSIZE immediately stops probing.
+    let mut pmtu2 = PmtuState::new(1337);
+    pmtu2.acked_packets = PMTU_WARMUP_ACKS;
+    pmtu2.record_probe_sent(1, 4096, t0);
+    pmtu2.on_emsgsize();
+    assert!(pmtu2.done);
+    assert_eq!(pmtu2.probe, None);
 }
 
 #[tokio::test]
@@ -234,22 +227,24 @@ async fn actor_coalesce_and_send_stream_cmd_paths() {
     h.actor.drain_ready_streams(now, 64).await;
     assert_eq!(h.actor.metrics.snapshot().packets_sent, before);
 
-    // Small write coalesces to the PMTU probe target and arms a probe.
+    // Draining bulk data after warmup emits an isolated PmtuProbe without enlarging business Stream frames.
     let mut h = make_actor(EndpointConfig::default()).await;
     let _s = h.actor.add_stream(1);
     h.actor.pmtu.acked_packets = PMTU_WARMUP_ACKS;
     h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
         stream_id: 1,
-        data: Bytes::from(vec![b'p'; 100]),
-    });
-    h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
-        stream_id: 1,
-        data: Bytes::from(vec![b'p'; 3996]),
+        data: Bytes::from(vec![b'p'; 4096]),
     });
     h.actor.drain_ready_streams(now, 64).await;
     assert!(h.actor.pmtu.probe.is_some());
     assert_eq!(h.actor.pmtu.attempts, 1);
-    let _ = recv_packet(&h.peer).await;
+    let probe_pkt = recv_packet(&h.peer).await;
+    assert!(matches!(probe_pkt.frames.as_slice(), [Frame::PmtuProbe { .. }]));
+    let stream_pkt = recv_packet(&h.peer).await;
+    assert!(matches!(
+        stream_pkt.frames.first(),
+        Some(Frame::Stream { data, .. }) if data.len() == 1337
+    ));
 }
 
 #[tokio::test]
@@ -266,13 +261,11 @@ async fn actor_retransmission_split_and_raw_send_paths() {
 
     h.actor.pmtu.chunk_size = 4;
     h.actor.config.max_chunk_size = 4;
-    h.actor.pmtu.attempts = PMTU_MAX_PROBE_ATTEMPTS;
-    h.actor.pmtu.probe = Some((77, 4096));
     let retx = Packet {
         header: PacketHeader { cid: 7, pn: 50 },
         frames: vec![
             Frame::Stream { stream_id: 1, offset: 10, data: Bytes::from_static(b"abcdefghij") },
-            Frame::Ack { largest_acked: 0, acked_pns: vec![] },
+            Frame::ack_from_pns(0, 0, &[]),
         ],
     };
     h.actor.reliability.insert_inflight(
@@ -282,8 +275,6 @@ async fn actor_retransmission_split_and_raw_send_paths() {
         retx.frames.clone(),
     );
     h.actor.send_retransmission(retx, now).await;
-    assert!(h.actor.pmtu.done);
-    assert_eq!(h.actor.pmtu.probe, None);
     assert!(!h.actor.reliability.inflight_packets.contains_key(&50));
     assert_eq!(
         h.actor.reliability.inflight_bytes(),
@@ -330,6 +321,8 @@ async fn actor_retransmission_split_and_raw_send_paths() {
         h.actor.reliability.on_ack_eliciting_received(pn);
     }
     h.actor.flush_pending_acks(now).await;
-    let _ = recv_packet(&h.peer).await;
-    let _ = recv_packet(&h.peer).await;
+    let ack_pkt = recv_packet(&h.peer).await;
+    assert!(ack_pkt.frames[0].ack_contains(1));
+    assert!(ack_pkt.frames[0].ack_contains(130));
+    assert!(!h.actor.reliability.has_pending_acks());
 }

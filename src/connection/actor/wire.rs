@@ -8,12 +8,27 @@ use tokio::io::Interest;
 
 use super::ConnectionActor;
 use crate::connection::handle::validate_close_reason;
-use crate::connection::reliability::MAX_ACK_PNS_PER_FRAME;
+use crate::connection::pmtu::PmtuState;
 use crate::protocol::{
-    FRAME_TYPE_ACK, FRAME_TYPE_STREAM, Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet,
+    FRAME_TYPE_PMTU_PROBE, FRAME_TYPE_STREAM, Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet,
     PacketHeader,
 };
 use crate::udp_batch::{BatchSendItem, UDP_TX_BATCH_MAX, try_send_batch};
+
+/// Maximum single ACK frame wire size (header + up to 64 varint ranges + 128-bit bitmap).
+pub(super) const MAX_ACK_WIRE_LEN: usize = 1200;
+
+#[cfg(unix)]
+#[inline]
+fn is_emsgsize(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EMSGSIZE)
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn is_emsgsize(_err: &io::Error) -> bool {
+    false
+}
 
 #[inline]
 pub(super) fn stream_wire_header(
@@ -30,18 +45,6 @@ pub(super) fn stream_wire_header(
     hdr[25..33].copy_from_slice(&offset.to_be_bytes());
     hdr[33..35].copy_from_slice(&len.to_be_bytes());
     hdr
-}
-
-#[inline]
-pub(super) fn put_ack_wire(out: &mut [u8], largest_acked: u64, acked_pns: &[u64]) -> usize {
-    out[0] = FRAME_TYPE_ACK;
-    out[1..9].copy_from_slice(&largest_acked.to_be_bytes());
-    out[9..11].copy_from_slice(&(acked_pns.len() as u16).to_be_bytes());
-    for (i, &pn) in acked_pns.iter().enumerate() {
-        let pos = 11 + i * 8;
-        out[pos..pos + 8].copy_from_slice(&pn.to_be_bytes());
-    }
-    11 + acked_pns.len() * 8
 }
 
 impl ConnectionActor {
@@ -133,18 +136,74 @@ impl ConnectionActor {
     }
 
     pub(super) async fn flush_pending_acks(&mut self, now: Instant) {
-        let mut scratch = [0u64; MAX_ACK_PNS_PER_FRAME];
-        while let Some((largest_acked, count)) =
-            self.reliability.take_ack_pns_slice(MAX_ACK_PNS_PER_FRAME, true, &mut scratch)
-        {
-            let pn = self.reliability.alloc_pn();
-            let mut wire = [0u8; PACKET_HEADER_LEN + 11 + MAX_ACK_PNS_PER_FRAME * 8];
-            wire[..8].copy_from_slice(&self.cid.to_be_bytes());
-            wire[8..16].copy_from_slice(&pn.to_be_bytes());
-            let total = 16 + put_ack_wire(&mut wire[16..], largest_acked, &scratch[..count]);
-            if self.filter_allows_pkt(pn, &[], &wire[16..total]) {
-                self.send_slice_raw(&wire[..total], now, false).await;
-            }
+        let max_ack = (self.pmtu.chunk_size + 19).min(MAX_ACK_WIRE_LEN);
+        let mut wire = [0u8; PACKET_HEADER_LEN + MAX_ACK_WIRE_LEN];
+        let Some(ack_len) = self.reliability.encode_ack_wire(now, max_ack, &mut wire[16..]) else {
+            return;
+        };
+        let pn = self.reliability.alloc_pn();
+        wire[..8].copy_from_slice(&self.cid.to_be_bytes());
+        wire[8..16].copy_from_slice(&pn.to_be_bytes());
+        let total = 16 + ack_len;
+        if self.filter_allows_pkt(pn, &[], &wire[16..total]) {
+            self.send_slice_raw(&wire[..total], now, false).await;
+        }
+    }
+
+    /// Emits an isolated non-business `Frame::PmtuProbe` packet if PMTU probing is eligible.
+    /// Never enters `inflight_packets`, never triggers retransmission, and immediately stops
+    /// probing if the OS rejects the datagram with `EMSGSIZE` (DF bit set).
+    pub(super) async fn maybe_send_pmtu_probe(&mut self, now: Instant) {
+        let Some(target) =
+            self.pmtu.next_target(self.reliability.loss_ewma, self.reliability.is_congested())
+        else {
+            return;
+        };
+        if self.reliability.cwnd_bytes() < target {
+            return;
+        }
+        let padding = PmtuState::probe_padding_for(target);
+        let total = PACKET_HEADER_LEN + 3 + padding as usize;
+        let pn = self.reliability.alloc_pn();
+        let frame = Frame::PmtuProbe { padding };
+        if !self.filter_allows_pkt(pn, std::slice::from_ref(&frame), &[]) {
+            self.pmtu.record_probe_sent(pn, target, now);
+            return;
+        }
+        let mut wire = [0u8; MAX_DATAGRAM_SIZE];
+        wire[..8].copy_from_slice(&self.cid.to_be_bytes());
+        wire[8..16].copy_from_slice(&pn.to_be_bytes());
+        wire[16] = FRAME_TYPE_PMTU_PROBE;
+        wire[17..19].copy_from_slice(&padding.to_be_bytes());
+        let res = if self.is_connected {
+            self.socket.try_send(&wire[..total])
+        } else {
+            self.socket.try_send_to(&wire[..total], self.peer_addr)
+        };
+        match res {
+            Ok(_) => {
+                self.record_wire_sent(total, now, false);
+                self.pmtu.record_probe_sent(pn, target, now);
+            },
+            Err(ref e) if is_emsgsize(e) => {
+                self.pmtu.on_emsgsize();
+            },
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let res2 = if self.is_connected {
+                    self.socket.send(&wire[..total]).await
+                } else {
+                    self.socket.send_to(&wire[..total], self.peer_addr).await
+                };
+                match res2 {
+                    Ok(_) => {
+                        self.record_wire_sent(total, now, false);
+                        self.pmtu.record_probe_sent(pn, target, now);
+                    },
+                    Err(ref e2) if is_emsgsize(e2) => self.pmtu.on_emsgsize(),
+                    Err(_) => {},
+                }
+            },
+            Err(_) => {},
         }
     }
 

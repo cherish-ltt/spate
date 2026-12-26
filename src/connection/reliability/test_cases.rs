@@ -724,16 +724,24 @@ fn pto_probes_bounded_to_two_oldest_packets_no_dup_copies() {
 fn spurious_loss_restores_cwnd_and_adapts_reorder_thresholds() {
     let mut rel = ReliabilityState::new(128 * 1024, 16 * 1024, 4 * 1024 * 1024, Some(3));
     let t0 = Instant::now();
-    rel.srtt = Some(Duration::from_millis(100));
-    rel.min_rtt = Some(Duration::from_millis(100));
-    rel.latest_rtt = Some(Duration::from_millis(100));
-    rel.rttvar = Duration::from_millis(5);
+    // Establish baseline min_rtt = 100ms in BBRv2 via an initial ACK, then simulate
+    // congestive queue buildup (latest_rtt = 180ms, srtt = 160ms) so fast loss shrinks cwnd.
+    let pn0 = rel.alloc_pn();
+    rel.on_packet_sent(
+        pn0,
+        t0,
+        vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"0123456789") }],
+    );
+    let _ = rel.on_ack_inner(1, (pn0, &[pn0]), t0 + Duration::from_millis(100), true);
 
-    for i in 0..5u64 {
+    let t1 = t0 + Duration::from_millis(120);
+    let mut pns = Vec::new();
+    for i in 1..=5u64 {
         let pn = rel.alloc_pn();
+        pns.push(pn);
         rel.on_packet_sent(
             pn,
-            t0,
+            t1,
             vec![Frame::Stream {
                 stream_id: 1,
                 offset: i * 10,
@@ -744,15 +752,22 @@ fn spurious_loss_restores_cwnd_and_adapts_reorder_thresholds() {
     assert_eq!(rel.pkt_thresh, 3);
     assert_eq!(rel.reo_wnd_num, 1);
 
-    // ACK for pn=4 triggers fast loss of pn=1 (pkt_thresh=3), shrinking cwnd.
-    let (retx, _) = rel.on_ack_inner(1, (4, &[2, 3, 4]), t0 + Duration::from_millis(100), true);
+    // ACK for pns[3] arriving after 180ms (elevated RTT -> queue building) triggers fast loss
+    // of pns[0] (pkt_thresh=3), shrinking cwnd and recording prior_cwnd_bytes.
+    let (retx, _) = rel.on_ack_inner(
+        1,
+        (pns[3], &[pns[1], pns[2], pns[3]]),
+        t1 + Duration::from_millis(180),
+        true,
+    );
     assert_eq!(retx.len(), 1);
     let cwnd_after_loss = rel.cwnd_bytes();
-    let prior_cwnd = rel.prior_cwnd_bytes.expect("prior_cwnd saved on fast loss");
+    let prior_cwnd = rel.prior_cwnd_bytes.expect("prior_cwnd saved on congestive fast loss");
     assert!(cwnd_after_loss < prior_cwnd);
 
-    // Late ACK arrives for original pn=1 -> Spurious Loss!
-    let (retx2, newly) = rel.on_ack_inner(1, (4, &[1]), t0 + Duration::from_millis(105), true);
+    // Late ACK arrives for original pns[0] -> Spurious Loss!
+    let (retx2, newly) =
+        rel.on_ack_inner(1, (pns[3], &[pns[0]]), t1 + Duration::from_millis(185), true);
     assert!(retx2.is_empty());
     assert_eq!(newly, 1);
     assert_eq!(rel.spurious_losses, 1);
@@ -798,4 +813,46 @@ fn dup_group_reverse_index_and_alias_eviction_consistency() {
     assert!(rel.group_members.is_empty());
     assert!(rel.retx_aliases.is_empty());
     assert!(rel.group_aliases.is_empty());
+}
+
+#[test]
+fn bbr_delivery_rate_estimator_feeds_pacing_rate_and_handles_app_limited() {
+    let mut rel = ReliabilityState::new(128 * 1024, 16 * 1024, 16 * 1024 * 1024, Some(3));
+    let t0 = Instant::now();
+    let payload = Bytes::from(vec![b'x'; 1337]);
+
+    // Send 40 packets over 4ms (~54 KiB) to simulate a full-rate flight, then ACK after 100ms.
+    let mut pns = Vec::new();
+    for i in 0..40u64 {
+        let pn = rel.alloc_pn();
+        pns.push(pn);
+        rel.on_packet_sent(
+            pn,
+            t0 + Duration::from_micros(i * 100),
+            vec![Frame::Stream { stream_id: 1, offset: i * 1337, data: payload.clone() }],
+        );
+    }
+    let _ =
+        rel.on_ack_inner(1, (*pns.last().unwrap(), &pns), t0 + Duration::from_millis(100), true);
+
+    assert!(rel.delivered_bytes >= 40 * 1337);
+    assert!(rel.send_meta.is_empty(), "send_meta must drain on retirement");
+    let pace = rel.pacing_rate_bps().expect("BBRv2 pacing rate must be active after ACK");
+    assert!(pace > 100_000.0, "expected positive BBRv2 pacing rate, got {pace}");
+
+    // Marking app_limited prevents low-rate app-limited samples from degrading BtlBw.
+    let bw_before = rel.bbr.btl_bw_bps();
+    let pn_small = rel.alloc_pn();
+    rel.on_packet_sent(
+        pn_small,
+        t0 + Duration::from_millis(200),
+        vec![Frame::Stream { stream_id: 1, offset: 60_000, data: Bytes::from_static(b"tiny") }],
+    );
+    rel.mark_app_limited();
+    let _ = rel.on_ack_inner(1, (pn_small, &[pn_small]), t0 + Duration::from_millis(300), true);
+    assert!(
+        rel.bbr.btl_bw_bps() >= bw_before,
+        "app-limited sample must not lower BtlBw: before={bw_before}, after={}",
+        rel.bbr.btl_bw_bps()
+    );
 }

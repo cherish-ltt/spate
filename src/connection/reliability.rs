@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 
+use super::bbr::{AckContext, BbrState, LossContext, RateSample};
 use crate::budget::AUTO_TUNE_BASE_BYTES;
 use crate::protocol::{
     ACK_FLAG_HAS_BITMAP, ACK_FLAG_TRUNCATED, AckRange, FRAME_TYPE_ACK, Frame, PACKET_HEADER_LEN,
@@ -20,11 +21,20 @@ const MAX_REO_WND_NUM: u32 = 4; // srtt * 4 / 8 = srtt / 2
 const MAX_PTO_PROBES: usize = 2;
 
 #[derive(Clone, Copy, Debug)]
+struct SendMeta {
+    delivered_at_send: u64,
+    delivered_time_at_send: Instant,
+    first_sent_time: Instant,
+    is_app_limited: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct RetxAlias {
     gid: u64,
     sent_at: Instant,
     wire_bytes: usize,
     from_loss: bool,
+    meta: Option<SendMeta>,
 }
 
 #[derive(Clone, Copy)]
@@ -253,6 +263,12 @@ pub struct ReliabilityState {
     retx_aliases: BTreeMap<u64, RetxAlias>,
     group_aliases: FxHashMap<u64, Vec<u64>>,
     pub(super) acked_stream_data: Vec<(u64, u64, u64)>,
+    delivered_bytes: u64,
+    delivered_time: Option<Instant>,
+    first_sent_time: Option<Instant>,
+    app_limited_until: u64,
+    send_meta: FxHashMap<u64, SendMeta>,
+    bbr: BbrState,
     frame_pool: Vec<Vec<Frame>>,
     scan_scratch: Vec<u64>,
     group_scratch: Vec<u64>,
@@ -260,6 +276,14 @@ pub struct ReliabilityState {
 
 pub(super) fn frames_wire_len(frames: &[Frame]) -> usize {
     PACKET_HEADER_LEN + frames.iter().map(Frame::encoded_len).sum::<usize>()
+}
+
+#[derive(Default)]
+struct AckRetireAcc {
+    newly_acked: usize,
+    acked_bytes: usize,
+    largest_sent_at: Option<Instant>,
+    best_sample: Option<(Instant, SendMeta)>,
 }
 
 impl ReliabilityState {
@@ -272,15 +296,17 @@ impl ReliabilityState {
     ) -> Self {
         let max_cwnd_bytes = max_cwnd_bytes.max(1);
         let min_cwnd_bytes = min_cwnd_bytes.clamp(1, max_cwnd_bytes);
+        let cwnd_bytes = initial_cwnd_bytes.clamp(min_cwnd_bytes, max_cwnd_bytes);
         let pkt_thresh = fast_loss_threshold.unwrap_or(DEFAULT_PKT_THRESH).clamp(1, MAX_PKT_THRESH);
         Self {
             next_pn: 1,
-            cwnd_bytes: initial_cwnd_bytes.clamp(min_cwnd_bytes, max_cwnd_bytes),
+            cwnd_bytes,
             min_cwnd_bytes,
             max_cwnd_bytes,
             fast_loss_threshold,
             pkt_thresh,
             reo_wnd_num: INITIAL_REO_WND_NUM,
+            bbr: BbrState::new(cwnd_bytes),
             ..Self::default()
         }
     }
@@ -323,6 +349,31 @@ impl ReliabilityState {
     pub(super) fn min_rtt(&self) -> Option<Duration> {
         self.min_rtt
     }
+    #[inline]
+    pub(super) fn pacing_rate_bps(&self) -> Option<f64> {
+        self.fast_loss_threshold.and_then(|_| self.bbr.pacing_rate_bps())
+    }
+    #[inline]
+    pub(super) fn mark_app_limited(&mut self) {
+        let until = self.delivered_bytes.saturating_add(self.inflight_bytes as u64);
+        if until > self.delivered_bytes {
+            self.app_limited_until = until;
+        }
+    }
+
+    #[inline]
+    fn snapshot_send_meta(&mut self, now: Instant) -> SendMeta {
+        if self.inflight_bytes == 0 {
+            self.first_sent_time = Some(now);
+            self.delivered_time = Some(now);
+        }
+        SendMeta {
+            delivered_at_send: self.delivered_bytes,
+            delivered_time_at_send: self.delivered_time.unwrap_or(now),
+            first_sent_time: self.first_sent_time.unwrap_or(now),
+            is_app_limited: self.app_limited_until > self.delivered_bytes,
+        }
+    }
 
     #[inline]
     pub(crate) fn insert_inflight(
@@ -332,20 +383,32 @@ impl ReliabilityState {
         wire_bytes: usize,
         frames: Vec<Frame>,
     ) {
+        let meta = self.snapshot_send_meta(now);
         if let Some((_, old_bytes, old_frames)) =
             self.inflight_packets.insert(pn, (now, wire_bytes, frames))
         {
             self.inflight_bytes = self.inflight_bytes.saturating_sub(old_bytes);
             self.recycle_frame_vec(old_frames);
         }
+        self.send_meta.insert(pn, meta);
         self.inflight_bytes = self.inflight_bytes.saturating_add(wire_bytes);
     }
 
     #[inline]
-    pub(crate) fn remove_inflight(&mut self, pn: u64) -> Option<(Instant, usize, Vec<Frame>)> {
+    fn remove_inflight_with_meta(
+        &mut self,
+        pn: u64,
+    ) -> Option<(Instant, usize, Vec<Frame>, Option<SendMeta>)> {
         let entry = self.inflight_packets.remove(&pn)?;
         self.inflight_bytes = self.inflight_bytes.saturating_sub(entry.1);
-        Some(entry)
+        let meta = self.send_meta.remove(&pn);
+        Some((entry.0, entry.1, entry.2, meta))
+    }
+
+    #[inline]
+    pub(crate) fn remove_inflight(&mut self, pn: u64) -> Option<(Instant, usize, Vec<Frame>)> {
+        let (sent_at, bytes, frames, _) = self.remove_inflight_with_meta(pn)?;
+        Some((sent_at, bytes, frames))
     }
 
     /// Reassigns an in-flight retransmission's PN to the newest monotonic PN right before
@@ -355,6 +418,13 @@ impl ReliabilityState {
         if old_pn + 1 == self.next_pn {
             if let Some((sent_at, _, _)) = self.inflight_packets.get_mut(&old_pn) {
                 *sent_at = now;
+                let meta = SendMeta {
+                    delivered_at_send: self.delivered_bytes,
+                    delivered_time_at_send: self.delivered_time.unwrap_or(now),
+                    first_sent_time: self.first_sent_time.unwrap_or(now),
+                    is_app_limited: self.app_limited_until > self.delivered_bytes,
+                };
+                self.send_meta.insert(old_pn, meta);
             }
             return old_pn;
         }
@@ -613,6 +683,7 @@ impl ReliabilityState {
         }
         if self.fast_loss_threshold.is_some() {
             self.pkt_thresh = self.pkt_thresh.saturating_add(1).min(MAX_PKT_THRESH);
+            self.bbr.on_spurious_loss();
         }
         self.reo_wnd_num = self.reo_wnd_num.saturating_add(1).min(MAX_REO_WND_NUM);
         // Decay loss_ewma to counteract the false loss penalty.
@@ -620,13 +691,19 @@ impl ReliabilityState {
     }
 
     #[inline]
-    fn retire_acked_pn(&mut self, pn: u64, adaptive: bool) -> Option<(Instant, usize)> {
-        let (sent_at, wire_bytes, retired_frames) =
-            if let Some((sent_at, wire_bytes, mut frames)) = self.remove_inflight(pn) {
+    fn retire_acked_pn(
+        &mut self,
+        pn: u64,
+        adaptive: bool,
+    ) -> Option<(Instant, usize, Option<SendMeta>)> {
+        let (sent_at, wire_bytes, retired_frames, meta) =
+            if let Some((sent_at, wire_bytes, mut frames, meta)) =
+                self.remove_inflight_with_meta(pn)
+            {
                 if let Some(gid) = self.unlink_dup_member(pn) {
                     self.remove_dup_group(gid, &mut frames, false);
                 }
-                (sent_at, wire_bytes, frames)
+                (sent_at, wire_bytes, frames, meta)
             } else {
                 let alias = self.retx_aliases.remove(&pn)?;
                 self.unlink_group_alias_only(alias.gid, pn);
@@ -635,7 +712,7 @@ impl ReliabilityState {
                 }
                 let mut frames = self.frame_vec();
                 self.remove_dup_group(alias.gid, &mut frames, true);
-                (alias.sent_at, alias.wire_bytes, frames)
+                (alias.sent_at, alias.wire_bytes, frames, alias.meta)
             };
         for frame in &retired_frames {
             if let Frame::Stream { stream_id, offset, data } = frame
@@ -645,7 +722,7 @@ impl ReliabilityState {
             }
         }
         self.recycle_frame_vec(retired_frames);
-        Some((sent_at, wire_bytes))
+        Some((sent_at, wire_bytes, meta))
     }
 
     /// Retires all siblings and aliases in duplicate group `gid` in O(k) via reverse indices.
@@ -675,13 +752,33 @@ impl ReliabilityState {
         }
     }
 
+    #[inline]
+    fn update_best_sample(
+        best: &mut Option<(Instant, SendMeta)>,
+        sent_at: Instant,
+        meta: Option<SendMeta>,
+    ) {
+        let Some(m) = meta else {
+            return;
+        };
+        let replace = match best {
+            None => true,
+            Some((prev_sent, prev)) => {
+                m.delivered_at_send > prev.delivered_at_send
+                    || (m.delivered_at_send == prev.delivered_at_send && sent_at >= *prev_sent)
+            },
+        };
+        if replace {
+            *best = Some((sent_at, m));
+        }
+    }
+
     /// Retires all in-flight packets and aliases in `[low..=high]`.
     fn retire_pn_range(
         &mut self,
         range: std::ops::RangeInclusive<u64>,
         (largest_acked, adaptive): (u64, bool),
-        largest_sent_at: &mut Option<Instant>,
-        stats: &mut (usize, usize),
+        acc: &mut AckRetireAcc,
     ) {
         let (low, high) = (*range.start(), *range.end());
         let mut scratch = std::mem::take(&mut self.scan_scratch);
@@ -691,12 +788,13 @@ impl ReliabilityState {
             scratch.extend(self.retx_aliases.range(low..=high).map(|(&pn, _)| pn));
         }
         for pn in scratch.drain(..) {
-            if let Some((sent_at, bytes)) = self.retire_acked_pn(pn, adaptive) {
-                stats.0 += 1;
-                stats.1 = stats.1.saturating_add(bytes);
-                if pn == largest_acked && largest_sent_at.is_none() {
-                    *largest_sent_at = Some(sent_at);
+            if let Some((sent_at, bytes, meta)) = self.retire_acked_pn(pn, adaptive) {
+                acc.newly_acked += 1;
+                acc.acked_bytes = acc.acked_bytes.saturating_add(bytes);
+                if pn == largest_acked && acc.largest_sent_at.is_none() {
+                    acc.largest_sent_at = Some(sent_at);
                 }
+                Self::update_best_sample(&mut acc.best_sample, sent_at, meta);
             }
         }
         self.scan_scratch = scratch;
@@ -715,20 +813,15 @@ impl ReliabilityState {
         let is_new_largest = largest_acked >= self.largest_acked_pn;
         self.largest_acked_pn = self.largest_acked_pn.max(largest_acked);
         let inflight_before = self.inflight_bytes;
-        let mut stats = (0usize, 0usize); // (newly_acked, acked_bytes)
-        let mut largest_sent_at = None::<Instant>;
+        let spurious_before = self.spurious_losses;
+        let mut acc = AckRetireAcc::default();
         let mut probe_acked = false;
 
         let mut low = largest_acked.saturating_sub(ack.first_range);
         if probe_pn.is_some_and(|p| p >= low && p <= largest_acked) {
             probe_acked = true;
         }
-        self.retire_pn_range(
-            low..=largest_acked,
-            (largest_acked, adaptive),
-            &mut largest_sent_at,
-            &mut stats,
-        );
+        self.retire_pn_range(low..=largest_acked, (largest_acked, adaptive), &mut acc);
 
         for r in ack.ranges {
             let Some(high) = low.checked_sub(r.gap.saturating_add(2)) else {
@@ -738,12 +831,7 @@ impl ReliabilityState {
             if probe_pn.is_some_and(|p| p >= low && p <= high) {
                 probe_acked = true;
             }
-            self.retire_pn_range(
-                low..=high,
-                (largest_acked, adaptive),
-                &mut largest_sent_at,
-                &mut stats,
-            );
+            self.retire_pn_range(low..=high, (largest_acked, adaptive), &mut acc);
         }
 
         let mut lowest_covered = low;
@@ -758,12 +846,13 @@ impl ReliabilityState {
                     if probe_pn == Some(pn) {
                         probe_acked = true;
                     }
-                    if let Some((sent_at, bytes)) = self.retire_acked_pn(pn, adaptive) {
-                        stats.0 += 1;
-                        stats.1 = stats.1.saturating_add(bytes);
-                        if pn == largest_acked && largest_sent_at.is_none() {
-                            largest_sent_at = Some(sent_at);
+                    if let Some((sent_at, bytes, meta)) = self.retire_acked_pn(pn, adaptive) {
+                        acc.newly_acked += 1;
+                        acc.acked_bytes = acc.acked_bytes.saturating_add(bytes);
+                        if pn == largest_acked && acc.largest_sent_at.is_none() {
+                            acc.largest_sent_at = Some(sent_at);
                         }
+                        Self::update_best_sample(&mut acc.best_sample, sent_at, meta);
                     }
                 }
             }
@@ -774,31 +863,85 @@ impl ReliabilityState {
         }
 
         // Strict RFC 9002: only update RTT when `largest_acked` itself was newly acknowledged.
-        if let Some(sent_at) = largest_sent_at {
+        if let Some(sent_at) = acc.largest_sent_at {
             let raw_rtt = now.saturating_duration_since(sent_at);
             self.update_rtt(raw_rtt, Duration::from_micros(ack.ack_delay_us));
         }
 
-        // When non-congested (random WAN loss, RTT near min_rtt): keep growth proportional
-        // to acked_bytes so 10-20% random loss does not pin cwnd below BDP.
-        let (newly_acked, acked_bytes) = stats;
-        let cwnd_utilized =
-            !adaptive || self.cwnd_bytes <= 256 * 1024 || inflight_before >= self.cwnd_bytes / 2;
+        let (newly_acked, acked_bytes) = (acc.newly_acked, acc.acked_bytes);
         if newly_acked > 0 {
+            self.delivered_bytes = self.delivered_bytes.saturating_add(acked_bytes as u64);
+            self.delivered_time = Some(now);
+            if let Some((best_sent_at, _)) = acc.best_sample {
+                self.first_sent_time = Some(best_sent_at);
+            }
+            if self.delivered_bytes >= self.app_limited_until {
+                self.app_limited_until = 0;
+            }
             (0..newly_acked.min(16)).for_each(|_| self.loss_ewma = (self.loss_ewma * 31) >> 5);
             self.pto_backoff *= u32::from(!adaptive);
             self.tlp_probe_done = false;
-            if cwnd_utilized {
-                let growth = if adaptive && !self.is_congested() {
-                    if self.cwnd_bytes < AUTO_TUNE_BASE_BYTES {
-                        acked_bytes.saturating_mul(2)
+
+            if adaptive && self.fast_loss_threshold.is_some() {
+                let (delivered, interval, prior_delivered, is_app_limited) =
+                    if let Some((sent_at, meta)) = acc.best_sample {
+                        let del = self.delivered_bytes.saturating_sub(meta.delivered_at_send);
+                        let send_elapsed = sent_at.saturating_duration_since(meta.first_sent_time);
+                        let ack_elapsed =
+                            now.saturating_duration_since(meta.delivered_time_at_send);
+                        (
+                            del,
+                            send_elapsed.max(ack_elapsed),
+                            meta.delivered_at_send,
+                            meta.is_app_limited,
+                        )
                     } else {
-                        (acked_bytes / 2).max(1)
-                    }
-                } else {
-                    acked_bytes
+                        (0, Duration::ZERO, self.delivered_bytes, false)
+                    };
+                let sample = RateSample {
+                    delivered_bytes: delivered,
+                    interval,
+                    prior_delivered,
+                    acked_pkts: newly_acked,
+                    acked_bytes,
+                    is_app_limited,
+                    latest_rtt: self.latest_rtt,
+                    srtt: self.srtt,
+                    inflight_before,
+                    inflight_after: self.inflight_bytes,
                 };
-                self.cwnd_bytes = self.cwnd_bytes.saturating_add(growth).min(self.max_cwnd_bytes);
+                let restored_cwnd =
+                    (self.spurious_losses > spurious_before).then_some(self.cwnd_bytes);
+                self.cwnd_bytes = self.bbr.on_ack(
+                    &sample,
+                    AckContext {
+                        total_delivered: self.delivered_bytes,
+                        min_cwnd: self.min_cwnd_bytes,
+                        max_cwnd: self.max_cwnd_bytes,
+                        current_cwnd: self.cwnd_bytes,
+                    },
+                    now,
+                );
+                if let Some(restored) = restored_cwnd {
+                    self.cwnd_bytes = self.cwnd_bytes.max(restored).min(self.max_cwnd_bytes);
+                }
+            } else {
+                let cwnd_utilized = !adaptive
+                    || self.cwnd_bytes <= 256 * 1024
+                    || inflight_before >= self.cwnd_bytes / 2;
+                if cwnd_utilized {
+                    let growth = if adaptive && !self.is_congested() {
+                        if self.cwnd_bytes < AUTO_TUNE_BASE_BYTES {
+                            acked_bytes.saturating_mul(2)
+                        } else {
+                            (acked_bytes / 2).max(1)
+                        }
+                    } else {
+                        acked_bytes
+                    };
+                    self.cwnd_bytes =
+                        self.cwnd_bytes.saturating_add(growth).min(self.max_cwnd_bytes);
+                }
             }
         }
         (newly_acked, probe_acked)
@@ -863,6 +1006,9 @@ impl ReliabilityState {
     }
 
     pub(super) fn is_congested(&self) -> bool {
+        if self.fast_loss_threshold.is_some() {
+            return self.bbr.is_queue_building(self.srtt, self.latest_rtt);
+        }
         matches!(
             (self.latest_rtt, self.srtt, self.min_rtt),
             (Some(l), Some(s), Some(m))
@@ -987,13 +1133,15 @@ impl ReliabilityState {
         if lost_pns.is_empty() {
             return Vec::new();
         }
+        let inflight_before_loss = self.inflight_bytes;
         let mut packets = Vec::with_capacity(lost_pns.len());
         let mut seen_groups = std::mem::take(&mut self.group_scratch);
         seen_groups.clear();
         let mut entered_recovery = false;
         let mut unique_losses = 0usize;
         for &old_pn in lost_pns {
-            let Some((old_sent_at, old_wire_bytes, mut frames)) = self.remove_inflight(old_pn)
+            let Some((old_sent_at, old_wire_bytes, mut frames, old_meta)) =
+                self.remove_inflight_with_meta(old_pn)
             else {
                 continue;
             };
@@ -1008,6 +1156,7 @@ impl ReliabilityState {
                         sent_at: old_sent_at,
                         wire_bytes: old_wire_bytes,
                         from_loss: !is_pto,
+                        meta: old_meta,
                     },
                 );
             }
@@ -1041,9 +1190,31 @@ impl ReliabilityState {
             (0..unique_losses.min(16))
                 .for_each(|_| self.loss_ewma = ((self.loss_ewma * 31) + 1024) >> 5);
         }
-        // Keep non-congested recovery mild; when loss is severe and RTT is flat (random WAN
-        // loss, not queue buildup), avoid repeatedly collapsing cwnd during 20% loss epochs.
-        if entered_recovery && !(adaptive && is_pto) {
+        if adaptive && self.fast_loss_threshold.is_some() {
+            if !is_pto && unique_losses > 0 {
+                if entered_recovery {
+                    let (next_cwnd, did_shrink) = self.bbr.on_loss(
+                        LossContext {
+                            lost_pkts: unique_losses,
+                            srtt: self.srtt,
+                            latest_rtt: self.latest_rtt,
+                            inflight_before: inflight_before_loss,
+                            min_cwnd: self.min_cwnd_bytes,
+                            max_cwnd: self.max_cwnd_bytes,
+                            current_cwnd: self.cwnd_bytes,
+                        },
+                        now,
+                    );
+                    if did_shrink {
+                        self.prior_cwnd_bytes = Some(self.cwnd_bytes);
+                        self.cwnd_bytes = next_cwnd;
+                    }
+                    self.recovery_end_pn = self.next_pn.saturating_sub(1);
+                } else {
+                    self.bbr.record_loss(unique_losses);
+                }
+            }
+        } else if entered_recovery && !(adaptive && is_pto) {
             if adaptive {
                 self.prior_cwnd_bytes = Some(self.cwnd_bytes);
             }

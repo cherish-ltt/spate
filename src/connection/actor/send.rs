@@ -7,6 +7,7 @@ use bytes::{Bytes, BytesMut};
 
 use super::ConnectionActor;
 use super::wire::{MAX_ACK_WIRE_LEN, stream_wire_header};
+use crate::connection::fec::{FecMode, FecParityBlock, FecSource, MAX_FEC_GROUP_K};
 use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet, PacketHeader};
 use crate::stream::StreamWriteCmd;
 use crate::udp_batch::{BatchSendItem, UDP_TX_BATCH_MAX};
@@ -213,8 +214,23 @@ impl ConnectionActor {
             queued.clear();
             return;
         }
+        let mut parity_blocks: Vec<FecParityBlock> = Vec::new();
+        let fec_mode = self.config.fec_mode;
+        let fec_active_loss = if matches!(fec_mode, FecMode::Off) {
+            0.0
+        } else {
+            self.reliability.non_congested_loss_rate()
+        };
         for p in queued.drain(..) {
             let wire_len = 35 + p.data.len();
+            if let Some(block) = self.maybe_feed_fec(
+                fec_mode,
+                fec_active_loss,
+                &p,
+                self.ready_send_streams.is_empty(),
+            ) {
+                parity_blocks.push(block);
+            }
             let mut frames = self.reliability.frame_vec();
             frames.push(Frame::Stream { stream_id: p.stream_id, offset: p.offset, data: p.data });
             self.reliability.insert_inflight(p.pn, now, wire_len, frames);
@@ -222,6 +238,69 @@ impl ConnectionActor {
                 self.retire_if_done(p.stream_id);
             }
         }
+        for block in parity_blocks {
+            self.emit_fec_parity(block, now).await;
+        }
+    }
+
+    fn maybe_feed_fec(
+        &mut self,
+        mode: FecMode,
+        non_congested_loss: f64,
+        pkt: &PendingTx,
+        queue_empty: bool,
+    ) -> Option<FecParityBlock> {
+        if pkt.data.is_empty() {
+            return None;
+        }
+        let src =
+            FecSource { pn: pkt.pn, stream_id: pkt.stream_id, offset: pkt.offset, data: &pkt.data };
+        match mode {
+            FecMode::Off => None,
+            FecMode::Adaptive { loss_threshold_pct, group_size } => {
+                let threshold = f64::from(loss_threshold_pct) / 100.0;
+                if non_congested_loss < threshold {
+                    self.fec_encoder.reset();
+                    return None;
+                }
+                let flush_tail = pkt.is_fin || queue_empty;
+                self.fec_encoder.push_source(src, group_size, flush_tail)
+            },
+            FecMode::TailOnly { loss_threshold_pct } => {
+                let threshold = f64::from(loss_threshold_pct) / 100.0;
+                if non_congested_loss < threshold {
+                    self.fec_encoder.reset();
+                    return None;
+                }
+                if pkt.is_fin || queue_empty {
+                    self.fec_encoder.push_source(src, MAX_FEC_GROUP_K, true)
+                } else {
+                    let _ = self.fec_encoder.push_source(src, MAX_FEC_GROUP_K, false);
+                    None
+                }
+            },
+        }
+    }
+
+    async fn emit_fec_parity(&mut self, block: FecParityBlock, now: Instant) {
+        let pacing = self.pacing_params();
+        let pn = self.reliability.alloc_pn();
+        let frame = Frame::FecParity {
+            base_pn: block.base_pn,
+            group_k: block.group_k,
+            stream_id: block.stream_id,
+            xor_offset: block.xor_offset,
+            xor_len: block.xor_len,
+            parity_data: block.parity_data,
+        };
+        let wire_len = PACKET_HEADER_LEN + frame.encoded_len();
+        let mut frames = self.reliability.frame_vec();
+        frames.push(frame);
+        let pkt = Packet { header: PacketHeader { cid: self.cid, pn }, frames };
+        self.pacer.on_sent(now, wire_len, pacing);
+        self.send_raw_packet_with_activity(&pkt, now, false).await;
+        self.metrics.fec_parity_sent.fetch_add(1, Ordering::Relaxed);
+        self.reliability.recycle_frame_vec(pkt.frames);
     }
 
     pub(super) fn next_stream_frame_capped(

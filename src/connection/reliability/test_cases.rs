@@ -899,3 +899,22 @@ fn reliability_auxiliary_maps_empty_after_full_retirement() {
     assert!(rel.retx_aliases.is_empty(), "retx_aliases leaked");
     assert!(rel.group_aliases.is_empty(), "group_aliases leaked");
 }
+
+#[test]
+fn reassign_inflight_pn_always_allocates_fresh_pn_for_rtt_unambiguity() {
+    let mut rel = ReliabilityState::new(128 * 1024, 16 * 1024, 16 * 1024 * 1024, Some(3));
+    let t0 = Instant::now();
+    let pn = rel.alloc_pn();
+    rel.on_packet_sent(
+        pn,
+        t0,
+        vec![Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"tail-pkt") }],
+    );
+    // Even when `pn` is the newest PN (`pn + 1 == next_pn`), reassigning before wire
+    // transmission must allocate a fresh monotonic PN so an ACK for the earlier transmission
+    // cannot collide with the refreshed `sent_at` and poison `min_rtt`.
+    let reassigned = rel.reassign_inflight_pn(pn, t0 + Duration::from_millis(25));
+    assert!(reassigned > pn, "expected strictly newer PN, got {reassigned} <= {pn}");
+    assert!(!rel.inflight_packets.contains_key(&pn));
+    assert!(rel.inflight_packets.contains_key(&reassigned));
+}

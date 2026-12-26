@@ -68,6 +68,10 @@ pub struct ConnectionStats {
     /// This counts payload bytes not yet read from [`Stream`] handles; it does not include
     /// downstream application queues and does not count buffered message chunks.
     pub recv_buffered_bytes: usize,
+    /// Number of systematic XOR FEC parity packets transmitted on this connection.
+    pub fec_parity_sent: u64,
+    /// Number of lost stream packets reconstructed via systematic XOR FEC on this connection.
+    pub fec_recovered: u64,
 }
 
 #[derive(Default)]
@@ -86,6 +90,8 @@ pub(super) struct ConnectionMetrics {
     pub(super) min_rtt_us: AtomicU64,
     pub(super) active_streams: AtomicUsize,
     pub(super) pmtu_chunk_size: AtomicUsize,
+    pub(super) fec_parity_sent: AtomicU64,
+    pub(super) fec_recovered: AtomicU64,
     pub(super) close_reason: OnceLock<CloseInfo>,
     pub(super) close_notify: Notify,
 }
@@ -111,6 +117,8 @@ impl ConnectionMetrics {
             pmtu_chunk_size: self.pmtu_chunk_size.load(Ordering::Relaxed),
             send_buffered_bytes: self.send_buffered.load(Ordering::Relaxed),
             recv_buffered_bytes: self.recv_buffered.load(Ordering::Relaxed),
+            fec_parity_sent: l(&self.fec_parity_sent),
+            fec_recovered: l(&self.fec_recovered),
         }
     }
 }

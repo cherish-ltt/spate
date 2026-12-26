@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use spate_udp::{Connection, ConnectionStats, Endpoint, EndpointConfig};
+use spate_udp::{Connection, ConnectionStats, Endpoint, EndpointConfig, FecMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const DEFAULT_CHUNK_BYTES: usize = 64 * 1024;
@@ -146,13 +146,21 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn default_bench_config() -> EndpointConfig {
-    EndpointConfig { log_migrations: false, ..EndpointConfig::default() }
+    let fec_mode = match std::env::var("SPATE_FEC_MODE").ok().as_deref() {
+        Some("adaptive") => FecMode::adaptive_default(),
+        Some("adaptive-k4") => FecMode::Adaptive { loss_threshold_pct: 10, group_size: 4 },
+        Some("adaptive-k6") => FecMode::Adaptive { loss_threshold_pct: 10, group_size: 6 },
+        Some("adaptive-k10") => FecMode::Adaptive { loss_threshold_pct: 10, group_size: 10 },
+        Some("tail") => FecMode::TailOnly { loss_threshold_pct: 10 },
+        _ => FecMode::Off,
+    };
+    EndpointConfig { log_migrations: false, fec_mode, ..EndpointConfig::default() }
 }
 
 fn print_server_json(app_bytes: u64, digest: &[u8], stats: &ConnectionStats, peaks: &PeakSnapshot) {
     let mem = read_proc_mem();
     println!(
-        "SERVER_JSON {{\"app_bytes\":{},\"sha256\":\"{}\",\"packets_sent\":{},\"packets_recv\":{},\"wire_bytes_sent\":{},\"wire_bytes_recv\":{},\"retransmissions\":{},\"final_cwnd_bytes\":{},\"srtt_ms\":{:.3},\"min_rtt_ms\":{:.3},\"pmtu_chunk_size\":{},\"send_buffered_bytes\":{},\"recv_buffered_bytes\":{},\"peak_recv_buffered_bytes\":{},\"peak_cwnd_bytes\":{},\"peak_inflight_bytes\":{},\"vm_hwm_kib\":{},\"vm_rss_kib\":{}}}",
+        "SERVER_JSON {{\"app_bytes\":{},\"sha256\":\"{}\",\"packets_sent\":{},\"packets_recv\":{},\"wire_bytes_sent\":{},\"wire_bytes_recv\":{},\"retransmissions\":{},\"fec_parity_sent\":{},\"fec_recovered\":{},\"final_cwnd_bytes\":{},\"srtt_ms\":{:.3},\"min_rtt_ms\":{:.3},\"pmtu_chunk_size\":{},\"send_buffered_bytes\":{},\"recv_buffered_bytes\":{},\"peak_recv_buffered_bytes\":{},\"peak_cwnd_bytes\":{},\"peak_inflight_bytes\":{},\"vm_hwm_kib\":{},\"vm_rss_kib\":{}}}",
         app_bytes,
         hex_encode(digest),
         stats.packets_sent,
@@ -160,6 +168,8 @@ fn print_server_json(app_bytes: u64, digest: &[u8], stats: &ConnectionStats, pea
         stats.bytes_sent,
         stats.bytes_received,
         stats.packets_retransmitted,
+        stats.fec_parity_sent,
+        stats.fec_recovered,
         stats.cwnd_bytes,
         stats.srtt_us as f64 / 1000.0,
         stats.min_rtt_us as f64 / 1000.0,
@@ -197,7 +207,7 @@ fn print_client_json(
     let pkt_amplification = stats.packets_sent as f64 / est_data_pkts;
 
     println!(
-        "CLIENT_JSON {{\"app_bytes\":{},\"elapsed_ms\":{:.3},\"goodput_mib_s\":{:.4},\"goodput_mbps\":{:.4},\"sha256\":\"{}\",\"sha256_verified\":true,\"packets_sent\":{},\"packets_recv\":{},\"wire_bytes_sent\":{},\"wire_bytes_recv\":{},\"retransmissions\":{},\"retransmission_rate\":{:.6},\"wire_overhead_ratio\":{:.6},\"pkt_amplification\":{:.4},\"final_cwnd_bytes\":{},\"peak_cwnd_bytes\":{},\"peak_inflight_bytes\":{},\"srtt_ms\":{:.3},\"min_rtt_ms\":{:.3},\"pmtu_chunk_size\":{},\"send_buffered_bytes\":{},\"recv_buffered_bytes\":{},\"peak_send_buffered_bytes\":{},\"vm_hwm_kib\":{},\"vm_rss_kib\":{}}}",
+        "CLIENT_JSON {{\"app_bytes\":{},\"elapsed_ms\":{:.3},\"goodput_mib_s\":{:.4},\"goodput_mbps\":{:.4},\"sha256\":\"{}\",\"sha256_verified\":true,\"packets_sent\":{},\"packets_recv\":{},\"wire_bytes_sent\":{},\"wire_bytes_recv\":{},\"retransmissions\":{},\"retransmission_rate\":{:.6},\"fec_parity_sent\":{},\"fec_recovered\":{},\"wire_overhead_ratio\":{:.6},\"pkt_amplification\":{:.4},\"final_cwnd_bytes\":{},\"peak_cwnd_bytes\":{},\"peak_inflight_bytes\":{},\"srtt_ms\":{:.3},\"min_rtt_ms\":{:.3},\"pmtu_chunk_size\":{},\"send_buffered_bytes\":{},\"recv_buffered_bytes\":{},\"peak_send_buffered_bytes\":{},\"vm_hwm_kib\":{},\"vm_rss_kib\":{}}}",
         app_bytes,
         secs * 1000.0,
         goodput_mib_s,
@@ -209,6 +219,8 @@ fn print_client_json(
         stats.bytes_received,
         stats.packets_retransmitted,
         retx_rate,
+        stats.fec_parity_sent,
+        stats.fec_recovered,
         wire_overhead_ratio,
         pkt_amplification,
         stats.cwnd_bytes,

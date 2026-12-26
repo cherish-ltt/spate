@@ -14,6 +14,7 @@ use tokio::time;
 
 use self::send::PendingTx;
 use super::auto_tune::AutoTuneWindow;
+use super::fec::{FecDecoder, FecEncoder};
 use super::handle::{
     CloseInfo, ConnCmd, Connection, ConnectionIngress, ConnectionInner, ConnectionMetrics,
 };
@@ -246,6 +247,8 @@ struct ConnectionActor {
     stream_send_limit: usize,
     retired_recv_credits: FxHashMap<u64, (Arc<StreamShared>, usize)>,
     pacer: BytePacer,
+    fec_encoder: FecEncoder,
+    fec_decoder: FecDecoder,
     config: EndpointConfig,
     is_server: bool,
     is_connected: bool,
@@ -362,6 +365,8 @@ impl ConnectionActor {
             stream_send_limit: stream_send_limit(initial_send_limit, 0),
             retired_recv_credits: FxHashMap::default(),
             pacer: BytePacer::new(now),
+            fec_encoder: FecEncoder::default(),
+            fec_decoder: FecDecoder::default(),
             config,
             is_server,
             is_connected,

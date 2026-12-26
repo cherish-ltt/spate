@@ -195,6 +195,11 @@ impl BbrState {
         self.pacing_rate_bps
     }
 
+    #[inline]
+    pub(super) fn loss_rate(&self) -> f64 {
+        self.loss_rate_ewma
+    }
+
     /// Returns `true` when queuing delay indicates real bottleneck buffer buildup.
     #[inline]
     pub(super) fn is_queue_building(

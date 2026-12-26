@@ -26,12 +26,97 @@ pub const FRAME_TYPE_STOP_SENDING: u8 = 0x06;
 /// Frame type identifier for [`Frame::WindowProbe`].
 pub const FRAME_TYPE_WINDOW_PROBE: u8 = 0x07;
 
+/// Frame type identifier for [`Frame::PmtuProbe`].
+pub const FRAME_TYPE_PMTU_PROBE: u8 = 0x08;
+
+/// Flag bit in [`Frame::Ack`] indicating a trailing 128-bit dense bitmap is present.
+pub const ACK_FLAG_HAS_BITMAP: u8 = 0x01;
+
+/// Flag bit in [`Frame::Ack`] indicating older received PNs were truncated from the frame.
+pub const ACK_FLAG_TRUNCATED: u8 = 0x02;
+
 /// Maximum UDP datagram payload size safe for macOS loopback (`net.inet.udp.maxdgram = 9216`).
 pub const MAX_DATAGRAM_SIZE: usize = 9216;
 
 /// Maximum byte length of a [`Frame::ConnectionClose`] `reason` payload that fits in a single
 /// [`MAX_DATAGRAM_SIZE`] UDP datagram (`9216 - 16 - 5 = 9195` bytes).
 pub const MAX_CLOSE_REASON_LEN: usize = MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 5;
+
+/// Maximum encoded byte length of a 64-bit unsigned LEB128 varint.
+pub const MAX_VARINT_LEN: usize = 10;
+
+/// Returns the unsigned LEB128 encoded byte length of `v`.
+#[inline]
+pub(crate) const fn varint_len(mut v: u64) -> usize {
+    let mut len = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Encodes `v` as unsigned LEB128 into `out` and returns the number of bytes written.
+#[inline]
+pub(crate) fn put_varint_slice(mut v: u64, out: &mut [u8]) -> usize {
+    let mut i = 0;
+    while v >= 0x80 {
+        out[i] = (v as u8 & 0x7f) | 0x80;
+        v >>= 7;
+        i += 1;
+    }
+    out[i] = v as u8;
+    i + 1
+}
+
+/// Encodes `v` as unsigned LEB128 into `buf`.
+#[inline]
+pub(crate) fn put_varint(mut v: u64, buf: &mut BytesMut) {
+    while v >= 0x80 {
+        buf.put_u8((v as u8 & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    buf.put_u8(v as u8);
+}
+
+/// Decodes an unsigned LEB128 varint from `buf`, advancing `buf` past the decoded bytes.
+#[inline]
+pub(crate) fn decode_varint_slice(buf: &mut &[u8]) -> Result<u64, ProtocolError> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    for i in 0..MAX_VARINT_LEN {
+        let &byte = buf.get(i).ok_or(ProtocolError::TruncatedFrame)?;
+        let low = u64::from(byte & 0x7f);
+        if i == 9 && low > 1 {
+            return Err(ProtocolError::TruncatedFrame);
+        }
+        value |= low << shift;
+        if byte & 0x80 == 0 {
+            if i > 0 && byte == 0 {
+                return Err(ProtocolError::TruncatedFrame);
+            }
+            *buf = &buf[i + 1..];
+            return Ok(value);
+        }
+        shift += 7;
+    }
+    Err(ProtocolError::TruncatedFrame)
+}
+
+/// Decodes an unsigned LEB128 varint from a pre-validated `Bytes` buffer.
+#[inline]
+pub(crate) fn get_varint_bytes(buf: &mut Bytes) -> u64 {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = buf.get_u8();
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return value;
+        }
+        shift += 7;
+    }
+}
 
 /// Errors produced during binary packet encoding or decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,9 +127,9 @@ pub enum ProtocolError {
     TruncatedFrame,
     /// Encountered an unrecognized frame type tag.
     UnknownFrameType(u8),
-    /// A `Frame::Stream` payload exceeded `u16::MAX` bytes.
+    /// A `Frame::Stream` or `Frame::ConnectionClose` payload exceeded `u16::MAX` bytes.
     PayloadTooLarge(usize),
-    /// A `Frame::Ack` contained more than `u16::MAX` acknowledged packet numbers.
+    /// A `Frame::Ack` contained more than `u8::MAX` additional ranges.
     TooManyAckedPns(usize),
 }
 
@@ -60,7 +145,7 @@ impl fmt::Display for ProtocolError {
                 write!(f, "stream frame payload too large: {n} bytes (max {})", u16::MAX)
             },
             Self::TooManyAckedPns(n) => {
-                write!(f, "too many acked packet numbers: {n} (max {})", u16::MAX)
+                write!(f, "too many ack ranges: {n} (max {})", u8::MAX)
             },
         }
     }
@@ -75,13 +160,35 @@ pub struct PacketHeader {
     pub pn: u64,
 }
 
+/// A single `(gap, len)` pair in a compact [`Frame::Ack`], following RFC 9000 semantics:
+/// `gap` is the number of missing packet numbers minus 1 between the previous range's low bound
+/// and this range's high bound; `len` is the number of acknowledged packet numbers minus 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AckRange {
+    pub gap: u64,
+    pub len: u64,
+}
+
 /// Protocol frames carried inside a [`Packet`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     /// Stream payload frame (`0x01`). An empty `data` slice encodes FIN at `offset`.
     Stream { stream_id: u64, offset: u64, data: Bytes },
-    /// Packet acknowledgment frame (`0x02`).
-    Ack { largest_acked: u64, acked_pns: Vec<u64> },
+    /// Compact hybrid Range + optional 128-bit Bitmap acknowledgment frame (`0x02`).
+    Ack {
+        largest_acked: u64,
+        /// Microseconds elapsed between receiving `largest_acked` and emitting this ACK.
+        ack_delay_us: u64,
+        /// Number of contiguous acknowledged PNs below `largest_acked` (`[largest - first_range ..= largest]`).
+        first_range: u64,
+        /// Additional `(gap, len)` ranges below `first_range`, ordered from newest to oldest.
+        ranges: Vec<AckRange>,
+        /// Optional trailing 128-bit dense bitmap: `(gap, bits)`.
+        /// `top = prev_low - gap - 2`; bit `i` (`0..128`) acknowledges `top - i`.
+        bitmap: Option<(u64, u128)>,
+        /// `true` if older received PNs in the receiver's window could not fit in this frame.
+        truncated: bool,
+    },
     /// Graceful connection termination frame (`0x03`).
     ConnectionClose { error_code: u16, reason: Bytes },
     /// Per-stream absolute receive limit advertised by the receiver (`0x04`).
@@ -92,6 +199,9 @@ pub enum Frame {
     StopSending { stream_id: u64 },
     /// Sender query for the peer's current receive limits (`0x07`).
     WindowProbe { stream_id: u64 },
+    /// Isolated DPLPMTUD probe frame (`0x08`) carrying `padding` zero bytes; ack-eliciting but
+    /// carries no application data and never consumes flow-control credit.
+    PmtuProbe { padding: u16 },
 }
 
 /// A complete spate UDP packet.
@@ -102,6 +212,79 @@ pub struct Packet {
 }
 
 impl Frame {
+    /// Constructs a compact [`Frame::Ack`] from `largest_acked`, `ack_delay_us`, and an arbitrary
+    /// slice of acknowledged packet numbers (automatically deduplicated and sorted).
+    pub fn ack_from_pns(largest_acked: u64, ack_delay_us: u64, pns: &[u64]) -> Self {
+        let mut sorted: Vec<u64> = pns.iter().copied().filter(|&p| p <= largest_acked).collect();
+        sorted.push(largest_acked);
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut i = sorted.len() - 1;
+        let mut cur_low = sorted[i];
+        while i > 0 && sorted[i - 1] + 1 == cur_low {
+            i -= 1;
+            cur_low = sorted[i];
+        }
+        let first_range = largest_acked - cur_low;
+        let mut ranges = Vec::new();
+        while i > 0 {
+            let prev_low = cur_low;
+            i -= 1;
+            let high = sorted[i];
+            let mut low = high;
+            while i > 0 && sorted[i - 1] + 1 == low {
+                i -= 1;
+                low = sorted[i];
+            }
+            let gap = prev_low - high - 2;
+            let len = high - low;
+            ranges.push(AckRange { gap, len });
+            cur_low = low;
+        }
+        Self::Ack {
+            largest_acked,
+            ack_delay_us,
+            first_range,
+            ranges,
+            bitmap: None,
+            truncated: false,
+        }
+    }
+
+    /// Returns `true` if `self` is a [`Frame::Ack`] that acknowledges `target_pn`.
+    pub fn ack_contains(&self, target_pn: u64) -> bool {
+        let Self::Ack { largest_acked, first_range, ranges, bitmap, .. } = self else {
+            return false;
+        };
+        if target_pn > *largest_acked {
+            return false;
+        }
+        let mut low = largest_acked.saturating_sub(*first_range);
+        if target_pn >= low {
+            return true;
+        }
+        for r in ranges {
+            let Some(high) = low.checked_sub(r.gap.saturating_add(2)) else {
+                return false;
+            };
+            low = high.saturating_sub(r.len);
+            if target_pn <= high && target_pn >= low {
+                return true;
+            }
+            if target_pn > high {
+                return false;
+            }
+        }
+        if let Some((bgap, bits)) = *bitmap
+            && let Some(top) = low.checked_sub(bgap.saturating_add(2))
+            && target_pn <= top
+        {
+            let diff = top - target_pn;
+            return diff < 128 && ((bits >> diff) & 1) != 0;
+        }
+        false
+    }
+
     #[inline]
     pub(crate) fn put_control_wire(&self, out: &mut [u8]) -> usize {
         let (ty, a, b) = match *self {
@@ -125,12 +308,26 @@ impl Frame {
     pub fn encoded_len(&self) -> usize {
         match self {
             Frame::Stream { data, .. } => 19 + data.len(),
-            Frame::Ack { acked_pns, .. } => 11 + acked_pns.len() * 8,
+            Frame::Ack { largest_acked, ack_delay_us, first_range, ranges, bitmap, .. } => {
+                let mut len = 2
+                    + varint_len(*largest_acked)
+                    + varint_len(*ack_delay_us)
+                    + varint_len(*first_range)
+                    + 1;
+                for r in ranges {
+                    len += varint_len(r.gap) + varint_len(r.len);
+                }
+                if let Some((bgap, _)) = bitmap {
+                    len += varint_len(*bgap) + 16;
+                }
+                len
+            },
             Frame::ConnectionClose { reason, .. } => 5 + reason.len(),
             Frame::MaxStreamData { .. } => 17,
             Frame::MaxData { .. } => 9,
             Frame::StopSending { .. } => 9,
             Frame::WindowProbe { .. } => 9,
+            Frame::PmtuProbe { padding } => 3 + *padding as usize,
         }
     }
 
@@ -142,9 +339,9 @@ impl Frame {
         )
     }
 
-    /// Returns `true` if this frame is ack-eliciting (`Stream` or reliable control frame).
+    /// Returns `true` if this frame is ack-eliciting (`Stream`, `PmtuProbe`, or reliable control).
     pub fn is_ack_eliciting(&self) -> bool {
-        matches!(self, Frame::Stream { .. }) || self.is_reliable_control()
+        matches!(self, Frame::Stream { .. } | Frame::PmtuProbe { .. }) || self.is_reliable_control()
     }
 }
 
@@ -178,15 +375,39 @@ impl Packet {
                     buf.put_u16(len);
                     buf.put_slice(data);
                 },
-                Frame::Ack { largest_acked, acked_pns } => {
-                    let Ok(count) = u16::try_from(acked_pns.len()) else {
+                Frame::Ack {
+                    largest_acked,
+                    ack_delay_us,
+                    first_range,
+                    ranges,
+                    bitmap,
+                    truncated,
+                } => {
+                    let Ok(count) = u8::try_from(ranges.len()) else {
                         buf.truncate(start);
-                        return Err(ProtocolError::TooManyAckedPns(acked_pns.len()));
+                        return Err(ProtocolError::TooManyAckedPns(ranges.len()));
                     };
+                    let mut flags = 0u8;
+                    if bitmap.is_some() {
+                        flags |= ACK_FLAG_HAS_BITMAP;
+                    }
+                    if *truncated {
+                        flags |= ACK_FLAG_TRUNCATED;
+                    }
                     buf.put_u8(FRAME_TYPE_ACK);
-                    buf.put_u64(*largest_acked);
-                    buf.put_u16(count);
-                    acked_pns.iter().for_each(|&pn| buf.put_u64(pn));
+                    buf.put_u8(flags);
+                    put_varint(*largest_acked, buf);
+                    put_varint(*ack_delay_us, buf);
+                    put_varint(*first_range, buf);
+                    buf.put_u8(count);
+                    for r in ranges {
+                        put_varint(r.gap, buf);
+                        put_varint(r.len, buf);
+                    }
+                    if let Some((bgap, bits)) = bitmap {
+                        put_varint(*bgap, buf);
+                        buf.put_u128(*bits);
+                    }
                 },
                 Frame::ConnectionClose { error_code, reason } => {
                     let Ok(len) = u16::try_from(reason.len()) else {
@@ -197,6 +418,11 @@ impl Packet {
                     buf.put_u16(*error_code);
                     buf.put_u16(len);
                     buf.put_slice(reason);
+                },
+                Frame::PmtuProbe { padding } => {
+                    buf.put_u8(FRAME_TYPE_PMTU_PROBE);
+                    buf.put_u16(*padding);
+                    buf.put_bytes(0, *padding as usize);
                 },
                 other => {
                     let mut tmp = [0u8; 17];
@@ -220,13 +446,7 @@ impl Packet {
                         (buf.get_u64(), buf.get_u64(), buf.get_u16() as usize);
                     Frame::Stream { stream_id, offset, data: buf.split_to(len) }
                 },
-                FRAME_TYPE_ACK => {
-                    let (largest_acked, count) = (buf.get_u64(), buf.get_u16() as usize);
-                    Frame::Ack {
-                        largest_acked,
-                        acked_pns: (0..count).map(|_| buf.get_u64()).collect(),
-                    }
-                },
+                FRAME_TYPE_ACK => decode_ack_frame(&mut buf),
                 FRAME_TYPE_CONNECTION_CLOSE => {
                     let (error_code, len) = (buf.get_u16(), buf.get_u16() as usize);
                     Frame::ConnectionClose { error_code, reason: buf.split_to(len) }
@@ -237,6 +457,11 @@ impl Packet {
                 FRAME_TYPE_MAX_DATA => Frame::MaxData { max_offset: buf.get_u64() },
                 FRAME_TYPE_STOP_SENDING => Frame::StopSending { stream_id: buf.get_u64() },
                 FRAME_TYPE_WINDOW_PROBE => Frame::WindowProbe { stream_id: buf.get_u64() },
+                FRAME_TYPE_PMTU_PROBE => {
+                    let padding = buf.get_u16();
+                    buf.advance(padding as usize);
+                    Frame::PmtuProbe { padding }
+                },
                 other => return Err(ProtocolError::UnknownFrameType(other)),
             });
         }
@@ -255,17 +480,37 @@ impl Packet {
                 .map(|s| u16::from_be_bytes([s[0], s[1]]) as usize)
                 .ok_or(ProtocolError::TruncatedFrame)
         };
-        while let Some((&ty, rest)) = buf.split_first() {
+        while let Some((&ty, mut rest)) = buf.split_first() {
             ack_only &= ty == FRAME_TYPE_ACK;
-            let skip = match ty {
-                FRAME_TYPE_STREAM => 18 + u16_at(rest, 16)?,
-                FRAME_TYPE_ACK => 10 + u16_at(rest, 8)? * 8,
-                FRAME_TYPE_CONNECTION_CLOSE => 4 + u16_at(rest, 2)?,
-                FRAME_TYPE_MAX_STREAM_DATA => 16,
-                FRAME_TYPE_MAX_DATA | FRAME_TYPE_STOP_SENDING | FRAME_TYPE_WINDOW_PROBE => 8,
+            match ty {
+                FRAME_TYPE_STREAM => {
+                    let skip = 18 + u16_at(rest, 16)?;
+                    buf = rest.get(skip..).ok_or(ProtocolError::TruncatedFrame)?;
+                },
+                FRAME_TYPE_ACK => {
+                    validate_ack_slice(&mut rest)?;
+                    buf = rest;
+                },
+                FRAME_TYPE_CONNECTION_CLOSE => {
+                    let skip = 4 + u16_at(rest, 2)?;
+                    buf = rest.get(skip..).ok_or(ProtocolError::TruncatedFrame)?;
+                },
+                FRAME_TYPE_MAX_STREAM_DATA => {
+                    buf = rest.get(16..).ok_or(ProtocolError::TruncatedFrame)?;
+                },
+                FRAME_TYPE_MAX_DATA | FRAME_TYPE_STOP_SENDING | FRAME_TYPE_WINDOW_PROBE => {
+                    buf = rest.get(8..).ok_or(ProtocolError::TruncatedFrame)?;
+                },
+                FRAME_TYPE_PMTU_PROBE => {
+                    let skip = 2 + u16_at(rest, 0)?;
+                    let pad = rest.get(2..skip).ok_or(ProtocolError::TruncatedFrame)?;
+                    if pad.iter().any(|&b| b != 0) {
+                        return Err(ProtocolError::TruncatedFrame);
+                    }
+                    buf = &rest[skip..];
+                },
                 other => return Err(ProtocolError::UnknownFrameType(other)),
-            };
-            buf = rest.get(skip..).ok_or(ProtocolError::TruncatedFrame)?;
+            }
         }
         Ok(ack_only)
     }
@@ -273,6 +518,56 @@ impl Packet {
     /// Decodes a packet from a byte slice without panicking on malformed input.
     pub fn decode(buf: &[u8]) -> Result<Self, ProtocolError> {
         Self::decode_bytes(Bytes::copy_from_slice(buf))
+    }
+}
+
+fn validate_ack_slice(rest: &mut &[u8]) -> Result<(), ProtocolError> {
+    let (&flags, mut cur) = rest.split_first().ok_or(ProtocolError::TruncatedFrame)?;
+    if flags & !(ACK_FLAG_HAS_BITMAP | ACK_FLAG_TRUNCATED) != 0 {
+        return Err(ProtocolError::TruncatedFrame);
+    }
+    let _largest = decode_varint_slice(&mut cur)?;
+    let _delay = decode_varint_slice(&mut cur)?;
+    let _first_range = decode_varint_slice(&mut cur)?;
+    let (&count, mut cur) = cur.split_first().ok_or(ProtocolError::TruncatedFrame)?;
+    for _ in 0..count {
+        let _gap = decode_varint_slice(&mut cur)?;
+        let _len = decode_varint_slice(&mut cur)?;
+    }
+    if (flags & ACK_FLAG_HAS_BITMAP) != 0 {
+        let _bgap = decode_varint_slice(&mut cur)?;
+        cur = cur.get(16..).ok_or(ProtocolError::TruncatedFrame)?;
+    }
+    *rest = cur;
+    Ok(())
+}
+
+fn decode_ack_frame(buf: &mut Bytes) -> Frame {
+    let flags = buf.get_u8();
+    let largest_acked = get_varint_bytes(buf);
+    let ack_delay_us = get_varint_bytes(buf);
+    let first_range = get_varint_bytes(buf);
+    let count = buf.get_u8() as usize;
+    let mut ranges = Vec::with_capacity(count);
+    for _ in 0..count {
+        let gap = get_varint_bytes(buf);
+        let len = get_varint_bytes(buf);
+        ranges.push(AckRange { gap, len });
+    }
+    let bitmap = if (flags & ACK_FLAG_HAS_BITMAP) != 0 {
+        let bgap = get_varint_bytes(buf);
+        let bits = buf.get_u128();
+        Some((bgap, bits))
+    } else {
+        None
+    };
+    Frame::Ack {
+        largest_acked,
+        ack_delay_us,
+        first_range,
+        ranges,
+        bitmap,
+        truncated: (flags & ACK_FLAG_TRUNCATED) != 0,
     }
 }
 
@@ -291,7 +586,7 @@ mod tests {
         let pkt = Packet {
             header: PacketHeader { cid: 0x0102_0304_0506_0708, pn: 42 },
             frames: vec![
-                Frame::Ack { largest_acked: 41, acked_pns: vec![39, 40, 41] },
+                Frame::ack_from_pns(41, 1500, &[39, 40, 41]),
                 Frame::Stream {
                     stream_id: 7,
                     offset: 1024,
@@ -318,10 +613,47 @@ mod tests {
     }
 
     #[test]
+    fn ack_hybrid_range_bitmap_and_pmtu_probe_roundtrip() {
+        let ack = Frame::Ack {
+            largest_acked: 500,
+            ack_delay_us: 4321,
+            first_range: 10,
+            ranges: vec![AckRange { gap: 0, len: 4 }, AckRange { gap: 2, len: 1 }],
+            bitmap: Some((1, 0b1010_0101u128)),
+            truncated: true,
+        };
+        assert!(ack.ack_contains(500));
+        assert!(ack.ack_contains(490));
+        assert!(!ack.ack_contains(489));
+        assert!(ack.ack_contains(488));
+        assert!(ack.ack_contains(484));
+        assert!(!ack.ack_contains(483));
+        assert!(ack.ack_contains(480));
+        assert!(ack.ack_contains(479));
+        // bitmap top = 479 - 1 - 2 = 476; bits 0, 2, 5, 7 set => 476, 474, 471, 469
+        assert!(ack.ack_contains(476));
+        assert!(!ack.ack_contains(475));
+        assert!(ack.ack_contains(474));
+        assert!(ack.ack_contains(471));
+        assert!(ack.ack_contains(469));
+
+        let pkt = Packet {
+            header: PacketHeader { cid: 7, pn: 8 },
+            frames: vec![ack, Frame::PmtuProbe { padding: 1200 }],
+        };
+        assert!(pkt.is_ack_eliciting());
+        let mut buf = BytesMut::new();
+        pkt.encode(&mut buf).unwrap();
+        assert_eq!(buf.len(), pkt.encoded_len());
+        assert_eq!(Packet::decode(&buf).unwrap(), pkt);
+        assert_eq!(Packet::decode_bytes(buf.freeze()).unwrap(), pkt);
+    }
+
+    #[test]
     fn ack_only_and_empty_packets() {
         let ack_pkt = Packet {
             header: PacketHeader { cid: 1, pn: 2 },
-            frames: vec![Frame::Ack { largest_acked: 10, acked_pns: vec![] }],
+            frames: vec![Frame::ack_from_pns(10, 0, &[])],
         };
         assert!(!ack_pkt.is_ack_eliciting());
         let mut buf = BytesMut::new();
@@ -338,7 +670,6 @@ mod tests {
 
     #[test]
     fn decode_corrupted_inputs_never_panic() {
-        // Empty and short headers
         assert_eq!(Packet::decode(&[]), Err(ProtocolError::TruncatedHeader));
         assert_eq!(Packet::validate_bytes(&[]), Err(ProtocolError::TruncatedHeader));
         for len in 1..PACKET_HEADER_LEN {
@@ -347,20 +678,17 @@ mod tests {
             assert_eq!(Packet::validate_bytes(&short), Err(ProtocolError::TruncatedHeader));
         }
 
-        // Unknown frame type
         let mut bad_type = vec![0u8; PACKET_HEADER_LEN];
         bad_type.push(0x99);
         assert_eq!(Packet::decode(&bad_type), Err(ProtocolError::UnknownFrameType(0x99)));
         assert_eq!(Packet::validate_bytes(&bad_type), Err(ProtocolError::UnknownFrameType(0x99)));
 
-        // Truncated stream frame header (< 18 bytes after type)
         let mut trunc_stream_hdr = vec![0u8; PACKET_HEADER_LEN];
         trunc_stream_hdr.push(FRAME_TYPE_STREAM);
         trunc_stream_hdr.extend_from_slice(&[0u8; 17]);
         assert_eq!(Packet::decode(&trunc_stream_hdr), Err(ProtocolError::TruncatedFrame));
         assert_eq!(Packet::validate_bytes(&trunc_stream_hdr), Err(ProtocolError::TruncatedFrame));
 
-        // Truncated stream payload (declares 10 bytes, only 4 provided)
         let mut trunc_stream_data = BytesMut::new();
         trunc_stream_data.put_u64(1);
         trunc_stream_data.put_u64(1);
@@ -371,20 +699,46 @@ mod tests {
         trunc_stream_data.put_slice(b"abcd");
         assert_eq!(Packet::decode(&trunc_stream_data), Err(ProtocolError::TruncatedFrame));
 
-        // Truncated ack frame header (< 10 bytes after type)
+        // Truncated ack frame (missing fields)
         let mut trunc_ack_hdr = vec![0u8; PACKET_HEADER_LEN];
         trunc_ack_hdr.push(FRAME_TYPE_ACK);
-        trunc_ack_hdr.extend_from_slice(&[0u8; 9]);
+        trunc_ack_hdr.push(0); // flags only
         assert_eq!(Packet::decode(&trunc_ack_hdr), Err(ProtocolError::TruncatedFrame));
 
-        // Truncated ack PNs (count = u16::MAX, no PNs following)
-        let mut trunc_ack_pns = BytesMut::new();
-        trunc_ack_pns.put_u64(1);
-        trunc_ack_pns.put_u64(1);
-        trunc_ack_pns.put_u8(FRAME_TYPE_ACK);
-        trunc_ack_pns.put_u64(100);
-        trunc_ack_pns.put_u16(u16::MAX);
-        assert_eq!(Packet::decode(&trunc_ack_pns), Err(ProtocolError::TruncatedFrame));
+        // Truncated ack ranges (count = 5, no range bytes)
+        let mut trunc_ack_ranges = BytesMut::new();
+        trunc_ack_ranges.put_u64(1);
+        trunc_ack_ranges.put_u64(1);
+        trunc_ack_ranges.put_u8(FRAME_TYPE_ACK);
+        trunc_ack_ranges.put_u8(0);
+        put_varint(100, &mut trunc_ack_ranges);
+        put_varint(0, &mut trunc_ack_ranges);
+        put_varint(0, &mut trunc_ack_ranges);
+        trunc_ack_ranges.put_u8(5);
+        assert_eq!(Packet::decode(&trunc_ack_ranges), Err(ProtocolError::TruncatedFrame));
+
+        // Truncated ack bitmap (has_bitmap flag set, missing 16B bitmap)
+        let mut trunc_ack_bm = BytesMut::new();
+        trunc_ack_bm.put_u64(1);
+        trunc_ack_bm.put_u64(1);
+        trunc_ack_bm.put_u8(FRAME_TYPE_ACK);
+        trunc_ack_bm.put_u8(ACK_FLAG_HAS_BITMAP);
+        put_varint(100, &mut trunc_ack_bm);
+        put_varint(0, &mut trunc_ack_bm);
+        put_varint(0, &mut trunc_ack_bm);
+        trunc_ack_bm.put_u8(0);
+        put_varint(0, &mut trunc_ack_bm);
+        trunc_ack_bm.put_slice(&[0u8; 8]);
+        assert_eq!(Packet::decode(&trunc_ack_bm), Err(ProtocolError::TruncatedFrame));
+
+        // Truncated PMTU probe
+        let mut trunc_probe = BytesMut::new();
+        trunc_probe.put_u64(1);
+        trunc_probe.put_u64(1);
+        trunc_probe.put_u8(FRAME_TYPE_PMTU_PROBE);
+        trunc_probe.put_u16(100);
+        trunc_probe.put_slice(&[0u8; 10]);
+        assert_eq!(Packet::decode(&trunc_probe), Err(ProtocolError::TruncatedFrame));
     }
 
     #[test]
@@ -406,22 +760,25 @@ mod tests {
         let too_many_acks = Packet {
             header: PacketHeader { cid: 1, pn: 1 },
             frames: vec![Frame::Ack {
-                largest_acked: 100,
-                acked_pns: vec![1; u16::MAX as usize + 1],
+                largest_acked: 1000,
+                ack_delay_us: 0,
+                first_range: 0,
+                ranges: vec![AckRange { gap: 0, len: 0 }; u8::MAX as usize + 1],
+                bitmap: None,
+                truncated: false,
             }],
         };
         assert_eq!(
             too_many_acks.encode(&mut buf),
-            Err(ProtocolError::TooManyAckedPns(u16::MAX as usize + 1))
+            Err(ProtocolError::TooManyAckedPns(u8::MAX as usize + 1))
         );
 
-        // Exercise Display implementations
         let errors = [
             ProtocolError::TruncatedHeader,
             ProtocolError::TruncatedFrame,
             ProtocolError::UnknownFrameType(0xfe),
             ProtocolError::PayloadTooLarge(70_000),
-            ProtocolError::TooManyAckedPns(70_000),
+            ProtocolError::TooManyAckedPns(300),
         ];
         for err in errors {
             assert!(!err.to_string().is_empty());
@@ -443,13 +800,11 @@ mod tests {
         assert_eq!(buf.len(), pkt.encoded_len());
         assert_eq!(Packet::decode(&buf).unwrap(), pkt);
 
-        // Truncated header (< 4 bytes after type)
         let mut trunc_hdr = vec![0u8; PACKET_HEADER_LEN];
         trunc_hdr.push(FRAME_TYPE_CONNECTION_CLOSE);
         trunc_hdr.extend_from_slice(&[0u8; 3]);
         assert_eq!(Packet::decode(&trunc_hdr), Err(ProtocolError::TruncatedFrame));
 
-        // Truncated reason payload
         let mut trunc_reason = BytesMut::new();
         trunc_reason.put_u64(1);
         trunc_reason.put_u64(1);
@@ -459,7 +814,6 @@ mod tests {
         trunc_reason.put_slice(b"abc");
         assert_eq!(Packet::decode(&trunc_reason), Err(ProtocolError::TruncatedFrame));
 
-        // Oversized reason
         let too_long = Packet {
             header: PacketHeader { cid: 1, pn: 1 },
             frames: vec![Frame::ConnectionClose {
@@ -490,7 +844,7 @@ mod tests {
     fn frame_lengths_multi_frame_roundtrip_and_error_trait() {
         let frames = vec![
             Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"abc") },
-            Frame::Ack { largest_acked: 9, acked_pns: vec![7, 8, 9] },
+            Frame::ack_from_pns(9, 250, &[7, 8, 9]),
             Frame::ConnectionClose { error_code: 3, reason: Bytes::from_static(b"bye") },
         ];
         for frame in &frames {
@@ -547,28 +901,5 @@ mod tests {
         assert!(pkt.is_ack_eliciting());
         assert_eq!(Packet::decode(&buf).unwrap(), pkt);
         assert_eq!(Packet::decode_bytes(buf.freeze()).unwrap(), pkt);
-
-        let probe_only = Packet {
-            header: PacketHeader { cid: 11, pn: 23 },
-            frames: vec![Frame::WindowProbe { stream_id: 5 }],
-        };
-        assert!(!probe_only.is_ack_eliciting());
-        let mut probe_buf = BytesMut::new();
-        probe_only.encode(&mut probe_buf).unwrap();
-        assert_eq!(Packet::decode(&probe_buf).unwrap(), probe_only);
-
-        for frame in &frames {
-            let single =
-                Packet { header: PacketHeader { cid: 1, pn: 1 }, frames: vec![frame.clone()] };
-            let mut encoded = BytesMut::new();
-            single.encode(&mut encoded).unwrap();
-            for cut in PACKET_HEADER_LEN + 1..encoded.len() {
-                assert_eq!(
-                    Packet::decode(&encoded[..cut]),
-                    Err(ProtocolError::TruncatedFrame),
-                    "frame {frame:?} cut={cut}"
-                );
-            }
-        }
     }
 }

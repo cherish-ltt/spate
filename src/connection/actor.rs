@@ -25,7 +25,7 @@ use crate::budget::{
     INITIAL_PEER_STREAM_WINDOW, SEND_CONN_FLOOR,
 };
 use crate::endpoint::{BatchPool, EndpointConfig, PktBatch, recv_datagram_into_slab};
-use crate::protocol::Frame;
+use crate::protocol::{Frame, Packet};
 use crate::stream::{
     ConnFlowShared, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd, stream_send_limit,
 };
@@ -187,6 +187,7 @@ struct ConnectionActor {
     metrics: Arc<ConnectionMetrics>,
     last_activity: Instant,
     pmtu: PmtuState,
+    retx_queue: VecDeque<Packet>,
     ready_send_streams: VecDeque<u64>,
     pending_max_stream_data: BTreeSet<u64>,
     pending_stop_sending: BTreeSet<u64>,
@@ -299,6 +300,7 @@ impl ConnectionActor {
             metrics: metrics.clone(),
             last_activity: now,
             pmtu,
+            retx_queue: VecDeque::new(),
             ready_send_streams: VecDeque::new(),
             pending_max_stream_data: BTreeSet::new(),
             pending_stop_sending: BTreeSet::new(),
@@ -351,7 +353,9 @@ impl ConnectionActor {
 
     #[inline]
     fn pacing_deadline(&mut self, now: Instant) -> Option<Instant> {
-        if self.ready_send_streams.is_empty() || !self.can_send_more() {
+        let has_work = !self.retx_queue.is_empty()
+            || (!self.ready_send_streams.is_empty() && self.can_send_more());
+        if !has_work {
             return None;
         }
         self.pacer.next_ready_at(now, self.reliability.srtt(), self.reliability.cwnd_bytes())
@@ -382,19 +386,45 @@ impl ConnectionActor {
             let ack_delay = self.config.ack_delay;
             let pto = self.reliability.pto_timeout(self.config.rto, ack_delay);
             self.pmtu.check_timeout(now, pto);
-            let mode = if self.reliability.srtt().is_none() {
-                PtoMode::InitialProbe
+            let has_srtt = self.reliability.srtt().is_some();
+            // 1. Standard RFC 9002 RACK time-based loss detection for pn < largest_acked.
+            if has_srtt {
+                let fast_retx = self.reliability.collect_fast_retransmissions(self.cid, now, true);
+                if !fast_retx.is_empty() {
+                    self.retx_queue.extend(fast_retx);
+                    self.drain_retx_queue(now, 32, false).await;
+                    self.sync_reliability_metrics();
+                    return false;
+                }
+            }
+            // 2. PTO probe (bounded to 1-2 oldest packets with bounded pacer exemption).
+            // RFC 9002 §6.2.1: once srtt is known, arm PTO relative to the last ack-eliciting
+            // packet so normal in-flight queuing never causes spurious bulk PTO bursts.
+            let pto_anchor = if has_srtt {
+                self.reliability.inflight_packets.last_key_value().map(|(_, (t, _, _))| *t)
             } else {
-                PtoMode::Adaptive
+                self.reliability.inflight_packets.first_key_value().map(|(_, (t, _, _))| *t)
             };
-            let retransmit =
-                self.reliability.collect_expired_retransmissions_inner(self.cid, now, pto, mode);
-            let pkts = if retransmit.is_empty() {
-                self.reliability.collect_tail_probe(self.cid, now, ack_delay)
-            } else {
-                retransmit
-            };
-            self.send_retransmissions_batch(pkts, now).await;
+            let pto_expired = pto_anchor.is_some_and(|t| now.saturating_duration_since(t) >= pto);
+            if pto_expired {
+                let mode = if has_srtt { PtoMode::Adaptive } else { PtoMode::InitialProbe };
+                let probes = self
+                    .reliability
+                    .collect_expired_retransmissions_inner(self.cid, now, pto, mode);
+                if !probes.is_empty() {
+                    let count = probes.len().min(2);
+                    self.retx_queue.extend(probes);
+                    self.drain_retx_queue(now, count, true).await;
+                }
+            } else if has_srtt {
+                // 3. TLP single tail probe when idle at tail before PTO expires.
+                let tlp_probe = self.reliability.collect_tail_probe(self.cid, now, ack_delay);
+                if !tlp_probe.is_empty() {
+                    let count = tlp_probe.len().min(1);
+                    self.retx_queue.extend(tlp_probe);
+                    self.drain_retx_queue(now, count, true).await;
+                }
+            }
             self.sync_reliability_metrics();
         } else if self.keep_alive_deadline().is_some_and(|deadline| now >= deadline) {
             // 复用已通告的上限，不增加流控信用。仅收到回包才为本次探测续期。
@@ -465,7 +495,12 @@ impl ConnectionActor {
             self.drain_write_cmds(None);
             self.process_stream_signals();
             let send_now = Instant::now();
-            if !self.ready_send_streams.is_empty()
+            if !self.retx_queue.is_empty() {
+                self.drain_retx_queue(send_now, 32, false).await;
+                self.sync_reliability_metrics();
+            }
+            if self.retx_queue.is_empty()
+                && !self.ready_send_streams.is_empty()
                 && self.can_send_more()
                 && self.can_pace_send(send_now)
             {
@@ -487,10 +522,14 @@ impl ConnectionActor {
 
             let ack_delay = self.config.ack_delay;
             let pacing_deadline = self.pacing_deadline(now);
+            let loss_time_deadline = self.reliability.next_loss_time();
+            let pto_anchor = if self.reliability.srtt().is_some() {
+                self.reliability.inflight_packets.last_key_value().map(|(_, (t, _, _))| *t)
+            } else {
+                self.reliability.inflight_packets.first_key_value().map(|(_, (t, _, _))| *t)
+            };
             let pto_deadline =
-                self.reliability.inflight_packets.first_key_value().map(|(_, (t, _, _))| {
-                    *t + self.reliability.pto_timeout(self.config.rto, ack_delay)
-                });
+                pto_anchor.map(|t| t + self.reliability.pto_timeout(self.config.rto, ack_delay));
             let tlp_deadline = if self.reliability.tlp_probe_done {
                 None
             } else {
@@ -503,6 +542,7 @@ impl ConnectionActor {
             };
             let next_deadline = pacing_deadline
                 .into_iter()
+                .chain(loss_time_deadline)
                 .chain(pto_deadline)
                 .chain(tlp_deadline)
                 .chain(self.config.idle_timeout.and_then(|t| self.last_activity.checked_add(t)))
@@ -583,7 +623,7 @@ impl ConnectionActor {
                         self.flush_control_frames(Instant::now()).await;
                     }
                 }
-                _ = tokio::task::yield_now(), if !self.ready_send_streams.is_empty() && self.can_send_more() && pacing_deadline.is_none() => {}
+                _ = tokio::task::yield_now(), if (!self.retx_queue.is_empty() || (!self.ready_send_streams.is_empty() && self.can_send_more())) && pacing_deadline.is_none() => {}
             }
         }
     }
@@ -711,6 +751,7 @@ impl ConnectionActor {
 
     fn is_flushed(&self) -> bool {
         self.reliability.inflight_len() == 0
+            && self.retx_queue.is_empty()
             && self.write_rx.is_empty()
             && self.pending_stop_sending.is_empty()
             && self.ready_send_streams.is_empty()

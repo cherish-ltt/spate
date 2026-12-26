@@ -99,18 +99,21 @@ impl ConnectionActor {
         {
             self.maybe_send_pmtu_probe(now).await;
         }
+        // Drain pending ACK/control frames once before entering the batched data loop so
+        // normal bulk data still takes the sendmmsg batch path instead of falling back to
+        // single-packet syscalls whenever an ACK is pending.
         if !self.pending_max_stream_data.is_empty()
             || !self.pending_stop_sending.is_empty()
             || self.pending_max_data
             || self.reliability.has_pending_acks()
         {
-            for _ in 0..budget {
-                if !self.can_send_more() || !self.can_pace_send(now) {
-                    break;
-                }
-                let Some(stream_id) = self.ready_send_streams.pop_front() else { break };
+            if let Some(stream_id) = self.ready_send_streams.pop_front() {
                 self.send_one_from_stream(stream_id, now).await;
             }
+            if budget <= 1 || !self.can_send_more() || !self.can_pace_send(now) {
+                return;
+            }
+            self.drain_ready_streams_batched(now, budget - 1).await;
             return;
         }
         self.drain_ready_streams_batched(now, budget).await;
@@ -168,19 +171,8 @@ impl ConnectionActor {
             self.tx_batch = queued;
             return;
         }
-        let is_tail = queued.last().is_some_and(|p| p.is_fin)
-            || (self.ready_send_streams.is_empty()
-                && self.reliability.inflight_len() + queued.len() <= 12);
-        let tail_copies = self.tail_dup_copies(is_tail);
-        let tail_info = (tail_copies > 0).then(|| {
-            let last = queued.last().expect("non-empty");
-            (last.pn, last.stream_id, last.offset, last.data.clone())
-        });
         self.flush_tx_batch(&mut queued, now).await;
         self.tx_batch = queued;
-        if let Some((primary_pn, sid, off, payload)) = tail_info {
-            self.emit_tail_dups((primary_pn, sid, off), &payload, tail_copies, now).await;
-        }
     }
 
     async fn flush_tx_batch(&mut self, queued: &mut Vec<PendingTx>, now: Instant) {
@@ -267,17 +259,6 @@ impl ConnectionActor {
         }
     }
 
-    #[inline]
-    fn tail_dup_copies(&self, allow_tail: bool) -> usize {
-        if allow_tail && !self.reliability.is_congested() {
-            usize::from(self.reliability.loss_ewma > 580)
-                + usize::from(self.reliability.loss_ewma > 420)
-                + usize::from(self.reliability.loss_ewma > 220)
-        } else {
-            0
-        }
-    }
-
     pub(super) async fn send_one_from_stream(&mut self, stream_id: u64, now: Instant) {
         let (frame, is_fin) = match self.next_stream_frame_capped(stream_id, usize::MAX) {
             StreamSendOutcome::Frame(f, fin) => (f, fin),
@@ -330,10 +311,7 @@ impl ConnectionActor {
                 StreamSendOutcome::Empty => {},
             }
         }
-        let is_tail = fin_cnt > 0
-            || (self.ready_send_streams.is_empty() && self.reliability.inflight_len() <= 12);
-        let tail_copies = self.tail_dup_copies(is_tail);
-        self.emit_coalesced_fast(frames, (max_frames_bytes, used, tail_copies), now).await;
+        self.emit_coalesced_fast(frames, (max_frames_bytes, used), now).await;
         for &sid in &fin_sids[..fin_cnt] {
             self.retire_if_done(sid);
         }
@@ -342,7 +320,7 @@ impl ConnectionActor {
     async fn emit_coalesced_fast(
         &mut self,
         mut frames: Vec<Frame>,
-        (max_frames_bytes, used, tail_copies): (usize, usize, usize),
+        (max_frames_bytes, used): (usize, usize),
         now: Instant,
     ) {
         let pn = self.reliability.alloc_pn();
@@ -373,29 +351,7 @@ impl ConnectionActor {
         if self.filter_allows_pkt(pn, &frames[..stream_frames_cnt], &wire[pos..pos + tlen]) {
             self.send_slice_raw(&wire[..pos + tlen], now, true).await;
         }
-        for _ in 0..tail_copies {
-            let dup_pn = self.reliability.alloc_pn();
-            if self.filter_allows_pkt(dup_pn, &frames[..stream_frames_cnt], &[]) {
-                wire[8..16].copy_from_slice(&dup_pn.to_be_bytes());
-                self.send_slice_raw(&wire[..pos], now, true).await;
-            }
-            self.register_tail_dup((pn, dup_pn), now, pos, &frames[..stream_frames_cnt]);
-        }
         self.reliability.insert_inflight(pn, now, pos + tlen, frames);
-    }
-
-    fn register_tail_dup(
-        &mut self,
-        (primary_pn, dup_pn): (u64, u64),
-        now: Instant,
-        wire_bytes: usize,
-        frames: &[Frame],
-    ) {
-        let mut df = self.reliability.frame_vec();
-        df.extend_from_slice(frames);
-        self.reliability.insert_inflight(dup_pn, now, wire_bytes, df);
-        let gid = *self.reliability.dup_group.entry(primary_pn).or_insert(primary_pn);
-        self.reliability.dup_group.insert(dup_pn, gid);
     }
 
     fn build_stream_trailer(
@@ -428,9 +384,6 @@ impl ConnectionActor {
         let Frame::Stream { stream_id: sid, offset: off, data } = frame else {
             return;
         };
-        let is_tail = data.is_empty()
-            || (self.ready_send_streams.is_empty() && self.reliability.inflight_len() <= 12);
-        let tail_copies = self.tail_dup_copies(is_tail);
         let max_udp = (35 + self.pmtu.chunk_size.max(data.len())).min(MAX_DATAGRAM_SIZE);
         let pn = self.reliability.alloc_pn();
         let hdr =
@@ -455,49 +408,44 @@ impl ConnectionActor {
             )
             .await;
         }
-        if tail_copies > 0 {
-            let Frame::Stream { data: payload, .. } = inflight[0].clone() else { return };
-            self.emit_tail_dups((pn, sid, off), &payload, tail_copies, now).await;
-        }
         self.reliability.insert_inflight(pn, now, 35 + dlen + tlen, inflight);
     }
 
-    async fn emit_tail_dups(
+    /// Drains the high-priority retransmission queue through the unified `BytePacer`.
+    /// When `bypass_pacer` is true (bounded to 1-2 PTO/TLP probes), skips the pacer gate
+    /// to prevent stop-and-wait deadlock while still accounting tokens via `pacer.on_sent`.
+    pub(super) async fn drain_retx_queue(
         &mut self,
-        (primary_pn, sid, off): (u64, u64, u64),
-        data: &Bytes,
-        copies: usize,
         now: Instant,
+        budget: usize,
+        bypass_pacer: bool,
     ) {
-        for _ in 0..copies {
-            let dup_pn = self.reliability.alloc_pn();
-            let frame = Frame::Stream { stream_id: sid, offset: off, data: data.clone() };
-            if self.filter_allows_pkt(dup_pn, std::slice::from_ref(&frame), &[]) {
-                let hdr = stream_wire_header(
-                    PacketHeader { cid: self.cid, pn: dup_pn },
-                    sid,
-                    off,
-                    data.len() as u16,
-                );
-                let iov = [IoSlice::new(&hdr), IoSlice::new(data)];
-                self.send_iov_wire(&iov, (35 + data.len(), true), now).await;
-            }
-            self.register_tail_dup(
-                (primary_pn, dup_pn),
-                now,
-                35 + data.len(),
-                std::slice::from_ref(&frame),
-            );
-        }
-    }
-
-    pub(super) async fn send_retransmissions_batch(&mut self, pkts: Vec<Packet>, now: Instant) {
-        if pkts.is_empty() {
+        if self.retx_queue.is_empty() || budget == 0 {
             return;
         }
         let base = self.pmtu.chunk_size.max(1);
+        let srtt = self.reliability.srtt();
+        let cwnd = self.reliability.cwnd_bytes();
+        let limit = budget.min(UDP_TX_BATCH_MAX);
         let mut batch_pkts: Vec<Packet> = Vec::new();
-        for pkt in pkts {
+        let mut sent = 0usize;
+
+        while sent < limit {
+            if !bypass_pacer && !self.pacer.ready(now, srtt, cwnd) {
+                break;
+            }
+            let Some(mut pkt) = self.retx_queue.pop_front() else {
+                break;
+            };
+            // Skip packets already retired (e.g. acknowledged via alias/sibling while queued).
+            if !self.reliability.inflight_packets.contains_key(&pkt.header.pn) {
+                self.reliability.recycle_frame_vec(pkt.frames);
+                continue;
+            }
+            // Assign a fresh PN right at wire transmission time so packets that waited in
+            // `retx_queue` are not falsely declared lost by ACK-gap thresholds while queued.
+            pkt.header.pn = self.reliability.reassign_inflight_pn(pkt.header.pn, now);
+            sent += 1;
             let single_fits = matches!(
                 pkt.frames.as_slice(),
                 [Frame::Stream { data, .. }] if data.len() <= base && data.len() <= u16::MAX as usize
@@ -507,6 +455,11 @@ impl ConnectionActor {
                     self.config.outbound_filter.as_ref().is_none_or(|f| f(&pkt, self.peer_addr));
                 self.metrics.retx.fetch_add(1, Ordering::Relaxed);
                 if allowed {
+                    let wire_len = match pkt.frames.as_slice() {
+                        [Frame::Stream { data, .. }] => 35 + data.len(),
+                        _ => 0,
+                    };
+                    self.pacer.on_sent(now, wire_len, srtt, cwnd);
                     batch_pkts.push(pkt);
                     if batch_pkts.len() == UDP_TX_BATCH_MAX {
                         self.flush_retx_batch(&mut batch_pkts, now).await;
@@ -522,7 +475,7 @@ impl ConnectionActor {
         self.flush_retx_batch(&mut batch_pkts, now).await;
     }
 
-    async fn flush_retx_batch(&mut self, batch: &mut Vec<Packet>, now: Instant) {
+    async fn flush_retx_batch(&mut self, batch: &mut Vec<Packet>, _now: Instant) {
         if batch.is_empty() {
             return;
         }
@@ -539,9 +492,6 @@ impl ConnectionActor {
         }
         let (pkts_sent, bytes_sent) = self.send_batch_wire(&items[..count]).await;
         if pkts_sent > 0 {
-            let srtt = self.reliability.srtt();
-            let cwnd = self.reliability.cwnd_bytes();
-            self.pacer.on_sent(now, bytes_sent as usize, srtt, cwnd);
             self.metrics.pkts_sent.fetch_add(pkts_sent, Ordering::Relaxed);
             self.metrics.bytes_sent.fetch_add(bytes_sent, Ordering::Relaxed);
         }

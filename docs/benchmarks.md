@@ -182,6 +182,35 @@ A 为主线 `4122d11`，B 为 `v0.3.2026122516` 的发版候选。实测后按 U
 - 10ms、16 MiB 前 80 样本/版为 `837.75 → 762.57 ms`（−8.97%）。再按 `BAAB ABBA ABBA BAAB` 测 80 样本/版，为 `838.94 → 822.17 ms`（−2.00%）。合计 160 样本/版，耗时 **−6.04%**，吞吐 `19.07 → 20.30 MiB/s`（**+6.43%**）。超过 `AGENTS.md` §11.9 的 5% 波动范围，方向为变快，不据此宣称性能提升。
 - 其余 14 项各 20 样本/版。全部 17 项中最大耗时增幅为 50ms、128 KiB 的 +2.00%（吞吐 −1.96%）。共计 1200 个交错样本，无剔除。独立 RTT 黑盒的窗口断言波动见下节。
 
+### 2.10 OrbStack Debian 13 隔离 `tc netem` 广域网弱网基线（100 Mbps 瓶颈，100–200ms × 1%–20% 丢包，3 轮重复）
+
+基于 `origin/main`（`a74b2d5`，`v0.3.2026122516`，Rust `1.101.0`），使用独立 `ip netns` + veth pair（`MTU = 1500B`，`tc clsact u32` 静默丢弃 `MF=1` IPv4 分片以还原真实公网不可分片路径，`tc netem rate 100mbit limit 10000`，静态 ARP，全量 SHA-256 端到端校验），通过 `./scripts/orb_wan_bench.sh --mode matrix --rate-mbps 100 --rounds 3 --duration-secs 5 --json-out docs/wan_baseline_main.json` 在 OrbStack Debian 13（`7.2.12-orbstack` arm64、`release`、`--example wan_netem_bench`）锁定主验收基线（完整逐轮 JSON 见 `docs/wan_baseline_main.json`）：
+
+- **汇总口径**：
+  - **全矩阵几何平均有效吞吐 (`geomean_goodput_mib_s`)**：**`6.938 MiB/s`**（`58.20 Mbps`；`data` 8 档 `7.256 MiB/s`，`bidir` 4 档 `6.343 MiB/s`）；
+  - **全矩阵平均重传率 / 双向总字节放大比**：`13.86%` / `1.221x`；
+  - 延迟为双向对称 `RTT / 2`；`data` 8 档仅数据方向注入丢包，`bidir` 4 档双向同率丢包；每轮持续推流 `5s` 后 `finish()` + `flush()`。
+
+| 场景 (RTT/丢包/方向) | 交付量 / 耗时 | Goodput 中位数 (min–max) | 折合 Mbps | 重传率 `retx/sent` (vs 丢包倍数) | 单向/双向字节放大 `wire/app` | `pkts_sent` / `retx` | `srtt` / `final_cwnd` | 峰值 RSS (C/S) | 峰值缓冲 (Send/Recv) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `100ms/1%/data` | 62.44 MiB / 6.43s | **9.595 MiB/s** (8.651–9.724) | 80.49 | 5.95% (5.95x) | 1.091x / 1.107x | 51591 / 2704 | 109.9ms / 2575KiB | 20.9 / 12.5 MiB | 16.00 / 6.28 MiB |
+| `100ms/5%/data` | 56.56 MiB / 6.32s | **9.175 MiB/s** (8.950–9.535) | 76.97 | 8.76% (1.75x) | 1.125x / 1.143x | 49098 / 4567 | 106.1ms / 3189KiB | 21.1 / 13.5 MiB | 16.00 / 6.93 MiB |
+| `100ms/10%/data` | 55.06 MiB / 6.32s | **8.763 MiB/s** (8.563–9.016) | 73.51 | 12.93% (1.29x) | 1.179x / 1.199x | 50040 / 6645 | 104.3ms / 2967KiB | 20.9 / 15.2 MiB | 16.00 / 8.56 MiB |
+| `100ms/20%/data` | 49.50 MiB / 6.12s | **8.062 MiB/s** (7.568–8.398) | 67.63 | 22.57% (1.13x) | 1.324x / 1.344x | 50530 / 11698 | 104.9ms / 3055KiB | 20.8 / 20.0 MiB | 16.00 / 12.51 MiB |
+| `200ms/1%/data` | 52.75 MiB / 6.46s | **8.340 MiB/s** (7.825–9.062) | 69.96 | 2.37% (2.37x) | 1.051x / 1.070x | 42384 / 1323 | 228.6ms / 6164KiB | 35.3 / 16.7 MiB | 32.00 / 11.28 MiB |
+| `200ms/5%/data` | 44.06 MiB / 6.42s | **6.815 MiB/s** (6.739–6.863) | 57.17 | 8.25% (1.65x) | 1.118x / 1.135x | 38068 / 3141 | 211.1ms / 4941KiB | 20.7 / 16.6 MiB | 16.00 / 7.73 MiB |
+| `200ms/10%/data` | 37.69 MiB / 6.69s | **5.632 MiB/s** (4.860–5.807) | 47.24 | 12.37% (1.24x) | 1.171x / 1.187x | 33772 / 4190 | 206.9ms / 4320KiB | 20.8 / 15.7 MiB | 16.00 / 9.04 MiB |
+| `200ms/20%/data` | 24.62 MiB / 6.38s | **3.859 MiB/s** (3.205–4.512) | 32.37 | 22.50% (1.12x) | 1.322x / 1.341x | 24906 / 5587 | 205.1ms / 3053KiB | 19.8 / 14.8 MiB | 16.00 / 9.06 MiB |
+| `100ms/5%/bidir` | 58.19 MiB / 6.57s | **8.860 MiB/s** (8.061–9.472) | 74.32 | 9.97% (1.99x) | 1.140x / 1.157x | 50729 / 5057 | 105.5ms / 2571KiB | 36.1 / 14.5 MiB | 32.00 / 7.52 MiB |
+| `100ms/20%/bidir` | 41.88 MiB / 6.66s | **6.316 MiB/s** (5.349–6.645) | 52.99 | 31.90% (1.60x) | 1.505x / 1.526x | 47350 / 15180 | 105.8ms / 2332KiB | 20.7 / 19.7 MiB | 16.00 / 7.95 MiB |
+| `200ms/5%/bidir` | 40.50 MiB / 6.54s | **6.180 MiB/s** (6.058–6.346) | 51.84 | 10.49% (2.10x) | 1.146x / 1.164x | 35524 / 3728 | 204.8ms / 4866KiB | 20.3 / 14.7 MiB | 16.00 / 7.87 MiB |
+| `200ms/10%/bidir` | 28.50 MiB / 6.09s | **4.679 MiB/s** (4.472–5.340) | 39.25 | 18.26% (1.83x) | 1.255x / 1.274x | 27156 / 4773 | 205.0ms / 3516KiB | 20.5 / 13.7 MiB | 16.00 / 6.65 MiB |
+
+> **关键诊断观察**：
+> 1. **100 Mbps 瓶颈下超发与假重传放大**：`100ms/1%/data` 在 100 Mbps 瓶颈下重传率高达 `5.95%`（丢包率的 `5.95x`），`final_cwnd = 2575 KiB`（约 `2× BDP`）、`srtt` 膨胀至 `109.9ms`；`200ms/1%/data` `final_cwnd = 6164 KiB`（约 `2.5× BDP`）、`srtt` 膨胀至 `228.6ms` 且客户端发送缓冲峰值冲高至 `32 MiB`（RSS `35.3 MiB`）；
+> 2. **4 档双向丢包重传与放大显著**：`100ms/5%/bidir` 重传 `9.97%`（`1.99x`）、`200ms/5%/bidir` 重传 `10.49%`（`2.10x`）、`100ms/20%/bidir` 重传高达 `31.90%`、双向总字节放大 `1.526x`；
+> 3. **Linux 缺 `IP_PMTUDISC_DO` 分片雪崩**：开启 `--allow-frag` 放行未置 DF 位的 IPv4 分片时，4096B/9181B DPLPMTUD 探测包被拆片误判成功，5% 丢包下触发 `89.25%` 重传风暴与 `0.259 MiB/s` 崩盘。
+
 ## 3. 带 RTT 黑盒测试实测
 
 ### 3.1 发版前验证（`tests/blackbox_rtt_test.rs`）
@@ -352,4 +381,9 @@ cargo run --release --example inflight_mem_probe
 
 # 限时阶梯压力测试（约 100 秒，需显式开启）
 cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1
+
+# OrbStack Debian 13 隔离 tc netem 广域网弱网基准（8+4 矩阵，默认 100Mbps 限速，3 轮重复，支持 --compare 对比基线）
+./scripts/orb_wan_bench.sh --mode matrix --rate-mbps 100 --rounds 3 --duration-secs 5 --json-out /tmp/wan_current.json --compare docs/wan_baseline_main.json
+# 不限速对照模式（--rate-mbps 0）或快速单档验证（例如 200ms RTT × 10% 双向丢包）
+./scripts/orb_wan_bench.sh --mode single --rtt 200 --loss 10 --loss-dir bidir --rate-mbps 100 --rounds 3 --duration-secs 5
 ```

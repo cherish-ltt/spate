@@ -193,7 +193,7 @@ impl Connection {
 
     /// Binds a new local UDP socket at `bind_addr` and migrates this connection to it.
     pub async fn migrate(&self, bind_addr: SocketAddr) -> io::Result<SocketAddr> {
-        let new_socket = UdpSocket::bind(bind_addr).await?;
+        let new_socket = crate::endpoint::bind_udp_socket(bind_addr)?;
         let new_local_addr = new_socket.local_addr()?;
         self.migrate_socket(new_socket).await?;
         Ok(new_local_addr)

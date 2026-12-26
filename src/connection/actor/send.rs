@@ -6,8 +6,7 @@ use std::time::Instant;
 use bytes::{Bytes, BytesMut};
 
 use super::ConnectionActor;
-use super::wire::{put_ack_wire, stream_wire_header};
-use crate::connection::reliability::MAX_ACK_PNS_PER_FRAME;
+use super::wire::{MAX_ACK_WIRE_LEN, stream_wire_header};
 use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet, PacketHeader};
 use crate::stream::StreamWriteCmd;
 use crate::udp_batch::{BatchSendItem, UDP_TX_BATCH_MAX};
@@ -23,7 +22,7 @@ pub(super) struct PendingTx {
 
 #[derive(Debug)]
 pub(super) enum StreamSendOutcome {
-    Frame(Frame, Option<usize>, bool),
+    Frame(Frame, bool),
     Blocked,
     Empty,
 }
@@ -92,11 +91,18 @@ impl ConnectionActor {
     }
 
     pub(super) async fn drain_ready_streams(&mut self, now: Instant, budget: usize) {
+        if self
+            .ready_send_streams
+            .front()
+            .and_then(|sid| self.streams.get(sid))
+            .is_some_and(|s| s.queued_bytes >= self.pmtu.chunk_size)
+        {
+            self.maybe_send_pmtu_probe(now).await;
+        }
         if !self.pending_max_stream_data.is_empty()
             || !self.pending_stop_sending.is_empty()
             || self.pending_max_data
             || self.reliability.has_pending_acks()
-            || self.pmtu.next_target().is_some()
         {
             for _ in 0..budget {
                 if !self.can_send_more() || !self.can_pace_send(now) {
@@ -128,34 +134,19 @@ impl ConnectionActor {
                 break;
             }
             let Some(stream_id) = self.ready_send_streams.pop_front() else { break };
-            let (frame, armed_probe, is_fin) =
-                match self.next_stream_frame_capped(stream_id, self.pmtu.next_target(), usize::MAX)
-                {
-                    StreamSendOutcome::Frame(f, p, fin) => (f, p, fin),
-                    StreamSendOutcome::Blocked => {
-                        self.sync_flow_probe(Some(now), false);
-                        continue;
-                    },
-                    StreamSendOutcome::Empty => continue,
-                };
-            // Coalesce tiny multi-stream frames or handle PMTU probe via existing single-packet path.
-            if armed_probe.is_some()
-                || (!self.ready_send_streams.is_empty()
-                    && frame.encoded_len() + 20 <= max_frames_bytes)
-            {
+            let (frame, is_fin) = match self.next_stream_frame_capped(stream_id, usize::MAX) {
+                StreamSendOutcome::Frame(f, fin) => (f, fin),
+                StreamSendOutcome::Blocked => {
+                    self.sync_flow_probe(Some(now), false);
+                    continue;
+                },
+                StreamSendOutcome::Empty => continue,
+            };
+            // Coalesce tiny multi-stream frames via single-packet path.
+            if !self.ready_send_streams.is_empty() && frame.encoded_len() + 20 <= max_frames_bytes {
                 self.flush_tx_batch(&mut queued, now).await;
-                if armed_probe.is_none()
-                    && !self.ready_send_streams.is_empty()
-                    && frame.encoded_len() + 20 <= max_frames_bytes
-                {
-                    self.send_coalesced_streams((stream_id, frame, is_fin), max_frames_bytes, now)
-                        .await;
-                } else {
-                    self.send_stream_frame_packet(frame, armed_probe, now).await;
-                    if is_fin {
-                        self.retire_if_done(stream_id);
-                    }
-                }
+                self.send_coalesced_streams((stream_id, frame, is_fin), max_frames_bytes, now)
+                    .await;
                 inflight_add = 0;
                 continue;
             }
@@ -240,7 +231,6 @@ impl ConnectionActor {
     pub(super) fn next_stream_frame_capped(
         &mut self,
         stream_id: u64,
-        probe_target: Option<usize>,
         max_data_cap: usize,
     ) -> StreamSendOutcome {
         let Some(state) = self.streams.get_mut(&stream_id) else {
@@ -256,24 +246,21 @@ impl ConnectionActor {
                 self.blocked_send_streams.insert(stream_id);
                 return StreamSendOutcome::Blocked;
             }
-            let probe_target = probe_target.filter(|&t| state.queued_bytes >= t);
-            let limit = probe_target.unwrap_or(self.pmtu.chunk_size).max(1);
-            let limit = limit.min(avail as usize).min(max_data_cap).max(1);
+            let limit = self.pmtu.chunk_size.max(1).min(avail as usize).min(max_data_cap).max(1);
             let data = Self::pop_stream_chunk(&mut state.send_queue, &mut self.merge_slab, limit);
             state.queued_bytes = state.queued_bytes.saturating_sub(data.len());
-            let armed_probe = probe_target.filter(|&t| data.len() == t);
             let offset = state.send_offset;
             state.send_offset += data.len() as u64;
             self.conn_data_sent = self.conn_data_sent.saturating_add(data.len() as u64);
             state.in_ready_queue = false;
             state.enqueue_ready(stream_id, &mut self.ready_send_streams);
-            StreamSendOutcome::Frame(Frame::Stream { stream_id, offset, data }, armed_probe, false)
+            StreamSendOutcome::Frame(Frame::Stream { stream_id, offset, data }, false)
         } else if state.fin_queued && !state.fin_sent {
             state.fin_queued = false;
             state.fin_sent = true;
             state.in_ready_queue = false;
             let frame = Frame::Stream { stream_id, offset: state.send_offset, data: Bytes::new() };
-            StreamSendOutcome::Frame(frame, None, true)
+            StreamSendOutcome::Frame(frame, true)
         } else {
             state.in_ready_queue = false;
             StreamSendOutcome::Empty
@@ -292,25 +279,21 @@ impl ConnectionActor {
     }
 
     pub(super) async fn send_one_from_stream(&mut self, stream_id: u64, now: Instant) {
-        let (frame, armed_probe, is_fin) =
-            match self.next_stream_frame_capped(stream_id, self.pmtu.next_target(), usize::MAX) {
-                StreamSendOutcome::Frame(f, p, fin) => (f, p, fin),
-                StreamSendOutcome::Blocked => {
-                    self.sync_flow_probe(Some(now), false);
-                    return;
-                },
-                StreamSendOutcome::Empty => return,
-            };
+        let (frame, is_fin) = match self.next_stream_frame_capped(stream_id, usize::MAX) {
+            StreamSendOutcome::Frame(f, fin) => (f, fin),
+            StreamSendOutcome::Blocked => {
+                self.sync_flow_probe(Some(now), false);
+                return;
+            },
+            StreamSendOutcome::Empty => return,
+        };
         let max_frames_bytes =
             (19 + self.pmtu.chunk_size).min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN);
-        if armed_probe.is_none()
-            && !self.ready_send_streams.is_empty()
-            && frame.encoded_len() + 20 <= max_frames_bytes
-        {
+        if !self.ready_send_streams.is_empty() && frame.encoded_len() + 20 <= max_frames_bytes {
             self.send_coalesced_streams((stream_id, frame, is_fin), max_frames_bytes, now).await;
             return;
         }
-        self.send_stream_frame_packet(frame, armed_probe, now).await;
+        self.send_stream_frame_packet(frame, now).await;
         if is_fin {
             self.retire_if_done(stream_id);
         }
@@ -334,8 +317,8 @@ impl ConnectionActor {
         while used + 20 <= max_frames_bytes && frames.len() < 128 {
             let Some(sid) = self.ready_send_streams.pop_front() else { break };
             let cap = max_frames_bytes - used - 19;
-            match self.next_stream_frame_capped(sid, None, cap) {
-                StreamSendOutcome::Frame(f, _, is_fin) => {
+            match self.next_stream_frame_capped(sid, cap) {
+                StreamSendOutcome::Frame(f, is_fin) => {
                     used += f.encoded_len();
                     frames.push(f);
                     if is_fin && fin_cnt < fin_sids.len() {
@@ -385,6 +368,7 @@ impl ConnectionActor {
             max_frames_bytes.saturating_sub(used),
             &mut wire[pos..],
             &mut frames,
+            now,
         );
         if self.filter_allows_pkt(pn, &frames[..stream_frames_cnt], &wire[pos..pos + tlen]) {
             self.send_slice_raw(&wire[..pos + tlen], now, true).await;
@@ -419,15 +403,15 @@ impl ConnectionActor {
         avail: usize,
         out: &mut [u8],
         inflight: &mut Vec<Frame>,
+        now: Instant,
     ) -> usize {
         let cap_bytes = avail.min(out.len());
         let mut tlen = 0usize;
-        if cap_bytes >= 19 {
-            let mut pns = [0u64; MAX_ACK_PNS_PER_FRAME];
-            let cap = ((cap_bytes - 11) / 8).min(MAX_ACK_PNS_PER_FRAME);
-            if let Some((lg, cnt)) = self.reliability.take_ack_pns_slice(cap, true, &mut pns) {
-                tlen += put_ack_wire(&mut out[tlen..], lg, &pns[..cnt]);
-            }
+        if cap_bytes >= 16
+            && let Some(n) =
+                self.reliability.encode_ack_wire(now, cap_bytes.min(MAX_ACK_WIRE_LEN), out)
+        {
+            tlen += n;
         }
         while cap_bytes.saturating_sub(tlen) >= 17
             && let Some(ctrl) = self.pop_pending_control_frame()
@@ -440,18 +424,13 @@ impl ConnectionActor {
         tlen
     }
 
-    async fn send_stream_frame_packet(
-        &mut self,
-        frame: Frame,
-        probe_target: Option<usize>,
-        now: Instant,
-    ) {
+    async fn send_stream_frame_packet(&mut self, frame: Frame, now: Instant) {
         let Frame::Stream { stream_id: sid, offset: off, data } = frame else {
             return;
         };
         let is_tail = data.is_empty()
             || (self.ready_send_streams.is_empty() && self.reliability.inflight_len() <= 12);
-        let tail_copies = self.tail_dup_copies(is_tail && probe_target.is_none());
+        let tail_copies = self.tail_dup_copies(is_tail);
         let max_udp = (35 + self.pmtu.chunk_size.max(data.len())).min(MAX_DATAGRAM_SIZE);
         let pn = self.reliability.alloc_pn();
         let hdr =
@@ -462,6 +441,7 @@ impl ConnectionActor {
             max_udp.saturating_sub(35 + data.len()),
             &mut trailer,
             &mut inflight,
+            now,
         );
         let dlen = data.len();
         inflight.insert(0, Frame::Stream { stream_id: sid, offset: off, data });
@@ -480,10 +460,6 @@ impl ConnectionActor {
             self.emit_tail_dups((pn, sid, off), &payload, tail_copies, now).await;
         }
         self.reliability.insert_inflight(pn, now, 35 + dlen + tlen, inflight);
-        if let Some(target) = probe_target {
-            self.pmtu.probe = Some((pn, target));
-            self.pmtu.attempts = self.pmtu.attempts.saturating_add(1);
-        }
     }
 
     async fn emit_tail_dups(
@@ -589,7 +565,6 @@ impl ConnectionActor {
         if let Some((_, _, frames)) = self.reliability.remove_inflight(retransmit.header.pn) {
             self.reliability.recycle_frame_vec(frames);
         }
-        self.pmtu.on_probe_loss(self.reliability.loss_ewma, self.reliability.is_congested());
         let split = self.config.max_chunk_size.max(1);
         for frame in retransmit.frames {
             match frame {

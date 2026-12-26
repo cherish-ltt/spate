@@ -94,10 +94,11 @@ impl ControllableAckPeer {
                             };
                             Some(Packet {
                                 header: PacketHeader { cid, pn },
-                                frames: vec![Frame::Ack {
-                                    largest_acked: pkt.header.pn,
-                                    acked_pns: vec![pkt.header.pn],
-                                }],
+                                frames: vec![Frame::ack_from_pns(
+                                    pkt.header.pn,
+                                    0,
+                                    &[pkt.header.pn],
+                                )],
                             })
                         } else {
                             None

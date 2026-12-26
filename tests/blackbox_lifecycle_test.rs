@@ -780,7 +780,7 @@ fn lifecycle_protocol_all_frame_variants_roundtrip() {
         header: PacketHeader { cid: 0x1122_3344_5566_7788, pn: 77 },
         frames: vec![
             Frame::Stream { stream_id: 1, offset: 2, data: Bytes::from_static(b"data") },
-            Frame::Ack { largest_acked: 9, acked_pns: vec![8, 9] },
+            Frame::ack_from_pns(9, 100, &[8, 9]),
             Frame::ConnectionClose { error_code: 7, reason: Bytes::from_static(b"reason") },
             Frame::MaxStreamData { stream_id: 1, max_offset: 4096 },
             Frame::MaxData { max_offset: 8192 },
@@ -797,7 +797,7 @@ fn lifecycle_protocol_all_frame_variants_roundtrip() {
         Packet::decode_bytes(buf.clone().freeze()).expect("decode_bytes all frames"),
         packet
     );
-    assert!(!Frame::Ack { largest_acked: 1, acked_pns: vec![1] }.is_reliable_control());
+    assert!(!Frame::ack_from_pns(1, 0, &[1]).is_reliable_control());
     assert!(Frame::MaxStreamData { stream_id: 1, max_offset: 1 }.is_reliable_control());
     assert!(Frame::MaxData { max_offset: 1 }.is_reliable_control());
     assert!(Frame::StopSending { stream_id: 1 }.is_reliable_control());

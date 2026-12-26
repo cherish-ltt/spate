@@ -22,7 +22,7 @@ use super::pmtu::PmtuState;
 use super::reliability::{PtoMode, ReliabilityState};
 use crate::budget::{
     AUTO_TUNE_BASE_BYTES, BudgetPool, BudgetSnapshot, INITIAL_PEER_CONN_WINDOW,
-    INITIAL_PEER_STREAM_WINDOW, RECV_CONN_FLOOR, SEND_CONN_FLOOR,
+    INITIAL_PEER_STREAM_WINDOW, SEND_CONN_FLOOR,
 };
 use crate::endpoint::{BatchPool, EndpointConfig, PktBatch, recv_datagram_into_slab};
 use crate::protocol::Frame;
@@ -259,8 +259,7 @@ impl ConnectionActor {
         let initial_send_limit =
             config.max_send_buffer_bytes.map_or(SEND_CONN_FLOOR, |c| SEND_CONN_FLOOR.min(c)).max(1);
         let initial_recv_window =
-            config.max_conn_recv_bytes.map_or(RECV_CONN_FLOOR, |c| RECV_CONN_FLOOR.min(c)).max(1)
-                as u64;
+            flow::initial_recv_window(budget_pool.snapshot(), config.max_conn_recv_bytes) as u64;
         let initial_max_cwnd = config.max_inflight_bytes.unwrap_or(AUTO_TUNE_BASE_BYTES);
         let reliability = ReliabilityState::new(
             config.initial_cwnd_bytes,
@@ -382,6 +381,7 @@ impl ConnectionActor {
         if self.reliability.inflight_len() > 0 {
             let ack_delay = self.config.ack_delay;
             let pto = self.reliability.pto_timeout(self.config.rto, ack_delay);
+            self.pmtu.check_timeout(now, pto);
             let mode = if self.reliability.srtt().is_none() {
                 PtoMode::InitialProbe
             } else {

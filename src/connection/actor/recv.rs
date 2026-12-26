@@ -7,13 +7,15 @@ use socket2::SockAddr;
 
 use super::{CloseInfo, ConnectionActor};
 use crate::budget::RECV_STREAM_FLOOR;
-use crate::connection::reliability::MAX_ACK_PNS_PER_FRAME;
+use crate::connection::reliability::{AckInput, MAX_ACK_RANGES};
 use crate::endpoint::{
     InboundDatagram, OWN_SOCKET_IDX, PktBatch, drain_slab_burst, recycle_pkt_batch, take_pkt_batch,
 };
 use crate::protocol::{
-    FRAME_TYPE_ACK, FRAME_TYPE_CONNECTION_CLOSE, FRAME_TYPE_MAX_DATA, FRAME_TYPE_MAX_STREAM_DATA,
+    ACK_FLAG_HAS_BITMAP, ACK_FLAG_TRUNCATED, AckRange, FRAME_TYPE_ACK, FRAME_TYPE_CONNECTION_CLOSE,
+    FRAME_TYPE_MAX_DATA, FRAME_TYPE_MAX_STREAM_DATA, FRAME_TYPE_PMTU_PROBE,
     FRAME_TYPE_STOP_SENDING, FRAME_TYPE_STREAM, FRAME_TYPE_WINDOW_PROBE, PACKET_HEADER_LEN, Packet,
+    get_varint_bytes,
 };
 
 impl ConnectionActor {
@@ -131,18 +133,45 @@ impl ConnectionActor {
     }
 
     fn retire_ack_bytes(&mut self, buf: &mut Bytes, now: Instant) {
-        let (largest_acked, count) = (buf.get_u64(), buf.get_u16() as usize);
-        let (mut stack, mut heap) = ([0u64; MAX_ACK_PNS_PER_FRAME], Vec::new());
-        let acked_pns = if count <= MAX_ACK_PNS_PER_FRAME {
-            stack[..count].fill_with(|| buf.get_u64());
+        let flags = buf.get_u8();
+        let largest_acked = get_varint_bytes(buf);
+        let ack_delay_us = get_varint_bytes(buf);
+        let first_range = get_varint_bytes(buf);
+        let count = buf.get_u8() as usize;
+        let mut stack = [AckRange { gap: 0, len: 0 }; MAX_ACK_RANGES];
+        let mut heap = Vec::new();
+        let ranges: &[AckRange] = if count <= MAX_ACK_RANGES {
+            for slot in &mut stack[..count] {
+                *slot = AckRange { gap: get_varint_bytes(buf), len: get_varint_bytes(buf) };
+            }
             &stack[..count]
         } else {
-            heap.extend((0..count).map(|_| buf.get_u64()));
+            heap.reserve(count);
+            for _ in 0..count {
+                heap.push(AckRange { gap: get_varint_bytes(buf), len: get_varint_bytes(buf) });
+            }
             &heap
         };
-        let newly = self.reliability.retire_ack_frame((largest_acked, acked_pns), now, true);
+        let bitmap = if (flags & ACK_FLAG_HAS_BITMAP) != 0 {
+            let bgap = get_varint_bytes(buf);
+            let bits = buf.get_u128();
+            Some((bgap, bits))
+        } else {
+            None
+        };
+        let ack = AckInput {
+            largest_acked,
+            ack_delay_us,
+            first_range,
+            ranges,
+            bitmap,
+            truncated: (flags & ACK_FLAG_TRUNCATED) != 0,
+        };
+        let probe_pn = self.pmtu.probe.map(|(pn, _, _)| pn);
+        let (newly, probe_acked) = self.reliability.retire_ack_ranges(&ack, now, true, probe_pn);
         let previous = self.pmtu.chunk_size;
-        self.pmtu.on_ack(largest_acked, acked_pns, newly);
+        let probe_timeout = self.reliability.pto_timeout(self.config.rto, self.config.ack_delay);
+        self.pmtu.on_ack(largest_acked, probe_acked, newly, (now, probe_timeout));
         if self.pmtu.chunk_size != previous {
             self.metrics.pmtu_chunk_size.store(self.pmtu.chunk_size, Ordering::Relaxed);
         }
@@ -179,7 +208,7 @@ impl ConnectionActor {
                 if pn >= self.reliability.largest_received_pn {
                     self.update_peer_route(socket_idx, connected, src_addr);
                 }
-                let saw_ooo = !dropped && self.reliability.on_ack_eliciting_received(pn);
+                let saw_ooo = !dropped && self.reliability.on_ack_eliciting_received_at(pn, now);
                 return (saw_ooo, false, dg_len);
             }
         }
@@ -234,6 +263,11 @@ impl ConnectionActor {
                     let stream_id = buf.get_u64();
                     self.handle_window_probe(stream_id);
                 },
+                FRAME_TYPE_PMTU_PROBE => {
+                    is_ack_eliciting = true;
+                    let padding = buf.get_u16() as usize;
+                    buf.advance(padding);
+                },
                 _ => break,
             }
         }
@@ -243,7 +277,7 @@ impl ConnectionActor {
         let saw_ooo = is_ack_eliciting
             && peer_close.is_none()
             && !data_dropped
-            && self.reliability.on_ack_eliciting_received(pn);
+            && self.reliability.on_ack_eliciting_received_at(pn, now);
         (saw_ooo, saw_ack, dg_len)
     }
 

@@ -261,7 +261,7 @@ async fn peer_close_preserves_rtt_from_the_last_ack_batch() {
     let reply = Packet {
         header: PacketHeader { cid: actor.cid, pn: 1 },
         frames: vec![
-            Frame::Ack { largest_acked: pn, acked_pns: vec![pn] },
+            Frame::ack_from_pns(pn, 0, &[pn]),
             Frame::ConnectionClose { error_code: 0, reason: Bytes::new() },
         ],
     };
@@ -305,7 +305,7 @@ async fn keep_alive_reuses_credit_samples_rtt_and_rechecks_activity() {
     let pn = probe.header.pn;
     let ack = Packet {
         header: PacketHeader { cid: actor.cid, pn: 1 },
-        frames: vec![Frame::Ack { largest_acked: pn, acked_pns: vec![pn] }],
+        frames: vec![Frame::ack_from_pns(pn, 0, &[pn])],
     };
     let peer = actor.peer_addr;
     feed_datagram(actor, peer, encode_pkt(&ack), &mut Vec::new(), due + rtt).await;
@@ -362,10 +362,7 @@ async fn actor_run_loop_pto_ack_timer_and_pending_drain() {
         let is_stream = pkt.frames.iter().any(|f| matches!(f, Frame::Stream { .. }));
         let ack = Packet {
             header: PacketHeader { cid: 42, pn: 100 },
-            frames: vec![Frame::Ack {
-                largest_acked: pkt.header.pn,
-                acked_pns: vec![pkt.header.pn],
-            }],
+            frames: vec![Frame::ack_from_pns(pkt.header.pn, 0, &[pkt.header.pn])],
         };
         pkt_tx
             .send(vec![InboundDatagram {

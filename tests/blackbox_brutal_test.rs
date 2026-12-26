@@ -28,7 +28,7 @@ fn encode_packet(packet: &Packet) -> Vec<u8> {
 async fn send_raw_ack(raw: &UdpSocket, peer: std::net::SocketAddr, cid: u64, pn: u64, acked: u64) {
     let ack = Packet {
         header: PacketHeader { cid, pn },
-        frames: vec![Frame::Ack { largest_acked: acked, acked_pns: vec![acked] }],
+        frames: vec![Frame::ack_from_pns(acked, 0, &[acked])],
     };
     raw.send_to(&encode_packet(&ack), peer).await.expect("send raw ack");
 }
@@ -41,10 +41,8 @@ async fn brutal_pmtu_probe_blackholed_falls_back_and_transfers() {
         let drop_counter = dropped_large.clone();
         let max_frame = max_allowed_frame.clone();
         let filter: OutboundFilter = Arc::new(move |pkt, _addr| {
-            let large = pkt
-                .frames
-                .iter()
-                .any(|frame| matches!(frame, Frame::Stream { data, .. } if data.len() > 1337));
+            let large = pkt.encoded_len() > 35 + 1337
+                || pkt.frames.iter().any(|frame| matches!(frame, Frame::PmtuProbe { .. }));
             if large {
                 drop_counter.fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -103,7 +101,11 @@ async fn brutal_pmtu_probe_blackholed_falls_back_and_transfers() {
             max_allowed_frame.load(Ordering::Relaxed) <= 1337,
             "normal stream frame exceeded base chunk size"
         );
-        assert!(conn.stats().packets_retransmitted > 0, "probe loss should be retransmitted");
+        assert_eq!(
+            conn.stats().packets_retransmitted,
+            0,
+            "isolated PMTU probe loss must not cause business stream retransmissions"
+        );
         assert_eq!(conn.stats().pmtu_chunk_size, 1337, "未确认的探测包不能升档");
         client.close().await;
     })
@@ -351,10 +353,7 @@ async fn brutal_late_ack_for_evicted_original_pn_retires_retransmissions() {
 
         let ack = Packet {
             header: PacketHeader { cid: 0xFB05, pn: 1 },
-            frames: vec![Frame::Ack {
-                largest_acked: original_pn,
-                acked_pns: vec![original_pn],
-            }],
+            frames: vec![Frame::ack_from_pns(original_pn, 0, &[original_pn])],
         };
         raw_server
             .send_to(&encode_packet(&ack), client_addr)
@@ -425,11 +424,8 @@ async fn brutal_stream_recv_window_drops_and_recovers_after_read() {
                 let (n, _) = raw.recv_from(&mut buf).await.expect("raw recv");
                 let pkt = Packet::decode(&buf[..n]).expect("decode server packet");
                 if pkt.frames.iter().any(|frame| {
-                    matches!(
-                        frame,
-                        Frame::Ack { largest_acked, acked_pns }
-                            if *largest_acked >= 2 || acked_pns.contains(&2)
-                    )
+                    matches!(frame, Frame::Ack { largest_acked, .. } if *largest_acked >= 2)
+                        || frame.ack_contains(2)
                 }) {
                     panic!("over-window frame must not be acknowledged");
                 }
@@ -490,11 +486,8 @@ async fn raw_wait_for_ack(
             let (n, _) = raw.recv_from(&mut buf).await.expect("raw recv");
             let pkt = Packet::decode(&buf[..n]).expect("decode server packet");
             let acked = pkt.frames.iter().any(|frame| {
-                matches!(
-                    frame,
-                    Frame::Ack { largest_acked, acked_pns }
-                        if *largest_acked >= target || acked_pns.contains(&target)
-                )
+                matches!(frame, Frame::Ack { largest_acked, .. } if *largest_acked >= target)
+                    || frame.ack_contains(target)
             });
             if pkt.frames.iter().any(Frame::is_ack_eliciting) {
                 *raw_pn += 1;

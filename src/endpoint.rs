@@ -440,12 +440,73 @@ fn validate_listen_addrs(
 
 const UDP_SOCKET_BUFFER_TARGET: usize = 2 * 1024 * 1024;
 
-fn bind_udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_dont_fragment(socket: &Socket, is_v6: bool) {
+    use std::os::fd::AsRawFd;
+    let (level, optname, val) = if is_v6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, libc::IPV6_PMTUDISC_DO)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_DO)
+    };
+    // SAFETY: `socket` owns a valid UDP fd and `val` is a stack `c_int` of exact option size.
+    unsafe {
+        let _ = libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            optname,
+            (&raw const val).cast::<libc::c_void>(),
+            std::mem::size_of_val(&val) as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+fn set_dont_fragment(socket: &Socket, is_v6: bool) {
+    use std::os::fd::AsRawFd;
+    let (level, optname) = if is_v6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_DONTFRAG)
+    };
+    let val: libc::c_int = 1;
+    // SAFETY: `socket` owns a valid UDP fd and `val` is a stack `c_int` of exact option size.
+    unsafe {
+        let _ = libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            optname,
+            (&raw const val).cast::<libc::c_void>(),
+            std::mem::size_of_val(&val) as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+)))]
+fn set_dont_fragment(_socket: &Socket, _is_v6: bool) {}
+
+pub(crate) fn bind_udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
     let domain = if addr.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
+    set_dont_fragment(&socket, addr.is_ipv6());
     let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER_TARGET);
     let _ = socket.set_send_buffer_size(UDP_SOCKET_BUFFER_TARGET);
     socket.bind(&SockAddr::from(addr))?;
@@ -1467,7 +1528,7 @@ mod tests {
         let mut ack = BytesMut::new();
         Packet {
             header: crate::protocol::PacketHeader { cid: 43, pn: 1 },
-            frames: vec![crate::protocol::Frame::Ack { largest_acked: 1, acked_pns: vec![] }],
+            frames: vec![crate::protocol::Frame::ack_from_pns(1, 0, &[])],
         }
         .encode(&mut ack)
         .unwrap();

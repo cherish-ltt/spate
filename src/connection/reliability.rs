@@ -4,18 +4,15 @@ use std::time::{Duration, Instant};
 use rustc_hash::FxHashMap;
 
 use crate::budget::AUTO_TUNE_BASE_BYTES;
-use crate::protocol::{Frame, PACKET_HEADER_LEN, Packet, PacketHeader};
+use crate::protocol::{
+    ACK_FLAG_HAS_BITMAP, ACK_FLAG_TRUNCATED, AckRange, FRAME_TYPE_ACK, Frame, PACKET_HEADER_LEN,
+    Packet, PacketHeader, put_varint_slice, varint_len,
+};
 
-pub(super) const MAX_ACK_PNS_PER_FRAME: usize = 128;
+pub(super) const MAX_ACK_RANGES: usize = 128;
+const RECV_WINDOW_WORDS: usize = 16;
+const RECV_WINDOW_BITS: usize = RECV_WINDOW_WORDS * 64; // 1024 PNs
 const MAX_RETX_ALIASES: usize = 4096;
-
-fn insert_sorted(values: &mut Vec<u64>, value: u64) {
-    if values.last().is_none_or(|&last| last < value) {
-        values.push(value);
-    } else if let Err(pos) = values.binary_search(&value) {
-        values.insert(pos, value);
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum PtoMode {
@@ -24,17 +21,204 @@ pub(super) enum PtoMode {
     InitialProbe,
 }
 
+/// Fixed-size 1024-bit sliding reception window (zero heap allocation).
+/// Bit `i` (`0..1024`) represents packet number `largest - i`.
+#[derive(Debug, Default)]
+struct RecvPnWindow {
+    largest: u64,
+    has_any: bool,
+    words: [u64; RECV_WINDOW_WORDS],
+}
+
+struct AckSnapshot {
+    largest: u64,
+    first_range: u64,
+    range_cnt: usize,
+    bitmap: Option<(u64, u128)>,
+    truncated: bool,
+}
+
+impl RecvPnWindow {
+    #[inline]
+    fn shift_left(&mut self, shift: u64) {
+        if shift >= RECV_WINDOW_BITS as u64 {
+            self.words = [0; RECV_WINDOW_WORDS];
+            return;
+        }
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = (shift % 64) as u32;
+        for i in (0..RECV_WINDOW_WORDS).rev() {
+            if i < word_shift {
+                self.words[i] = 0;
+            } else {
+                let src = i - word_shift;
+                let mut v = self.words[src] << bit_shift;
+                if bit_shift != 0 && src > 0 {
+                    v |= self.words[src - 1] >> (64 - bit_shift);
+                }
+                self.words[i] = v;
+            }
+        }
+    }
+
+    /// Inserts `pn` into the window and returns `true` if `pn` advanced `largest`.
+    #[inline]
+    fn insert(&mut self, pn: u64) -> bool {
+        if !self.has_any {
+            self.has_any = true;
+            self.largest = pn;
+            self.words = [0; RECV_WINDOW_WORDS];
+            self.words[0] = 1;
+            return true;
+        }
+        if pn > self.largest {
+            let shift = pn - self.largest;
+            self.shift_left(shift);
+            self.words[0] |= 1;
+            self.largest = pn;
+            return true;
+        }
+        let diff = (self.largest - pn) as usize;
+        if diff < RECV_WINDOW_BITS {
+            self.words[diff / 64] |= 1u64 << (diff % 64);
+        }
+        false
+    }
+
+    #[inline]
+    fn count_ones_from(&self, start: usize) -> usize {
+        let mut pos = start;
+        while pos < RECV_WINDOW_BITS {
+            let w = self.words[pos / 64] >> (pos % 64);
+            let avail = 64 - (pos % 64);
+            let ones = (w.trailing_ones() as usize).min(avail);
+            pos += ones;
+            if ones < avail {
+                break;
+            }
+        }
+        pos - start
+    }
+
+    #[inline]
+    fn count_zeros_from(&self, start: usize) -> usize {
+        let mut pos = start;
+        while pos < RECV_WINDOW_BITS {
+            let w = self.words[pos / 64] >> (pos % 64);
+            let avail = 64 - (pos % 64);
+            let zeros = (w.trailing_zeros() as usize).min(avail);
+            pos += zeros;
+            if zeros < avail {
+                break;
+            }
+        }
+        pos - start
+    }
+
+    #[inline]
+    fn extract_u128_from(&self, start: usize) -> u128 {
+        let mut bits = 0u128;
+        let end = (start + 128).min(RECV_WINDOW_BITS);
+        for pos in start..end {
+            if ((self.words[pos / 64] >> (pos % 64)) & 1) != 0 {
+                bits |= 1u128 << (pos - start);
+            }
+        }
+        bits
+    }
+
+    #[inline]
+    fn has_any_from(&self, start: usize) -> bool {
+        if start >= RECV_WINDOW_BITS {
+            return false;
+        }
+        let first_word = start / 64;
+        if (self.words[first_word] >> (start % 64)) != 0 {
+            return true;
+        }
+        self.words[first_word + 1..].iter().any(|&w| w != 0)
+    }
+
+    /// Extracts a non-destructive hybrid Range + optional 128-bit Bitmap ACK snapshot.
+    fn build_snapshot(
+        &self,
+        max_ranges: usize,
+        max_bytes: usize,
+        ack_delay_us: u64,
+        ranges_out: &mut [AckRange; MAX_ACK_RANGES],
+    ) -> Option<AckSnapshot> {
+        if !self.has_any {
+            return None;
+        }
+        let largest = self.largest;
+        let ones = self.count_ones_from(0);
+        let first_range = (ones.saturating_sub(1)) as u64;
+        let header_len =
+            2 + varint_len(largest) + varint_len(ack_delay_us) + varint_len(first_range) + 1;
+        if header_len > max_bytes {
+            return None;
+        }
+        let mut used = header_len;
+        let mut pos = ones;
+        let mut range_cnt = 0usize;
+        let mut bitmap = None;
+        let mut truncated = false;
+        let cap_ranges = max_ranges.min(MAX_ACK_RANGES);
+
+        while pos < RECV_WINDOW_BITS {
+            let zeros = self.count_zeros_from(pos);
+            if pos + zeros >= RECV_WINDOW_BITS {
+                break;
+            }
+            let gap = (zeros - 1) as u64;
+            let next_pos = pos + zeros;
+            let run = self.count_ones_from(next_pos);
+            let len = (run - 1) as u64;
+            let pair_len = varint_len(gap) + varint_len(len);
+            if range_cnt < cap_ranges && used + pair_len <= max_bytes {
+                ranges_out[range_cnt] = AckRange { gap, len };
+                range_cnt += 1;
+                used += pair_len;
+                pos = next_pos + run;
+            } else {
+                let bm_len = varint_len(gap) + 16;
+                if used + bm_len <= max_bytes {
+                    let bits = self.extract_u128_from(next_pos);
+                    bitmap = Some((gap, bits));
+                    truncated = self.has_any_from(next_pos + 128);
+                } else {
+                    truncated = true;
+                }
+                break;
+            }
+        }
+        Some(AckSnapshot { largest, first_range, range_cnt, bitmap, truncated })
+    }
+}
+
+/// Decoded ACK frame metadata passed into `ReliabilityState::retire_ack_ranges`.
+pub(super) struct AckInput<'a> {
+    pub(super) largest_acked: u64,
+    pub(super) ack_delay_us: u64,
+    pub(super) first_range: u64,
+    pub(super) ranges: &'a [AckRange],
+    pub(super) bitmap: Option<(u64, u128)>,
+    pub(super) truncated: bool,
+}
+
 /// Pure deterministic reliability, congestion-window, and ACK state machine.
 #[derive(Debug, Default)]
 pub struct ReliabilityState {
     next_pn: u64,
     pub inflight_packets: BTreeMap<u64, (Instant, usize, Vec<Frame>)>,
     inflight_bytes: usize,
-    pending_mask: u128,
-    pending_overflow: Vec<u64>,
-    recent_mask: u128,
+    recv_window: RecvPnWindow,
+    largest_received_at: Option<Instant>,
+    ack_needed: bool,
+    ack_eliciting_since_ack: usize,
     pub(super) largest_received_pn: u64,
     largest_acked_pn: u64,
+    ack_coverage_floor: u64,
     recovery_end_pn: u64,
     cwnd_bytes: usize,
     min_cwnd_bytes: usize,
@@ -105,11 +289,11 @@ impl ReliabilityState {
     }
     #[inline]
     pub fn has_pending_acks(&self) -> bool {
-        self.pending_mask != 0 || !self.pending_overflow.is_empty()
+        self.ack_needed
     }
     #[inline]
     pub fn pending_ack_count(&self) -> usize {
-        self.pending_mask.count_ones() as usize + self.pending_overflow.len()
+        self.ack_eliciting_since_ack
     }
     pub fn srtt(&self) -> Option<Duration> {
         self.srtt
@@ -166,63 +350,41 @@ impl ReliabilityState {
         }
     }
 
-    #[cold]
-    fn spill_pending_mask(&mut self, shift: u64) {
-        let base = 128u64.saturating_sub(shift);
-        let mut evict = self.pending_mask.checked_shr(base as u32).unwrap_or(0);
-        while evict != 0 {
-            let d = base + evict.trailing_zeros() as u64;
-            evict &= evict - 1;
-            insert_sorted(&mut self.pending_overflow, self.largest_received_pn - d);
-        }
-        self.pending_mask = if shift >= 128 { 0 } else { self.pending_mask << shift };
-    }
-
-    /// Records receipt of an ack-eliciting packet number and returns `true` if a gap or reordering was detected.
+    /// Records receipt of an ack-eliciting packet number at `now` and returns `true` if a gap or
+    /// reordering was detected.
     #[inline]
-    pub fn on_ack_eliciting_received(&mut self, pn: u64) -> bool {
+    pub fn on_ack_eliciting_received_at(&mut self, pn: u64, now: Instant) -> bool {
         let ooo =
             if self.largest_received_pn == 0 { pn > 1 } else { pn != self.largest_received_pn + 1 };
-        if self.recent_mask == 0 {
+        if self.recv_window.insert(pn) {
             self.largest_received_pn = pn;
-            self.recent_mask = 1;
-            self.pending_mask = 1;
-        } else if pn > self.largest_received_pn {
-            let shift = pn - self.largest_received_pn;
-            if self.pending_mask != 0 {
-                if shift < 128 && (self.pending_mask >> (128 - shift)) == 0 {
-                    self.pending_mask <<= shift;
-                } else {
-                    self.spill_pending_mask(shift);
-                }
-            }
-            self.pending_mask |= 1;
-            self.recent_mask = if shift >= 128 { 1 } else { (self.recent_mask << shift) | 1 };
-            self.largest_received_pn = pn;
-        } else {
-            let diff = self.largest_received_pn - pn;
-            if diff < 128 {
-                let bit = 1u128 << diff;
-                self.recent_mask |= bit;
-                self.pending_mask |= bit;
-            } else {
-                insert_sorted(&mut self.pending_overflow, pn);
-            }
+            self.largest_received_at = Some(now);
         }
+        self.ack_needed = true;
+        self.ack_eliciting_since_ack = self.ack_eliciting_since_ack.saturating_add(1);
         ooo
     }
 
-    fn update_rtt(&mut self, sample: Duration) {
-        self.latest_rtt = Some(sample);
-        self.min_rtt = Some(self.min_rtt.map_or(sample, |m| m.min(sample)));
+    /// Records receipt of an ack-eliciting packet number using `Instant::now()`.
+    #[inline]
+    pub fn on_ack_eliciting_received(&mut self, pn: u64) -> bool {
+        self.on_ack_eliciting_received_at(pn, Instant::now())
+    }
+
+    fn update_rtt(&mut self, raw_rtt: Duration, ack_delay: Duration) {
+        self.latest_rtt = Some(raw_rtt);
+        let min_rtt = self.min_rtt.map_or(raw_rtt, |m| m.min(raw_rtt));
+        self.min_rtt = Some(min_rtt);
+        // RFC 9002 §5.3: subtract peer ack_delay only to the extent that adjusted_rtt >= min_rtt.
+        let adjusted = raw_rtt.saturating_sub(ack_delay.min(raw_rtt.saturating_sub(min_rtt)));
         match self.srtt {
             None => {
-                self.srtt = Some(sample);
-                self.rttvar = sample / 2;
+                self.srtt = Some(adjusted);
+                self.rttvar = adjusted / 2;
             },
             Some(srtt) => {
-                self.rttvar = (self.rttvar.saturating_mul(3) + srtt.abs_diff(sample)) / 4;
-                self.srtt = Some((srtt.saturating_mul(7) + sample) / 8);
+                self.rttvar = (self.rttvar.saturating_mul(3) + srtt.abs_diff(adjusted)) / 4;
+                self.srtt = Some((srtt.saturating_mul(7) + adjusted) / 8);
             },
         }
     }
@@ -236,56 +398,85 @@ impl ReliabilityState {
             .clamp(Duration::from_millis(10).min(configured_rto), configured_rto)
     }
 
-    pub(crate) fn take_ack_pns_slice(
+    /// Encodes a non-destructive ACK frame snapshot directly into `out` without heap allocation,
+    /// returning the number of bytes written. Resets `ack_needed` without clearing `recv_window`.
+    pub(crate) fn encode_ack_wire(
         &mut self,
-        max_pns: usize,
-        redundant: bool,
-        out: &mut [u64],
-    ) -> Option<(u64, usize)> {
-        if max_pns == 0 || !self.has_pending_acks() || out.is_empty() {
+        now: Instant,
+        max_bytes: usize,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        if !self.ack_needed || max_bytes == 0 || out.is_empty() {
             return None;
         }
-        let largest = self.largest_received_pn;
-        let cap = max_pns.min(out.len());
-        let (mut count, mut taken_mask) = (0usize, 0u128);
-        while self.pending_mask != 0 && count < cap {
-            let d = self.pending_mask.trailing_zeros();
-            let bit = 1u128 << d;
-            self.pending_mask ^= bit;
-            taken_mask |= bit;
-            out[count] = largest - d as u64;
-            count += 1;
+        let budget = max_bytes.min(out.len());
+        let ack_delay_us = self.largest_received_at.map_or(0, |t| {
+            now.saturating_duration_since(t).as_micros().min(u32::MAX as u128) as u64
+        });
+        let mut ranges = [AckRange { gap: 0, len: 0 }; MAX_ACK_RANGES];
+        let AckSnapshot { largest, first_range, range_cnt, bitmap, truncated } =
+            self.recv_window.build_snapshot(MAX_ACK_RANGES, budget, ack_delay_us, &mut ranges)?;
+        self.ack_needed = false;
+        self.ack_eliciting_since_ack = 0;
+
+        let mut flags = 0u8;
+        if bitmap.is_some() {
+            flags |= ACK_FLAG_HAS_BITMAP;
         }
-        while count < cap
-            && let Some(pn) = self.pending_overflow.pop()
-        {
-            out[count] = pn;
-            count += 1;
+        if truncated {
+            flags |= ACK_FLAG_TRUNCATED;
         }
-        out[..count].reverse();
-        if redundant && count < max_pns.min(16) && !self.has_pending_acks() {
-            let limit = max_pns.min(16).min(out.len());
-            let mut rem = self.recent_mask & !taken_mask;
-            while rem != 0 && count < limit {
-                let d = rem.trailing_zeros() as u64;
-                rem &= rem - 1;
-                out[count] = largest - d;
-                count += 1;
-            }
-            out[..count].sort_unstable();
+        out[0] = FRAME_TYPE_ACK;
+        out[1] = flags;
+        let mut pos = 2;
+        pos += put_varint_slice(largest, &mut out[pos..]);
+        pos += put_varint_slice(ack_delay_us, &mut out[pos..]);
+        pos += put_varint_slice(first_range, &mut out[pos..]);
+        out[pos] = range_cnt as u8;
+        pos += 1;
+        for r in &ranges[..range_cnt] {
+            pos += put_varint_slice(r.gap, &mut out[pos..]);
+            pos += put_varint_slice(r.len, &mut out[pos..]);
         }
-        Some((largest, count))
+        if let Some((bgap, bits)) = bitmap {
+            pos += put_varint_slice(bgap, &mut out[pos..]);
+            out[pos..pos + 16].copy_from_slice(&bits.to_be_bytes());
+            pos += 16;
+        }
+        Some(pos)
     }
 
-    /// Drains up to `max_pns` packet numbers into a [`Frame::Ack`], or returns `None` if empty.
-    pub fn take_ack_frame(&mut self, max_pns: usize) -> Option<Frame> {
-        let mut scratch = [0u64; MAX_ACK_PNS_PER_FRAME];
-        let (largest_acked, count) = self.take_ack_pns_slice(max_pns, false, &mut scratch)?;
-        Some(Frame::Ack { largest_acked, acked_pns: scratch[..count].to_vec() })
+    /// Produces a non-destructive [`Frame::Ack`] snapshot covering up to `max_ranges` ranges
+    /// (plus an optional 128-bit trailing bitmap) if new ack-eliciting packets have arrived.
+    pub fn take_ack_frame(&mut self, max_ranges: usize) -> Option<Frame> {
+        self.take_ack_frame_at(max_ranges, Instant::now())
     }
 
-    /// Processes an incoming `Ack` frame, retires acknowledged packets, grows `cwnd`,
-    /// and triggers packet-threshold fast retransmission for skipped packets when configured.
+    /// Produces a non-destructive [`Frame::Ack`] snapshot with explicit timestamp `now`.
+    pub fn take_ack_frame_at(&mut self, max_ranges: usize, now: Instant) -> Option<Frame> {
+        if !self.ack_needed || max_ranges == 0 {
+            return None;
+        }
+        let ack_delay_us = self.largest_received_at.map_or(0, |t| {
+            now.saturating_duration_since(t).as_micros().min(u32::MAX as u128) as u64
+        });
+        let mut ranges = [AckRange { gap: 0, len: 0 }; MAX_ACK_RANGES];
+        let AckSnapshot { largest: largest_acked, first_range, range_cnt, bitmap, truncated } =
+            self.recv_window.build_snapshot(max_ranges, usize::MAX, ack_delay_us, &mut ranges)?;
+        self.ack_needed = false;
+        self.ack_eliciting_since_ack = 0;
+        Some(Frame::Ack {
+            largest_acked,
+            ack_delay_us,
+            first_range,
+            ranges: ranges[..range_cnt].to_vec(),
+            bitmap,
+            truncated,
+        })
+    }
+
+    /// Processes an incoming `Ack` frame (given `largest_acked` and `acked_pns`), retires
+    /// acknowledged packets, updates RTT/cwnd, and triggers fast retransmissions.
     pub fn on_ack_received(
         &mut self,
         cid: u64,
@@ -293,7 +484,20 @@ impl ReliabilityState {
         acked_pns: &[u64],
         now: Instant,
     ) -> Vec<Packet> {
-        self.retire_ack_frame((largest_acked, acked_pns), now, false);
+        let Frame::Ack { largest_acked, ack_delay_us, first_range, ranges, bitmap, truncated } =
+            Frame::ack_from_pns(largest_acked, 0, acked_pns)
+        else {
+            unreachable!()
+        };
+        let ack = AckInput {
+            largest_acked,
+            ack_delay_us,
+            first_range,
+            ranges: &ranges,
+            bitmap,
+            truncated,
+        };
+        self.retire_ack_ranges(&ack, now, false, None);
         self.collect_fast_retransmissions(cid, now, false)
     }
 
@@ -326,9 +530,7 @@ impl ReliabilityState {
         Some((sent_at, wire_bytes))
     }
 
-    /// Retires all siblings in duplicate group `gid`. Sibling frames are copies of the primary
-    /// frames, so only the alias path (whose primary frames were moved on retransmission) needs to
-    /// collect one sibling's frames for send-budget accounting.
+    /// Retires all siblings in duplicate group `gid`.
     fn remove_dup_group(
         &mut self,
         gid: u64,
@@ -356,31 +558,111 @@ impl ReliabilityState {
         }
     }
 
-    pub(super) fn retire_ack_frame(
+    /// Retires all in-flight packets and aliases in `[low..=high]`.
+    fn retire_pn_range(
         &mut self,
-        (largest_acked, acked_pns): (u64, &[u64]),
-        now: Instant,
-        adaptive: bool,
-    ) -> usize {
-        self.largest_acked_pn = self.largest_acked_pn.max(largest_acked);
-        let inflight_before = self.inflight_bytes;
-        let (mut newly_acked, mut acked_bytes, mut best) = (0usize, 0usize, None::<(u64, Instant)>);
-        for pn in std::iter::once(largest_acked)
-            .chain(acked_pns.iter().copied().filter(|&pn| pn != largest_acked))
-        {
-            if let Some((s, bytes)) = self.retire_acked_pn(pn) {
-                newly_acked += 1;
-                acked_bytes = acked_bytes.saturating_add(bytes);
-                if pn == largest_acked || best.is_none_or(|(b, _)| b != largest_acked && pn > b) {
-                    best = Some((pn, s));
+        range: std::ops::RangeInclusive<u64>,
+        largest_acked: u64,
+        largest_sent_at: &mut Option<Instant>,
+        stats: &mut (usize, usize),
+    ) {
+        let (low, high) = (*range.start(), *range.end());
+        let mut scratch = std::mem::take(&mut self.scan_scratch);
+        scratch.clear();
+        scratch.extend(self.inflight_packets.range(low..=high).map(|(&pn, _)| pn));
+        if !self.retx_aliases.is_empty() {
+            if high.saturating_sub(low) <= 16 {
+                for pn in low..=high {
+                    if self.retx_aliases.contains_key(&pn) {
+                        scratch.push(pn);
+                    }
+                }
+            } else {
+                scratch.extend(
+                    self.retx_aliases.keys().copied().filter(|&pn| pn >= low && pn <= high),
+                );
+            }
+        }
+        for pn in scratch.drain(..) {
+            if let Some((sent_at, bytes)) = self.retire_acked_pn(pn) {
+                stats.0 += 1;
+                stats.1 = stats.1.saturating_add(bytes);
+                if pn == largest_acked && largest_sent_at.is_none() {
+                    *largest_sent_at = Some(sent_at);
                 }
             }
         }
-        if let Some((_, sent_at)) = best {
-            self.update_rtt(now.saturating_duration_since(sent_at));
+        self.scan_scratch = scratch;
+    }
+
+    /// Retires packets acknowledged by a compact hybrid Range + Bitmap ACK frame.
+    /// Returns `(newly_acked_count, probe_acked)`.
+    pub(super) fn retire_ack_ranges(
+        &mut self,
+        ack: &AckInput<'_>,
+        now: Instant,
+        adaptive: bool,
+        probe_pn: Option<u64>,
+    ) -> (usize, bool) {
+        let largest_acked = ack.largest_acked;
+        let is_new_largest = largest_acked >= self.largest_acked_pn;
+        self.largest_acked_pn = self.largest_acked_pn.max(largest_acked);
+        let inflight_before = self.inflight_bytes;
+        let mut stats = (0usize, 0usize); // (newly_acked, acked_bytes)
+        let mut largest_sent_at = None::<Instant>;
+        let mut probe_acked = false;
+
+        let mut low = largest_acked.saturating_sub(ack.first_range);
+        if probe_pn.is_some_and(|p| p >= low && p <= largest_acked) {
+            probe_acked = true;
         }
-        // Guardrail: in adaptive mode, avoid over-growing cwnd when congested or when an
-        // application-limited slow flow is barely using its window (above initial ramp-up).
+        self.retire_pn_range(low..=largest_acked, largest_acked, &mut largest_sent_at, &mut stats);
+
+        for r in ack.ranges {
+            let Some(high) = low.checked_sub(r.gap.saturating_add(2)) else {
+                break;
+            };
+            low = high.saturating_sub(r.len);
+            if probe_pn.is_some_and(|p| p >= low && p <= high) {
+                probe_acked = true;
+            }
+            self.retire_pn_range(low..=high, largest_acked, &mut largest_sent_at, &mut stats);
+        }
+
+        let mut lowest_covered = low;
+        if let Some((bgap, mut bits)) = ack.bitmap
+            && let Some(top) = low.checked_sub(bgap.saturating_add(2))
+        {
+            lowest_covered = top.saturating_sub(127);
+            while bits != 0 {
+                let d = bits.trailing_zeros() as u64;
+                bits &= bits - 1;
+                if let Some(pn) = top.checked_sub(d) {
+                    if probe_pn == Some(pn) {
+                        probe_acked = true;
+                    }
+                    if let Some((sent_at, bytes)) = self.retire_acked_pn(pn) {
+                        stats.0 += 1;
+                        stats.1 = stats.1.saturating_add(bytes);
+                        if pn == largest_acked && largest_sent_at.is_none() {
+                            largest_sent_at = Some(sent_at);
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_new_largest {
+            self.ack_coverage_floor = if ack.truncated { lowest_covered } else { 0 };
+        }
+
+        // Strict RFC 9002: only update RTT when `largest_acked` itself was newly acknowledged.
+        if let Some(sent_at) = largest_sent_at {
+            let raw_rtt = now.saturating_duration_since(sent_at);
+            self.update_rtt(raw_rtt, Duration::from_micros(ack.ack_delay_us));
+        }
+
+        let (newly_acked, acked_bytes) = stats;
         let cwnd_utilized =
             !adaptive || self.cwnd_bytes <= 256 * 1024 || inflight_before >= self.cwnd_bytes / 2;
         if newly_acked > 0 {
@@ -392,9 +674,6 @@ impl ReliabilityState {
                     if self.cwnd_bytes < AUTO_TUNE_BASE_BYTES {
                         acked_bytes.saturating_mul(2)
                     } else {
-                        // Above 2 MiB base, transition from exponential 3x/RTT to gentle
-                        // congestion-avoidance growth (~+1 MSS/RTT equivalent) so breaking past
-                        // 2 MiB does not burst-overflow kernel UDP receive buffers on WAN links.
                         (acked_bytes / 4).max(1)
                     }
                 } else {
@@ -403,7 +682,7 @@ impl ReliabilityState {
                 self.cwnd_bytes = self.cwnd_bytes.saturating_add(growth).min(self.max_cwnd_bytes);
             }
         }
-        newly_acked
+        (newly_acked, probe_acked)
     }
 
     pub(super) fn collect_fast_retransmissions(
@@ -416,19 +695,17 @@ impl ReliabilityState {
             let m = s.max(self.latest_rtt.unwrap_or(s));
             (m + m / 8).max(Duration::from_micros(250))
         });
+        let floor = self.ack_coverage_floor;
         let is_lost = |pn: u64, sent_at: Instant| {
-            self.fast_loss_threshold.is_some_and(|t| pn.saturating_add(t) <= self.largest_acked_pn)
-                || (adaptive
-                    && pn < self.largest_acked_pn
-                    && loss_delay.is_some_and(|d| now.saturating_duration_since(sent_at) >= d))
+            let pkt_lost = pn >= floor
+                && self
+                    .fast_loss_threshold
+                    .is_some_and(|t| pn.saturating_add(t) <= self.largest_acked_pn);
+            let time_lost = adaptive
+                && pn < self.largest_acked_pn
+                && loss_delay.is_some_and(|d| now.saturating_duration_since(sent_at) >= d);
+            pkt_lost || time_lost
         };
-        if !self
-            .inflight_packets
-            .first_key_value()
-            .is_some_and(|(&pn, &(sent_at, _, _))| is_lost(pn, sent_at))
-        {
-            return Vec::new();
-        }
         let mut lost_pns = std::mem::take(&mut self.scan_scratch);
         lost_pns.clear();
         lost_pns.extend(
@@ -437,6 +714,12 @@ impl ReliabilityState {
                 .filter(|&(&pn, &(sent_at, _, _))| is_lost(pn, sent_at))
                 .map(|(&pn, _)| pn),
         );
+        if lost_pns.is_empty() {
+            self.scan_scratch = lost_pns;
+            return Vec::new();
+        }
+        // Only send extra redundant copies on fast retransmission when loss is genuinely severe
+        // and the path is not congested; avoid wasting wire bandwidth at low/moderate loss.
         let fast_extra = match (adaptive && !self.is_congested(), lost_pns.len(), self.loss_ewma) {
             (true, 1..=8, 601..) => 2,
             (true, 1..=16, 481..) => 1,
@@ -449,7 +732,12 @@ impl ReliabilityState {
     }
 
     pub(super) fn is_congested(&self) -> bool {
-        matches!((self.srtt, self.min_rtt), (Some(s), Some(m)) if s > m.saturating_mul(2) + Duration::from_millis(2))
+        matches!(
+            (self.latest_rtt, self.srtt, self.min_rtt),
+            (Some(l), Some(s), Some(m))
+                if l > m.saturating_mul(2) + Duration::from_millis(2)
+                    && s > m.saturating_mul(2) + Duration::from_millis(2)
+        )
     }
 
     pub(crate) fn pto_timeout(&self, configured_rto: Duration, ack_delay: Duration) -> Duration {
@@ -515,8 +803,8 @@ impl ReliabilityState {
         vec![Packet { header: PacketHeader { cid, pn: new_pn }, frames: stream_frames }]
     }
 
-    /// Scans `inflight_packets` for packets older than `rto`, extracts only their `Frame::Stream`s,
-    /// and wraps them in new packets with fresh monotonically increasing PNs.
+    /// Scans `inflight_packets` for packets older than `rto`, extracts only their ack-eliciting
+    /// frames, and wraps them in new packets with fresh monotonically increasing PNs.
     pub fn collect_rto_retransmissions(
         &mut self,
         cid: u64,

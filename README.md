@@ -25,23 +25,23 @@
 
 ## 核心特性（参考 QUIC 设计）
 
-- **可靠 UDP 与消除重传歧义**：Packet Number（`PN`）严格单调递增且永不复用，配合 RFC 9002 风格 EWMA RTT/RTO 自适应重传（默认激进 `rto = 70ms`，允许以更多流量换取更快恢复）、时间阈值丢包检测与包序号阈值快速重传。
+- **可靠 UDP 与精准丢包恢复**：Packet Number（`PN`）严格单调递增且永不复用，配合混合 Range + 128-bit Bitmap 非破坏性 ACK 与显式 `ack_delay_us`、RFC 9002 §5.3 去噪 RTT 采样、RACK-TLP + Spurious Loss 自适应乱序容忍及重传 Pacing 化，消除重传歧义与伪重传放大。
 - **Stream 多路复用与全双工读写**：单连接内并发多条独立 `Stream`（实现 `tokio::io::AsyncRead` / `AsyncWrite`），乱序只影响本流的 `BTreeMap<u64, Bytes>` 重组缓冲。`let (recv, send) = stream.into_split();` 可将同一条流的读写交给不同任务，无需额外的互斥锁；[关闭语义](docs/architecture.md)按方向独立。
-- **Connected UDP 快速路径**：客户端单对端首次 `connect()` 后自动关联对应监听地址族的 `UdpSocket::connect()`，通过 `try_send` / `recv_buf` 跳过逐包内核路由查找；服务端保持无连接收发以支持多客户端与连接迁移。
+- **Connected UDP 快速路径与按 CID 聚批路由**：客户端单对端首次 `connect()` 后自动关联对应监听地址族的 `UdpSocket::connect()`，通过 `try_send` / `recv_buf` 跳过逐包内核路由查找；服务端保持无连接收发并由 `DemuxRouter` 按 `CID` 聚批路由（单连接满 64 包提前投递、轮末统一刷新），降低多连接交错到包时的唤醒与锁竞争。
 - **IPv4 / IPv6 双栈统一监听**：单个 `Endpoint` 可同时监听一个 IPv4 与一个 IPv6 地址（如 `Endpoint::bind(["127.0.0.1:0", "[::1]:0"])`），共用连接表、`accept` 队列与限额；IPv6 监听强制 `IPV6_V6ONLY=1`，回包走收到报文的 ingress socket，支持跨地址族迁移。详见 [docs/production-guide.md](docs/production-guide.md)。
-- **RFC 8899 DPLPMTUD**：基于标准 `Stream` 帧探测路径 MTU，默认 `1337B` 安全起步，路径支持时自动升至 `4096 / 9181B`；普通数据帧严格不超过当前安全分片，探测失败按已确认包数指数退避并拆片回退，连接迁移时重置。
-- **高丢包快恢复**：动态惰性 PTO 定时器、约 `2×RTT` 的 Tail Loss Probe、冗余 ACK 历史、非拥塞随机丢包下温和收敛 `cwnd` 与尾部冗余；单连接在途字节上限 `max_inflight_bytes` 默认 `None`（随动态发送缓冲自动弹性突破，亦可显式设硬封顶）。
+- **DF 位隔离 + 独立 `Frame::PmtuProbe` DPLPMTUD**：UDP Socket 自动设置 DF 位（Linux/Android `IP_PMTUDISC_DO` / `IPV6_MTU_DISCOVER`，macOS/BSD `IP_DONTFRAG` / `IPV6_DONTFRAG`）防止路径分片雪崩；默认 `1337B` 安全起步，通过独立非业务 `Frame::PmtuProbe` 探测帧试探路径 MTU（支持时自动升至 `4096 / 9181B`，遇 `EMSGSIZE` 立刻停止，探测丢包不计入丢包率与拥塞降窗），连接迁移时重置。
+- **BBRv2 拥塞控制、统一 `BytePacer` 与可选有界 XOR FEC**：采用 BBRv2 带宽-延迟积拥塞控制（抗随机丢包不萎缩，队列抬升即时排空防 Bufferbloat）与统一 `BytePacer` 速率管线（驱动全路径新包与重传包及批量发送）；单连接在途字节上限 `max_inflight_bytes` 默认 `None`（随动态发送缓冲弹性突破，亦可显式设硬封顶）。内置内存严格有界的系统码 XOR FEC（`EndpointConfig::fec_mode`），默认 `FecMode::Off`（零冗余开销），支持按需开启 `Adaptive` / `TailOnly` 以改善高丢包短流尾延迟。
 - **CID 无状态连接迁移**：基于 64 位 Connection ID（`CID`）路由，客户端切换端口或网络后服务端自动更新对端地址与 ingress socket，传输无缝继续。
 - **空闲保活与关闭通知**：`keep_alive_interval` 默认关闭，单端开启即可复用 `v0.3.x` 的 `MaxData` 探测对端。多个任务可用 `conn.closed().await` 等待关闭，或用 `conn.close_reason()` 查询首次关闭原因。见[配置与诊断示例](docs/production-guide.md#空闲保活与关闭诊断)。
-- **全局动态弹性流控与内存有界**：`global_buffer_bytes`（默认 `256 MiB`）按 `send_budget_ratio`（默认 `50%`）拆分为发送池与接收池，多连接按活跃连接数满额均分，单连接最高占单向池 `single_conn_budget_ratio`（默认 `60%`，保留 `40%` 突发热备）；每连接 `max_send_buffer_bytes` / `max_conn_recv_bytes` / `max_inflight_bytes` 默认均为 `None`（收发双向从 `2 MiB` 起步按真实吞吐快扩慢缩，单连接/单流在低并发下可自动突破至池子 `60%` 上限，慢连接自动压在 `2 MiB` 且连续低利用温和折半回落，保底 `64 KiB`；需要强控单连接上限时可显式传 `Some(...)`）。连接内每流按活跃流数均分连接预算与接收窗口（发送流保底 `16 KiB`，接收流保底 `64 KiB`，单条活跃流独享连接 `100%`）。失活宽限期随链路 RTT 自适应（`max(10ms, 2×srtt)`，上限 `1.5s`）；配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测，超窗帧严格丢弃且不回 ACK，由发送端可靠重传恢复。配合 `max_accept_backlog`（默认 `1024`）、`max_connections = 1024` 与 `max_concurrent_streams`（默认 `256`），避免慢消费者或无人 `accept` 时内存无界增长。要求对端支持上述流控帧。
+- **全局动态弹性流控与内存有界**：`global_buffer_bytes`（默认 `256 MiB`）按 `send_budget_ratio`（默认 `50%`）拆分为发送池与接收池，多连接按活跃连接数满额均分，单连接最高占单向池 `single_conn_budget_ratio`（默认 `60%`，保留 `40%` 突发热备）；每连接 `max_send_buffer_bytes` / `max_conn_recv_bytes` / `max_inflight_bytes` 默认均为 `None`（收发双向从 `2 MiB` 起步按真实吞吐快扩慢缩，单连接/单流在低并发下可自动突破至池子 `60%` 上限，慢连接自动压在 `2 MiB` 且连续低利用温和折半回落，保底 `64 KiB`；需要强控单连接上限时可显式传 `Some(...)`）。发送侧支持非连续 SACK 区间即时去重释放预算，彻底解除高 RTT 随机丢包下的发送侧队头阻塞。连接内每流按活跃流数均分连接预算与接收窗口（发送流保底 `16 KiB`，接收流保底 `64 KiB`，单条活跃流独享连接 `100%`）。失活宽限期随链路 RTT 自适应（`max(10ms, 2×srtt)`，上限 `1.5s`）；配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测，超窗帧严格丢弃且不回 ACK，由发送端可靠重传恢复。配合 `max_accept_backlog`（默认 `1024`）、`max_connections = 1024` 与 `max_concurrent_streams`（默认 `256`），避免慢消费者或无人 `accept` 时内存无界增长。要求对端支持上述流控帧。
 - **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、动态接收窗口与发送预算、空闲超时和 `ConnectionClose` 优雅关闭；超窗帧丢弃且不回 ACK，由发送端可靠重传恢复。
-- **[无锁遥测](docs/production-guide.md#3-实时遥测)**：`ConnectionStats` 可查看活跃流数、在途字节、当前分块上限和最小 RTT；`EndpointStats` 可查看入站连接准入数与因容量不足被拒的尝试次数。
+- **[无锁遥测](docs/production-guide.md#3-实时遥测)**：`ConnectionStats` 可查看活跃流数、在途字节、当前分块上限、最小 RTT 及 FEC 统计（`fec_parity_sent`、`fec_recovered`）；`EndpointStats` 可查看入站连接准入数与因容量不足被拒的尝试次数。
 
 ## 构建与运行
 
 当前源码最低支持 Rust `1.101.0`（edition 2024）。仓库通过 `rust-toolchain.toml` 固定该版本，与 CI 和发布工作流一致。
 
-从早期 `0.3.x` 升级时，线协议不变。若使用统计快照字面量、穷举解构或手写 `EndpointConfig` 全部字段，请先查看[源码迁移说明](docs/update/v0.3.2026122516.md#1-升级与兼容性)。
+> **升级提示**：当前 `main` 主干（未发布改动）升级了线协议（`Frame::Ack`、`Frame::PmtuProbe`、`Frame::FecParity`），并新增 `EndpointConfig::fec_mode` 与 `ConnectionStats::{fec_parity_sent, fec_recovered}` 字段，详见 [docs/update/unreleased.md](docs/update/unreleased.md)。从早期 `0.3.x` 升级至 `v0.3.2026122516` 的源码迁移说明见 [docs/update/v0.3.2026122516.md](docs/update/v0.3.2026122516.md#1-升级与兼容性)。
 
 ```bash
 cargo build
@@ -94,9 +94,23 @@ async fn main() -> std::io::Result<()> {
 
 ## 性能概览（10–300ms RTT，隔离 Linux 实测）
 
-`v0.3.2026122516` 发版前在 Apple M1 Pro 上的 OrbStack Debian 13（arm64、4 vCPU）中实测，Rust `1.101.0`，默认配置。每档取 10 个样本的中位耗时，包含端点创建、传输和关闭。UDP 代理双向各延迟 `RTT / 2`，4 MiB 和 16 MiB 组将 UDP 载荷限制为 1472 B，模拟 IPv4 MTU 1500 B。
+### 广域网弱网 `tc netem` 实测摘要（100–200ms RTT × 1%–20% 丢包）
 
-### 16 MiB 单流持续传输
+在 OrbStack Debian 13（arm64、4 vCPU、`ip netns` + veth `MTU = 1500B` 不可分片路径 + 双向 `tc netem` 限速，3 轮中位数，全量 SHA-256 校验）下，当前 `main`（`acf7e70`，BBRv2 + 统一 Pacing + 非连续 SACK + 按 CID 聚批路由，默认 `FecMode::Off`）相对 `v0.3.2026122516` 原始基线的 12 档矩阵汇总：
+
+| 链路标尺与场景 | 原始基线 | 当前主干（Stage 7） | 提升幅度 | 平均重传 / 丢包比 |
+| :--- | ---: | ---: | ---: | :--- |
+| 100 Mbps 12 档 GeoMean | 6.938 MiB/s | **9.576 MiB/s**（Stage 6 `9.640`） | **+38.0%–38.9%** | `9.34%`（全 12 档 `0.97x–1.03x`） |
+| 500 Mbps 12 档 GeoMean（`--queue-limit 50000`） | 9.280 MiB/s | **43.425 MiB/s**（364.28 Mbps） | **4.68x** | `9.35%`（全 12 档 `0.99x–1.01x`） |
+| 500 Mbps `100ms/1%/data` | 20.471 MiB/s | **50.840 MiB/s**（426.48 Mbps） | **2.48x** | `1.01%`（`1.01x`） |
+| 500 Mbps `200ms/10%/bidir` / `200ms/20%/data` | 5.197 / 4.197 MiB/s | **39.794 / 29.934 MiB/s** | **7.66x / 7.13x** | `10.01%` / `19.99%`（`1.00x`） |
+| 500 Mbps 单 Endpoint 1 / 4 / 8 并发连接聚合 | — | **49.87 / 51.31 / 51.22 MiB/s** | 逼近 500 Mbps 线速 | `1.01%–1.03%` |
+
+完整 12 档明细、演进轨迹与自适应 XOR FEC A/B 实测结论见 [docs/benchmarks.md](docs/benchmarks.md#211-stage-17-广域网-tc-netem-弱网优化演进与双标尺对比)。
+
+### 16 MiB 单流持续传输（`v0.3.2026122516` Criterion 基准）
+
+`v0.3.2026122516` 发版前在 Apple M1 Pro 上的 OrbStack Debian 13（arm64、4 vCPU）中实测，Rust `1.101.0`，默认配置。每档取 10 个样本的中位耗时，包含端点创建、传输和关闭。UDP 代理双向各延迟 `RTT / 2`，4 MiB 和 16 MiB 组将 UDP 载荷限制为 1472 B，模拟 IPv4 MTU 1500 B。
 
 | RTT (ms) | 中位耗时 (ms) | 吞吐 (MiB/s) | 速率 (Mbps) |
 | ---: | ---: | ---: | ---: |

@@ -67,6 +67,6 @@ Spate 采用大端序定长包头 + TLV（Type-Length-Value）帧结构，完全
 | 基于 CID 的连接迁移 | 支持 | 完全一致 | 客户端切网/切端口时服务端自动更新 `peer_addr` |
 | 独立流偏移重组 | 支持 | 完全一致 | 消除 TCP 式跨流队头阻塞（HOL Blocking） |
 | 拥塞与丢包恢复 | RFC 9002 EWMA + 丢包恢复 | **BBRv2 + RACK-TLP + Spurious Loss 自适应乱序** | 广域网随机丢包下抗带宽萎缩，同时在排队抬升时即时排空防 Bufferbloat |
-| DPLPMTUD（RFC 8899） | 支持路径 MTU 探测 | **DF 位隔离 + 独立 `Frame::PmtuProbe` 试探 `4096/9181B`** | 避免 IP 分片雪崩；遇 `EMSGSIZE` 立即停止且探测丢包不污染业务流控/拥塞状态，迁移时重置 |
+| DPLPMTUD（RFC 8899） | 支持路径 MTU 探测 | **DF 位隔离 + 独立 `Frame::PmtuProbe` 试探 `1437/1417 → 4096/9181B`** | 避免 IP 分片雪崩；遇 `EMSGSIZE` 以 `failed_ceiling` 收敛零回退，探测丢包不污染业务流控/拥塞状态，迁移时重置 |
 | TLS 1.3 加密与握手 | 强制 1-RTT/0-RTT 握手 | **刻意省略** | 面向可信内网/专线/上层已加密场景，消除加解密 CPU 与握手延迟 |
 | VarInt 变长整数 | 1/2/4/8 字节编码 | **包头/Stream 定长 u64/u16，`Ack` 帧用规范 LEB128** | 兼顾数据热路径极简对齐解码与密集丢包下的紧凑非破坏性 ACK 编码 |

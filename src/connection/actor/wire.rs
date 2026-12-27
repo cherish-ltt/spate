@@ -228,7 +228,7 @@ impl ConnectionActor {
                 self.pmtu.record_probe_sent(pn, target, now);
             },
             Err(ref e) if is_emsgsize(e) => {
-                self.pmtu.on_emsgsize();
+                self.pmtu.on_emsgsize(target);
             },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let res2 = if self.is_connected {
@@ -241,7 +241,7 @@ impl ConnectionActor {
                         self.record_wire_sent(total, now, false);
                         self.pmtu.record_probe_sent(pn, target, now);
                     },
-                    Err(ref e2) if is_emsgsize(e2) => self.pmtu.on_emsgsize(),
+                    Err(ref e2) if is_emsgsize(e2) => self.pmtu.on_emsgsize(target),
                     Err(e2) => self.record_transport_send_error(&e2),
                 }
             },

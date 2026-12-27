@@ -390,6 +390,13 @@ impl ReliabilityState {
     pub fn spurious_retransmissions(&self) -> u64 {
         self.spurious_losses
     }
+    /// Returns the packet-distance threshold for declaring an isolated PMTU probe lost on ACK.
+    /// When path reordering is active, returns `None` so probes wait for `probe_timeout` instead
+    /// of falsely failing under jitter/reordering.
+    #[inline]
+    pub(super) fn pmtu_probe_pkt_thresh(&self) -> Option<u64> {
+        if self.reordering_active() { None } else { self.effective_pkt_thresh() }
+    }
     #[inline]
     pub(super) fn effective_pkt_thresh(&self) -> Option<u64> {
         let base = self.fast_loss_threshold?;

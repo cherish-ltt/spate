@@ -197,9 +197,11 @@ async fn rtt_pmtu_warmup_merge_never_exceeds_chunk_size() {
     let server_addr = server.local_addr().expect("server local addr");
     let proxy = spawn_rtt_proxy(server_addr, rtt).await;
     let merged = common::make_payload(0x5254_5404, MESSAGE_COUNT * MESSAGE_LEN);
-    let probe_payload = common::make_payload(0x5254_5405, 4096);
+    let step_payload = common::make_payload(0x5254_5405, 4096);
+    let jumbo_payload = common::make_payload(0x5254_5408, 4096);
     let expected_merged = merged.clone();
-    let expected_probe = probe_payload.clone();
+    let expected_step = step_payload.clone();
+    let expected_jumbo = jumbo_payload.clone();
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("server accept");
@@ -212,9 +214,12 @@ async fn rtt_pmtu_warmup_merge_never_exceeds_chunk_size() {
         let mut merged_buf = vec![0u8; expected_merged.len()];
         stream.read_exact(&mut merged_buf).await.expect("server read merged");
         assert_eq!(merged_buf, expected_merged);
-        let mut probe_buf = vec![0u8; expected_probe.len()];
-        stream.read_exact(&mut probe_buf).await.expect("server read probe");
-        assert_eq!(probe_buf, expected_probe);
+        let mut step_buf = vec![0u8; expected_step.len()];
+        stream.read_exact(&mut step_buf).await.expect("server read step");
+        assert_eq!(step_buf, expected_step);
+        let mut jumbo_buf = vec![0u8; expected_jumbo.len()];
+        stream.read_exact(&mut jumbo_buf).await.expect("server read jumbo");
+        assert_eq!(jumbo_buf, expected_jumbo);
         (server, conn)
     });
 
@@ -237,9 +242,16 @@ async fn rtt_pmtu_warmup_merge_never_exceeds_chunk_size() {
     assert!(max_packet <= 1337 + 35, "max UDP datagram {max_packet} exceeded chunk_size + 35");
     assert!(max_stream <= 1337, "max stream frame {max_stream} exceeded chunk_size");
 
+    // Step 1 on DPLPMTUD ladder: 1437B (standard 1500B IPv4 MTU) confirmed during merged flush.
     capture.reset();
-    stream.write_all(&probe_payload).await.expect("client write probe");
-    conn.flush().await.expect("client flush probe");
+    stream.write_all(&step_payload).await.expect("client write step");
+    conn.flush().await.expect("client flush step");
+    assert_eq!(capture.max_stream_data.load(Ordering::Relaxed), 1437);
+
+    // Step 2 on DPLPMTUD ladder: 4096B jumbo frame confirmed on loopback proxy.
+    capture.reset();
+    stream.write_all(&jumbo_payload).await.expect("client write jumbo");
+    conn.flush().await.expect("client flush jumbo");
     assert_eq!(capture.max_stream_data.load(Ordering::Relaxed), 4096);
 
     let (server, srv_conn) = timeout(common::IO_TIMEOUT, server_task)
@@ -421,6 +433,10 @@ async fn rtt_internet_mtu_sustained_bulk_utilizes_default_inflight_budget() {
             stats.cwnd_bytes > 512 * 1024,
             "RTT {ms}ms cwnd_bytes {} failed to grow past legacy ~334 KiB cap",
             stats.cwnd_bytes
+        );
+        assert_eq!(
+            stats.pmtu_chunk_size, 1437,
+            "RTT {ms}ms internet-MTU path must escalate to 1437B and retain it after 4096B fails"
         );
         assert!(
             retx_pct <= 10.0,

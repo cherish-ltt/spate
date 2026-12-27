@@ -189,7 +189,8 @@ impl ConnectionActor {
         let (newly, probe_acked) = self.reliability.retire_ack_ranges(&ack, now, true, probe_pn);
         let previous = self.pmtu.chunk_size;
         let probe_timeout = self.reliability.pto_timeout(self.config.rto, self.config.ack_delay);
-        self.pmtu.on_ack(largest_acked, probe_acked, newly, (now, probe_timeout));
+        let probe_pkt_thresh = self.reliability.pmtu_probe_pkt_thresh();
+        self.pmtu.on_ack(largest_acked, probe_acked, newly, (now, probe_timeout, probe_pkt_thresh));
         if self.pmtu.chunk_size != previous {
             self.metrics.pmtu_chunk_size.store(self.pmtu.chunk_size, Ordering::Relaxed);
         }

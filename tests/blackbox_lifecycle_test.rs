@@ -758,6 +758,11 @@ async fn lifecycle_stats_pmtu_tracks_probe_ack_and_migration() {
                 side.flush().await.unwrap();
             }
             assert_eq!(side.stats().pmtu_chunk_size, 1200);
+            // First step on the DPLPMTUD ladder confirms 1500B Internet IPv4 payload (1437B).
+            stream.write_all(&[42; 1600]).await.unwrap();
+            side.flush().await.unwrap();
+            assert_eq!(side.stats().pmtu_chunk_size, 1437);
+            // Loopback path subsequently escalates to the jumbo frame step (4096B).
             stream.write_all(&[42; 4096]).await.unwrap();
             side.flush().await.unwrap();
             assert_eq!(side.stats().pmtu_chunk_size, 4096);

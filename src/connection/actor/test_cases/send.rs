@@ -1,5 +1,8 @@
 use super::*;
-use crate::connection::pmtu::{PMTU_MAX_CANDIDATE, PMTU_MAX_PROBE_ATTEMPTS, PMTU_WARMUP_ACKS};
+use crate::connection::pmtu::{
+    PMTU_INTERNET_IPV4_CANDIDATE, PMTU_INTERNET_IPV6_CANDIDATE, PMTU_MAX_CANDIDATE,
+    PMTU_MAX_PROBE_ATTEMPTS, PMTU_WARMUP_ACKS,
+};
 use crate::connection::reliability::frames_wire_len;
 
 #[tokio::test]
@@ -8,12 +11,17 @@ async fn actor_pmtu_and_fast_retransmission_paths() {
     let t0 = Instant::now();
     assert_eq!(h.actor.pmtu.next_target(0, false), None);
     h.actor.pmtu.acked_packets = PMTU_WARMUP_ACKS;
-    assert_eq!(h.actor.pmtu.next_target(0, false), Some(4096));
-    assert_eq!(h.actor.pmtu.next_target(100, false), None);
+    assert_eq!(h.actor.pmtu.next_target(0, false), Some(PMTU_INTERNET_IPV4_CANDIDATE));
+    // Standard 1500B Internet candidate (<= 1437B) is allowed on non-congested lossy WAN links.
+    assert_eq!(h.actor.pmtu.next_target(100, false), Some(PMTU_INTERNET_IPV4_CANDIDATE));
     assert_eq!(h.actor.pmtu.next_target(0, true), None);
-    h.actor.pmtu.probe = Some((99, 4096, t0));
+    h.actor.pmtu.probe = Some((99, PMTU_INTERNET_IPV4_CANDIDATE, t0));
     assert_eq!(h.actor.pmtu.next_target(0, false), None);
     h.actor.pmtu.probe = None;
+    h.actor.pmtu.chunk_size = PMTU_INTERNET_IPV4_CANDIDATE;
+    assert_eq!(h.actor.pmtu.next_target(0, false), Some(4096));
+    // Jumbo candidates (> 1437B) still require loss-free paths.
+    assert_eq!(h.actor.pmtu.next_target(100, false), None);
     h.actor.pmtu.chunk_size = 4096;
     assert_eq!(h.actor.pmtu.next_target(0, false), Some(PMTU_MAX_CANDIDATE));
 
@@ -100,28 +108,82 @@ async fn actor_pmtu_separates_probe_from_normal_frames_and_backs_off() {
     let (frame3, _) = expect_stream_frame(h.actor.next_stream_frame(1));
     assert!(matches!(frame3, Frame::Stream { data, .. } if data.len() == 398));
 
+    // 1500B IPv4 path: confirms 1437B, then 4096B loses twice and converges cleanly at 1437B.
     let mut pmtu = PmtuState::new(1337);
     pmtu.acked_packets = PMTU_WARMUP_ACKS;
+    assert_eq!(pmtu.next_target(128, false), Some(PMTU_INTERNET_IPV4_CANDIDATE));
+    pmtu.record_probe_sent(1, PMTU_INTERNET_IPV4_CANDIDATE, t0);
+    pmtu.on_ack(1, true, 1, (t0, Duration::from_millis(100), Some(3)));
+    assert_eq!(pmtu.chunk_size, PMTU_INTERNET_IPV4_CANDIDATE);
+    assert!(!pmtu.done);
     assert_eq!(pmtu.next_target(0, false), Some(4096));
-    pmtu.record_probe_sent(1, 4096, t0);
+    pmtu.record_probe_sent(2, 4096, t0);
     pmtu.on_probe_loss();
-    assert_eq!(pmtu.next_probe_at, PMTU_WARMUP_ACKS + (PMTU_WARMUP_ACKS << 1));
+    assert_eq!(pmtu.next_probe_at, pmtu.acked_packets + (PMTU_WARMUP_ACKS << 1));
     assert_eq!(pmtu.next_target(0, false), None);
     pmtu.acked_packets = pmtu.next_probe_at;
     assert_eq!(pmtu.next_target(0, false), Some(4096));
-    pmtu.record_probe_sent(2, 4096, t0);
+    pmtu.record_probe_sent(3, 4096, t0);
     assert_eq!(pmtu.attempts, PMTU_MAX_PROBE_ATTEMPTS);
     pmtu.on_probe_loss();
     assert!(pmtu.done);
+    assert_eq!(pmtu.chunk_size, PMTU_INTERNET_IPV4_CANDIDATE);
     assert_eq!(pmtu.next_target(0, false), None);
 
-    // EMSGSIZE immediately stops probing.
+    // EMSGSIZE on 4096 after confirming 1437 immediately stops probing and retains 1437B.
     let mut pmtu2 = PmtuState::new(1337);
     pmtu2.acked_packets = PMTU_WARMUP_ACKS;
-    pmtu2.record_probe_sent(1, 4096, t0);
-    pmtu2.on_emsgsize();
+    pmtu2.record_probe_sent(1, PMTU_INTERNET_IPV4_CANDIDATE, t0);
+    pmtu2.on_ack(1, true, 1, (t0, Duration::from_millis(100), Some(3)));
+    assert_eq!(pmtu2.chunk_size, PMTU_INTERNET_IPV4_CANDIDATE);
+    pmtu2.on_emsgsize(4096);
     assert!(pmtu2.done);
+    assert_eq!(pmtu2.chunk_size, PMTU_INTERNET_IPV4_CANDIDATE);
     assert_eq!(pmtu2.probe, None);
+    assert_eq!(pmtu2.next_target(0, false), None);
+
+    // IPv6 1500B / tunnel path: EMSGSIZE on 1437B falls back to 1417B, confirms 1417B, and stops.
+    let mut pmtu3 = PmtuState::new(1337);
+    pmtu3.acked_packets = PMTU_WARMUP_ACKS;
+    assert_eq!(pmtu3.next_target(64, false), Some(PMTU_INTERNET_IPV4_CANDIDATE));
+    pmtu3.on_emsgsize(PMTU_INTERNET_IPV4_CANDIDATE);
+    assert!(!pmtu3.done);
+    assert_eq!(pmtu3.next_target(64, false), Some(PMTU_INTERNET_IPV6_CANDIDATE));
+    pmtu3.record_probe_sent(2, PMTU_INTERNET_IPV6_CANDIDATE, t0);
+    pmtu3.on_ack(2, true, 1, (t0, Duration::from_millis(100), Some(3)));
+    assert_eq!(pmtu3.chunk_size, PMTU_INTERNET_IPV6_CANDIDATE);
+    assert!(pmtu3.done);
+    assert_eq!(pmtu3.next_target(0, false), None);
+
+    // Reordered path (`pkt_thresh = None`) must not prematurely expire an in-flight probe on
+    // packet distance before `probe_timeout` elapses, allowing a delayed ACK to confirm 1437B.
+    let mut pmtu_reo = PmtuState::new(1337);
+    pmtu_reo.acked_packets = PMTU_WARMUP_ACKS;
+    pmtu_reo.record_probe_sent(10, PMTU_INTERNET_IPV4_CANDIDATE, t0);
+    pmtu_reo.on_ack(
+        25,
+        false,
+        5,
+        (t0 + Duration::from_millis(20), Duration::from_millis(100), None),
+    );
+    assert!(pmtu_reo.probe.is_some(), "reordered ACK before probe_timeout must not drop probe");
+    pmtu_reo.on_ack(
+        26,
+        true,
+        1,
+        (t0 + Duration::from_millis(30), Duration::from_millis(100), None),
+    );
+    assert_eq!(pmtu_reo.chunk_size, PMTU_INTERNET_IPV4_CANDIDATE);
+
+    // PPPoE/VPN path (< 1480B): both 1437B and 1417B fail -> stays safely at 1337B with bounded probes.
+    let mut pmtu4 = PmtuState::new(1337);
+    pmtu4.acked_packets = PMTU_WARMUP_ACKS;
+    pmtu4.on_emsgsize(PMTU_INTERNET_IPV4_CANDIDATE);
+    assert_eq!(pmtu4.next_target(0, false), Some(PMTU_INTERNET_IPV6_CANDIDATE));
+    pmtu4.on_emsgsize(PMTU_INTERNET_IPV6_CANDIDATE);
+    assert!(pmtu4.done);
+    assert_eq!(pmtu4.chunk_size, 1337);
+    assert_eq!(pmtu4.next_target(0, false), None);
 }
 
 #[tokio::test]

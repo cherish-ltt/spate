@@ -570,7 +570,12 @@ impl ConnectionActor {
 
             ack_timer_armed &= self.reliability.has_pending_acks();
             if self.reliability.has_pending_acks() && !ack_timer_armed {
-                ack_timer.as_mut().reset(time::Instant::from_std(now + ack_delay));
+                let effective_ack_delay = if self.conn_ooo_bytes > 0 {
+                    ack_delay.min(Duration::from_millis(2))
+                } else {
+                    ack_delay
+                };
+                ack_timer.as_mut().reset(time::Instant::from_std(now + effective_ack_delay));
                 ack_timer_armed = true;
             }
 

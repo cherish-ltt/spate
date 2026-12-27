@@ -160,17 +160,35 @@ impl ConnectionActor {
     }
 
     pub(super) async fn flush_pending_acks(&mut self, now: Instant) {
-        let max_ack = (self.pmtu.chunk_size + 19).min(MAX_ACK_WIRE_LEN);
-        let mut wire = [0u8; PACKET_HEADER_LEN + MAX_ACK_WIRE_LEN];
+        let max_payload = (self.pmtu.chunk_size + 19).min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN);
+        let max_ack = max_payload.min(MAX_ACK_WIRE_LEN);
+        let mut wire = [0u8; MAX_DATAGRAM_SIZE];
         let Some(ack_len) = self.reliability.encode_ack_wire(now, max_ack, &mut wire[16..]) else {
             return;
         };
+        let mut pos = 16 + ack_len;
+        let max_total = PACKET_HEADER_LEN + max_payload;
+        let mut reliable_ctrl = self.reliability.frame_vec();
+        while max_total.saturating_sub(pos) >= 17
+            && let Some(ctrl) = self.pop_pending_control_frame()
+        {
+            pos += ctrl.put_control_wire(&mut wire[pos..]);
+            if ctrl.is_ack_eliciting() {
+                reliable_ctrl.push(ctrl);
+            }
+        }
         let pn = self.reliability.alloc_pn();
         wire[..8].copy_from_slice(&self.cid.to_be_bytes());
         wire[8..16].copy_from_slice(&pn.to_be_bytes());
-        let total = 16 + ack_len;
-        if self.filter_allows_pkt(pn, &[], &wire[16..total]) {
-            self.send_slice_raw(&wire[..total], now, false).await;
+        let has_reliable = !reliable_ctrl.is_empty();
+        if self.filter_allows_pkt(pn, &[], &wire[16..pos]) {
+            self.send_slice_raw(&wire[..pos], now, has_reliable).await;
+        }
+        if has_reliable {
+            self.reliability.on_packet_sent(pn, now, reliable_ctrl);
+            self.sync_inflight_bytes();
+        } else {
+            self.reliability.recycle_frame_vec(reliable_ctrl);
         }
     }
 

@@ -27,7 +27,8 @@ impl ConnectionActor {
     ) -> bool {
         let mut eof_streams = std::mem::take(&mut self.eof_scratch);
         eof_streams.clear();
-        let (mut saw_ooo, mut saw_ack, mut pending, mut handled) =
+        let prev_conn_ooo = self.conn_ooo_bytes;
+        let (mut saw_dup_data, mut saw_ack, mut pending, mut handled) =
             (false, false, Some(batch), 0usize);
         let mut peer_close = None;
         let (mut recv_pkts, mut recv_bytes) = (0u64, 0u64);
@@ -36,11 +37,11 @@ impl ConnectionActor {
             && let Some(mut batch) = pending.take().or_else(|| self.pkt_rx.try_recv().ok())
         {
             for inbound in batch.drain(..) {
-                let (ooo, ack, valid) =
+                let (dup_data, ack, valid) =
                     self.handle_incoming_datagram(inbound, &mut eof_streams, &mut peer_close, now);
                 recv_pkts += u64::from(valid > 0);
                 recv_bytes += valid as u64;
-                saw_ooo |= ooo;
+                saw_dup_data |= dup_data;
                 saw_ack |= ack;
                 handled += 1;
                 if peer_close.is_some() {
@@ -67,13 +68,17 @@ impl ConnectionActor {
         if saw_ack {
             self.finish_batch_acks(now).await;
         }
-        // Note: on_ack_eliciting_received_at tracks received PNs; when high loss creates
-        // frequent gaps, batching ACKs up to ack_batch_threshold (or on EOF) avoids ACK storms,
-        // while immediate ACK on OOO accelerates fast loss detection on WAN links.
+        // Event-driven ACK pacing: avoid per-batch ACK storms during loss/reordering while
+        // immediately acknowledging critical state transitions (EOF, OOO gap open/close,
+        // duplicate already-delivered data signaling peer spurious retx, or batch threshold).
+        let ooo_opened = prev_conn_ooo == 0 && self.conn_ooo_bytes > 0;
+        let ooo_closed = prev_conn_ooo > 0 && self.conn_ooo_bytes == 0;
+        let ack_thresh = self.effective_ack_batch_threshold();
         if !eof_streams.is_empty()
-            || saw_ooo
-            || self.conn_ooo_bytes > 0
-            || self.reliability.pending_ack_count() >= self.config.ack_batch_threshold
+            || ooo_opened
+            || ooo_closed
+            || saw_dup_data
+            || self.reliability.pending_ack_count() >= ack_thresh
         {
             self.flush_pending_acks(now).await;
             *ack_timer_armed = false;
@@ -87,6 +92,15 @@ impl ConnectionActor {
         self.sync_reliability_metrics();
         self.maybe_notify_flush_waiters();
         false
+    }
+
+    /// Adaptive ACK batching threshold: preserves `config.ack_batch_threshold` at normal rates
+    /// and scales mildly (up to 16) when the receive window is auto-tuned for high-BDP links,
+    /// keeping reverse ACK rate bounded without delaying fast loss recovery.
+    #[inline]
+    fn effective_ack_batch_threshold(&self) -> usize {
+        let base = self.config.ack_batch_threshold.max(1);
+        if self.recv_conn_window >= 8 * 1024 * 1024 { base.max(16) } else { base }
     }
 
     pub(super) fn collect_own_batch(&mut self, src_addr: SocketAddr) -> PktBatch {
@@ -223,19 +237,22 @@ impl ConnectionActor {
                 } else {
                     None
                 };
-                let (eof, dropped) = self.handle_stream_frame(stream_id, offset, buf, now);
+                let (eof, dropped, dup_data) =
+                    self.handle_stream_frame(stream_id, offset, buf, now);
                 if eof {
                     eof_streams.push(stream_id);
                 }
                 if pn >= self.reliability.largest_received_pn {
                     self.update_peer_route(socket_idx, connected, src_addr);
                 }
-                let mut saw_ooo =
-                    !dropped && self.reliability.on_ack_eliciting_received_at(pn, now);
-                if let Some(rec) = fec_recovered {
-                    saw_ooo |= self.deliver_fec_recovered(rec, eof_streams, now);
+                if !dropped {
+                    self.reliability.on_ack_eliciting_received_at(pn, now);
                 }
-                return (saw_ooo, false, dg_len);
+                let mut saw_dup = dup_data;
+                if let Some(rec) = fec_recovered {
+                    saw_dup |= self.deliver_fec_recovered(rec, eof_streams, now);
+                }
+                return (saw_dup, false, dg_len);
             }
         }
         let Ok(ack_only) = Packet::validate_scan(&buf) else {
@@ -243,19 +260,21 @@ impl ConnectionActor {
         };
         self.last_activity = now;
         let (_cid, pn) = (buf.get_u64(), buf.get_u64());
-        let (mut is_ack_eliciting, mut data_dropped, mut saw_ack) = (false, false, false);
+        let (mut is_ack_eliciting, mut data_dropped, mut saw_ack, mut saw_dup) =
+            (false, false, false, false);
         while buf.has_remaining() {
             match buf.get_u8() {
                 FRAME_TYPE_STREAM => {
                     is_ack_eliciting = true;
                     let (stream_id, offset, len) =
                         (buf.get_u64(), buf.get_u64(), buf.get_u16() as usize);
-                    let (eof, dropped) =
+                    let (eof, dropped, dup_data) =
                         self.handle_stream_frame(stream_id, offset, buf.split_to(len), now);
                     if eof {
                         eof_streams.push(stream_id);
                     }
                     data_dropped |= dropped;
+                    saw_dup |= dup_data;
                 },
                 FRAME_TYPE_ACK => {
                     saw_ack = true;
@@ -319,11 +338,10 @@ impl ConnectionActor {
         if !ack_only && pn >= self.reliability.largest_received_pn {
             self.update_peer_route(socket_idx, connected, src_addr);
         }
-        let saw_ooo = is_ack_eliciting
-            && peer_close.is_none()
-            && !data_dropped
-            && self.reliability.on_ack_eliciting_received_at(pn, now);
-        (saw_ooo, saw_ack, dg_len)
+        if is_ack_eliciting && peer_close.is_none() && !data_dropped {
+            self.reliability.on_ack_eliciting_received_at(pn, now);
+        }
+        (saw_dup, saw_ack, dg_len)
     }
 
     fn deliver_fec_recovered(
@@ -332,13 +350,15 @@ impl ConnectionActor {
         eof_streams: &mut Vec<u64>,
         now: Instant,
     ) -> bool {
-        let (eof, dropped) = self.handle_stream_frame(rec.stream_id, rec.offset, rec.data, now);
+        let (eof, dropped, dup_data) =
+            self.handle_stream_frame(rec.stream_id, rec.offset, rec.data, now);
         if eof {
             eof_streams.push(rec.stream_id);
         }
         if !dropped {
             self.metrics.fec_recovered.fetch_add(1, Ordering::Relaxed);
-            return self.reliability.on_ack_eliciting_received_at(rec.pn, now);
+            self.reliability.on_ack_eliciting_received_at(rec.pn, now);
+            return dup_data;
         }
         false
     }
@@ -349,22 +369,22 @@ impl ConnectionActor {
         offset: u64,
         data: Bytes,
         now: Instant,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         let Some(end) = offset.checked_add(data.len() as u64) else {
-            return (false, true);
+            return (false, true, false);
         };
         if !self.streams.contains_key(&stream_id) {
             if self.closed_streams.contains_key(&stream_id) {
                 self.credit_discarded_data(stream_id, end);
-                return (false, false);
+                return (false, false, true);
             }
             if self.streams.len() >= self.config.max_concurrent_streams {
-                return (false, true);
+                return (false, true, false);
             }
             let stream = self.add_stream(stream_id);
             let _ = self.accept_stream_tx.send(stream);
         }
-        let (eof, peer_filled_window, ooo_added) = {
+        let (eof, peer_filled_window, ooo_added, dup_data) = {
             let state = self.streams.get_mut(&stream_id).expect("stream present");
             let (stream_end, bytes_read, recv_stopped) =
                 (state.recv_end, state.bytes_read, state.recv_stopped);
@@ -374,7 +394,7 @@ impl ConnectionActor {
                 }
                 let eof = state.recv_buf.is_eof() || state.peer_fin_seen;
                 self.credit_discarded_data(stream_id, end);
-                return (eof, false);
+                return (eof, false, false);
             }
             let stream_unread = stream_end.saturating_sub(bytes_read);
             let active = if stream_unread == 0 {
@@ -391,7 +411,7 @@ impl ConnectionActor {
             let stream_limit =
                 state.sent_max_stream_data.max(bytes_read.saturating_add(stream_window));
             if end > stream_limit || self.conn_bytes_recvd.saturating_add(new_bytes) > conn_limit {
-                return (false, true);
+                return (false, true, false);
             }
             if new_bytes > 0 {
                 if stream_unread == 0 {
@@ -405,6 +425,7 @@ impl ConnectionActor {
                 state.peer_fin_seen = true;
             }
             let prev_ooo = state.recv_buf.ooo_bytes();
+            let dup_data = !data.is_empty() && end <= state.recv_buf.next_offset();
             let in_order = if state.recv_buf.try_deliver_in_order(offset, data.len()) {
                 Some(data)
             } else {
@@ -426,7 +447,7 @@ impl ConnectionActor {
             let ooo_added = new_ooo.saturating_sub(prev_ooo);
             self.conn_ooo_bytes =
                 self.conn_ooo_bytes.saturating_add(new_ooo).saturating_sub(prev_ooo);
-            (eof, new_bytes > 0 && peer_filled_window, ooo_added)
+            (eof, new_bytes > 0 && peer_filled_window, ooo_added, dup_data)
         };
         if peer_filled_window {
             self.refresh_recv_advertisements();
@@ -455,6 +476,6 @@ impl ConnectionActor {
                 self.apply_budget_snapshot();
             }
         }
-        (eof, false)
+        (eof, false, dup_data)
     }
 }

@@ -191,6 +191,17 @@ impl ConnectionActor {
         {
             return;
         }
+        // Coalesce pending ACK + control frames into a single UDP packet whenever an ACK is
+        // already pending, eliminating split pure-ACK + standalone-control packets.
+        if self.reliability.has_pending_acks() {
+            self.flush_pending_acks(now).await;
+            if self.pending_max_stream_data.is_empty()
+                && self.pending_stop_sending.is_empty()
+                && !self.pending_max_data
+            {
+                return;
+            }
+        }
         let budget = (19 + self.pmtu.chunk_size.max(1)).min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN);
         let mut frames = self.reliability.frame_vec();
         let mut used = 0usize;

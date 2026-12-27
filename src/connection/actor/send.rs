@@ -221,14 +221,12 @@ impl ConnectionActor {
         } else {
             self.reliability.non_congested_loss_rate()
         };
-        for p in queued.drain(..) {
+        let batch_len = queued.len();
+        let queue_empty = self.ready_send_streams.is_empty();
+        for (idx, p) in queued.drain(..).enumerate() {
             let wire_len = 35 + p.data.len();
-            if let Some(block) = self.maybe_feed_fec(
-                fec_mode,
-                fec_active_loss,
-                &p,
-                self.ready_send_streams.is_empty(),
-            ) {
+            let is_batch_tail = queue_empty && idx + 1 == batch_len;
+            if let Some(block) = self.maybe_feed_fec(fec_mode, fec_active_loss, &p, is_batch_tail) {
                 parity_blocks.push(block);
             }
             let mut frames = self.reliability.frame_vec();

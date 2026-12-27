@@ -9,7 +9,14 @@ const CWND_GAIN: f64 = 2.0;
 const STARTUP_GROWTH_TARGET: f64 = 1.25;
 const STARTUP_FULL_BW_ROUNDS: u8 = 3;
 const PROBE_BW_CRUISE_ROUNDS: u64 = 6;
+const PROBE_BW_BOUNDED_CRUISE_ROUNDS: u64 = 12;
 const PROBE_BW_MAX_CRUISE_DUR: Duration = Duration::from_millis(1200);
+const PROBE_BW_BOUNDED_MAX_CRUISE_DUR: Duration = Duration::from_millis(2400);
+const PROBE_UP_BOUNDED_GAIN: f64 = 1.25;
+const SHALLOW_LOSS_THRESH: f64 = 0.32;
+const SHALLOW_MIN_ROUND_PKTS: usize = 48;
+const PROBE_UP_LOSS_DELTA: f64 = 0.05;
+const PROBE_UP_FAST_EXIT_LOST_PKTS: usize = 8;
 const MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
 const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
 const MAX_LOSS_COMP_GAIN: f64 = 1.35;
@@ -147,6 +154,14 @@ pub(super) struct BbrState {
     prior_cwnd_before_probe_rtt: Option<usize>,
     loss_rate_ewma: f64,
     loss_in_round: bool,
+    round_acked_pkts: usize,
+    round_lost_pkts: usize,
+    round_delivered_bytes: usize,
+    inflight_hi_round: u64,
+    shallow_bounded: bool,
+    ceiling_confirmed: bool,
+    cruise_loss_rate: f64,
+    cruise_loss_rounds: u8,
     pacing_rate_bps: Option<f64>,
     target_cwnd_bytes: usize,
 }
@@ -178,6 +193,14 @@ impl BbrState {
             prior_cwnd_before_probe_rtt: None,
             loss_rate_ewma: 0.0,
             loss_in_round: false,
+            round_acked_pkts: 0,
+            round_lost_pkts: 0,
+            round_delivered_bytes: 0,
+            inflight_hi_round: 0,
+            shallow_bounded: false,
+            ceiling_confirmed: false,
+            cruise_loss_rate: 0.0,
+            cruise_loss_rounds: 0,
             pacing_rate_bps: None,
             target_cwnd_bytes: initial_cwnd_bytes,
         }
@@ -233,10 +256,11 @@ impl BbrState {
         srtt_high || latest_high
     }
 
-    /// Returns `true` when RTT sits close to `min_rtt` (no meaningful bottleneck queue).
+    /// Returns `true` when RTT sits close to `min_rtt` and no shallow-queue ceiling
+    /// (`shallow_bounded`) is actively bounding the pipe.
     #[inline]
     pub(super) fn is_non_congested(&self, srtt: Option<Duration>) -> bool {
-        self.is_non_congested_with_reo(srtt, Duration::ZERO)
+        !self.shallow_bounded && self.is_non_congested_with_reo(srtt, Duration::ZERO)
     }
 
     #[inline]
@@ -249,7 +273,7 @@ impl BbrState {
 
     #[inline]
     fn loss_comp_gain(&self, srtt: Option<Duration>, reordering_time: Duration) -> f64 {
-        if !reordering_time.is_zero() || !self.is_non_congested(srtt) {
+        if self.shallow_bounded || !reordering_time.is_zero() || !self.is_non_congested(srtt) {
             return 1.0;
         }
         let loss = self.loss_rate_ewma.clamp(0.0, 0.30);
@@ -318,6 +342,9 @@ impl BbrState {
         // Decay packet-level loss EWMA for each newly acknowledged packet.
         if sample.acked_pkts > 0 {
             self.loss_rate_ewma *= LOSS_EWMA_ALPHA.powi(sample.acked_pkts.min(32) as i32);
+            self.round_acked_pkts = self.round_acked_pkts.saturating_add(sample.acked_pkts);
+            self.round_delivered_bytes =
+                self.round_delivered_bytes.saturating_add(sample.acked_bytes);
         }
 
         // Advance RTT round counter.
@@ -339,6 +366,16 @@ impl BbrState {
         let min_rtt_expired = self.update_min_rtt(sample.latest_rtt, now);
         let queue_building =
             self.is_queue_building(sample.srtt, sample.latest_rtt, sample.reordering_time);
+
+        if round_start {
+            self.evaluate_round_loss(
+                sample.reordering_time,
+                queue_building,
+                (min_cwnd, max_cwnd),
+                now,
+            );
+        }
+
         let bdp = self.bdp_bytes(sample.srtt, sample.reordering_time);
 
         self.advance_state(
@@ -360,6 +397,125 @@ impl BbrState {
         self.target_cwnd_bytes = new_cwnd;
         self.update_pacing_rate(sample.srtt, sample.reordering_time, new_cwnd, min_cwnd);
         new_cwnd
+    }
+
+    /// Evaluates per-round delivery vs loss to detect shallow-queue / policer tail-drop overflow
+    /// (which produces flat RTTs with high burst loss) while preserving 1–20% random WAN loss.
+    fn evaluate_round_loss(
+        &mut self,
+        reordering_time: Duration,
+        queue_building: bool,
+        (min_cwnd, max_cwnd): (usize, usize),
+        now: Instant,
+    ) {
+        let r_acked = self.round_acked_pkts;
+        let r_lost = self.round_lost_pkts;
+        let r_delivered = self.round_delivered_bytes;
+        self.round_acked_pkts = 0;
+        self.round_lost_pkts = 0;
+        self.round_delivered_bytes = 0;
+
+        if !reordering_time.is_zero() || matches!(self.mode, BbrMode::ProbeRtt) {
+            return;
+        }
+        let r_tot = r_acked.saturating_add(r_lost);
+        if r_tot == 0 {
+            return;
+        }
+        let r_loss = r_lost as f64 / r_tot as f64;
+        let cap_est = r_delivered.clamp(min_cwnd.min(max_cwnd), max_cwnd);
+
+        if matches!(self.mode, BbrMode::Drain | BbrMode::ProbeBw(ProbeBwPhase::Down)) {
+            return;
+        }
+        if !queue_building && r_tot >= SHALLOW_MIN_ROUND_PKTS && r_loss > SHALLOW_LOSS_THRESH {
+            if matches!(self.mode, BbrMode::Startup) {
+                // First high-loss burst during Startup (2.89x pacing): exit Startup into Drain
+                // first without locking shallow_bounded yet so a one-shot Startup burst overflow
+                // (e.g. loopback socket buffer) does not prematurely pin cwnd. If high loss
+                // recurs after Drain in Cruise/ProbeBW, shallow_bounded locks immediately.
+                self.mode = BbrMode::Drain;
+                self.cycle_start_round = self.round_count;
+                self.cycle_start_time = Some(now);
+                return;
+            }
+            let next_hi = match self.inflight_hi {
+                Some(hi) if self.shallow_bounded => {
+                    (((hi as f64) * 0.90).round() as usize).min(cap_est.max(hi * 85 / 100))
+                },
+                _ => cap_est,
+            }
+            .clamp(min_cwnd.min(max_cwnd), max_cwnd);
+            self.inflight_hi = Some(next_hi);
+            self.inflight_hi_round = self.round_count;
+            self.shallow_bounded = true;
+            self.ceiling_confirmed = false;
+            self.cruise_loss_rounds = 0;
+            self.enter_probe_bw(ProbeBwPhase::Down, now);
+            return;
+        }
+        if self.shallow_bounded
+            && matches!(self.mode, BbrMode::ProbeBw(ProbeBwPhase::Up))
+            && let Some(hi) = self.inflight_hi
+            && r_tot >= 16
+            && r_loss > (self.cruise_loss_rate + PROBE_UP_LOSS_DELTA).max(PROBE_UP_LOSS_DELTA)
+        {
+            // ProbeUp collided with the shallow-queue ceiling (loss jumped meaningfully above
+            // the Cruise baseline): lock inflight_hi just below the wall and cruise longer.
+            let next_hi =
+                (((hi as f64) * 0.96).round() as usize).clamp(min_cwnd.min(max_cwnd), max_cwnd);
+            self.inflight_hi = Some(next_hi);
+            self.inflight_hi_round = self.round_count;
+            self.ceiling_confirmed = true;
+            self.cruise_loss_rounds = 0;
+            self.enter_probe_bw(ProbeBwPhase::Down, now);
+            return;
+        }
+        self.check_cruise_loss_elasticity(r_tot, r_loss, queue_building, (min_cwnd, max_cwnd));
+    }
+
+    /// Causal elasticity check during shallow-bounded `Cruise`: if tightening `inflight_hi` does
+    /// not reduce moderate loss (8–26%) with flat RTT, the loss is non-congestive random WAN loss
+    /// rather than a shallow queue, so release `inflight_hi` and restore loss compensation.
+    fn check_cruise_loss_elasticity(
+        &mut self,
+        r_tot: usize,
+        r_loss: f64,
+        queue_building: bool,
+        (min_cwnd, max_cwnd): (usize, usize),
+    ) {
+        if !self.shallow_bounded {
+            return;
+        }
+        let Some(hi) = self.inflight_hi else {
+            self.shallow_bounded = false;
+            return;
+        };
+        if !matches!(self.mode, BbrMode::ProbeBw(ProbeBwPhase::Cruise)) {
+            return;
+        }
+        if r_tot >= 16 {
+            self.cruise_loss_rate = self.cruise_loss_rate * 0.5 + r_loss * 0.5;
+        }
+        if queue_building || self.round_count < self.inflight_hi_round.saturating_add(2) {
+            return;
+        }
+        if r_tot >= 20 && r_loss > 0.08 && r_loss <= 0.26 {
+            self.cruise_loss_rounds = self.cruise_loss_rounds.saturating_add(1);
+            if self.cruise_loss_rounds == 1 {
+                let tightened =
+                    (((hi as f64) * 0.90).round() as usize).clamp(min_cwnd.min(max_cwnd), max_cwnd);
+                self.inflight_hi = Some(tightened);
+                self.inflight_hi_round = self.round_count;
+            } else if self.cruise_loss_rounds >= 2 {
+                self.inflight_hi = None;
+                self.shallow_bounded = false;
+                self.ceiling_confirmed = false;
+                self.cruise_loss_rounds = 0;
+            }
+        } else if r_loss <= 0.04 {
+            self.cruise_loss_rounds = 0;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -418,8 +574,13 @@ impl BbrState {
                 }
             },
             BbrMode::Drain => {
-                let drained = bdp == 0
-                    || sample.inflight_after <= bdp
+                let drain_target = if self.shallow_bounded {
+                    self.inflight_hi.map_or(bdp, |hi| if bdp > 0 { bdp.min(hi) } else { hi })
+                } else {
+                    bdp
+                };
+                let drained = drain_target == 0
+                    || sample.inflight_after <= drain_target
                     || self.round_count > self.cycle_start_round;
                 if drained {
                     self.enter_probe_bw(ProbeBwPhase::Cruise, now);
@@ -430,9 +591,10 @@ impl BbrState {
                     self.enter_probe_bw(ProbeBwPhase::Down, now);
                     return;
                 }
-                // Once RTT stays flat in Cruise, relax stale inflight_hi so random loss does not
-                // leave cwnd permanently pinned below 2x BDP.
-                if round_start
+                // For deep-queue transient RTT spikes (non-shallow), relax stale inflight_hi once
+                // RTT stays flat so random loss does not leave cwnd pinned below 2x BDP.
+                if !self.shallow_bounded
+                    && round_start
                     && self.is_non_congested_with_reo(sample.srtt, sample.reordering_time)
                     && !queue_building
                 {
@@ -442,9 +604,16 @@ impl BbrState {
                 let time_elapsed = self
                     .cycle_start_time
                     .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
-                if rounds_elapsed >= PROBE_BW_CRUISE_ROUNDS
-                    || time_elapsed >= PROBE_BW_MAX_CRUISE_DUR
-                {
+                let (max_rounds, max_dur) = if self.shallow_bounded {
+                    if self.ceiling_confirmed {
+                        (PROBE_BW_BOUNDED_CRUISE_ROUNDS, PROBE_BW_BOUNDED_MAX_CRUISE_DUR)
+                    } else {
+                        (2, Duration::from_millis(400))
+                    }
+                } else {
+                    (PROBE_BW_CRUISE_ROUNDS, PROBE_BW_MAX_CRUISE_DUR)
+                };
+                if rounds_elapsed >= max_rounds || time_elapsed >= max_dur {
                     let next = if self.inflight_hi.is_some() {
                         ProbeBwPhase::Refill
                     } else {
@@ -462,12 +631,41 @@ impl BbrState {
             },
             BbrMode::ProbeBw(ProbeBwPhase::Up) => {
                 if queue_building {
-                    if self.loss_in_round && bdp > 0 {
-                        let min_hi = ((bdp as f64) * 1.5).round() as usize;
-                        let bound = min_hi.max(sample.inflight_before * 85 / 100);
-                        self.inflight_hi = Some(bound);
+                    if self.loss_in_round {
+                        let bound = ((sample.inflight_before as f64) * 0.85).round() as usize;
+                        let next_hi = if self.shallow_bounded {
+                            self.inflight_hi.map_or(bound, |hi| hi.min(bound)).max(min_cwnd)
+                        } else {
+                            let min_hi = ((bdp as f64) * 1.5).round() as usize;
+                            min_hi.max(bound).max(min_cwnd)
+                        };
+                        self.inflight_hi = Some(next_hi);
+                        self.inflight_hi_round = self.round_count;
+                        if self.shallow_bounded {
+                            self.ceiling_confirmed = true;
+                        }
                     }
                     self.enter_probe_bw(ProbeBwPhase::Down, now);
+                } else if self.shallow_bounded
+                    && let Some(hi) = self.inflight_hi
+                {
+                    if self.round_count > self.cycle_start_round {
+                        // Clean bounded probe without hitting the ceiling: grow inflight_hi by
+                        // 1.25x and keep probing upward until we locate the real capacity wall
+                        // or reach 2x BDP (freeing shallow_bounded).
+                        let grown = ((hi as f64) * PROBE_UP_BOUNDED_GAIN).round() as usize;
+                        if bdp > 0 && grown >= bdp.saturating_mul(2) {
+                            self.inflight_hi = None;
+                            self.shallow_bounded = false;
+                            self.ceiling_confirmed = false;
+                            self.enter_probe_bw(ProbeBwPhase::Cruise, now);
+                        } else {
+                            self.inflight_hi = Some(grown.max(min_cwnd));
+                            self.inflight_hi_round = self.round_count;
+                            self.cycle_start_round = self.round_count;
+                            self.cycle_start_time = Some(now);
+                        }
+                    }
                 } else if self.round_count >= self.cycle_start_round.saturating_add(2)
                     || (self.round_count > self.cycle_start_round
                         && bdp > 0
@@ -479,9 +677,14 @@ impl BbrState {
                 }
             },
             BbrMode::ProbeBw(ProbeBwPhase::Down) => {
+                let down_target = if self.shallow_bounded {
+                    self.inflight_hi.map_or(0, |hi| hi.saturating_mul(90) / 100)
+                } else {
+                    ((bdp as f64) * 1.25).round() as usize
+                };
                 let drained = !queue_building
-                    && (bdp == 0
-                        || sample.inflight_after <= ((bdp as f64) * 1.25).round() as usize
+                    && (down_target == 0
+                        || sample.inflight_after <= down_target
                         || self.round_count > self.cycle_start_round);
                 let timed_out = self.round_count >= self.cycle_start_round.saturating_add(2);
                 if drained || timed_out {
@@ -524,12 +727,13 @@ impl BbrState {
             current_cwnd <= 256 * 1024 || sample.inflight_before >= current_cwnd / 2;
 
         let mut target = if bdp > 0 {
-            let loss_headroom =
-                if self.is_non_congested_with_reo(sample.srtt, sample.reordering_time) {
-                    self.loss_rate_ewma.clamp(0.0, 0.30) * 2.0
-                } else {
-                    0.0
-                };
+            let loss_headroom = if !self.shallow_bounded
+                && self.is_non_congested_with_reo(sample.srtt, sample.reordering_time)
+            {
+                self.loss_rate_ewma.clamp(0.0, 0.30) * 2.0
+            } else {
+                0.0
+            };
             let bdp_cwnd = ((bdp as f64) * (CWND_GAIN + loss_headroom)).round() as usize;
             if matches!(self.mode, BbrMode::Startup) {
                 let ramp = if cwnd_utilized {
@@ -557,11 +761,19 @@ impl BbrState {
             current_cwnd
         };
 
-        // Respect inflight_hi bound during non-probing phases when real congestion occurred.
-        if let Some(hi) = self.inflight_hi
-            && !matches!(self.mode, BbrMode::ProbeBw(ProbeBwPhase::Up))
-        {
-            target = target.min(hi.max(min_cwnd));
+        // Respect inflight_hi bound: hard cap outside ProbeUp, controlled +25% cap during
+        // shallow-bounded ProbeUp.
+        if let Some(hi) = self.inflight_hi {
+            if self.shallow_bounded {
+                let cap = if matches!(self.mode, BbrMode::ProbeBw(ProbeBwPhase::Up)) {
+                    ((hi as f64) * PROBE_UP_BOUNDED_GAIN).round() as usize
+                } else {
+                    hi
+                };
+                target = target.min(cap.max(min_cwnd));
+            } else if !matches!(self.mode, BbrMode::ProbeBw(ProbeBwPhase::Up)) {
+                target = target.min(hi.max(min_cwnd));
+            }
         }
 
         target.clamp(min_cwnd.min(max_cwnd), max_cwnd)
@@ -578,7 +790,7 @@ impl BbrState {
         let gain = self.pacing_gain();
         let min_rate =
             srtt.filter(|d| !d.is_zero()).map_or(0.0, |s| min_cwnd as f64 / s.as_secs_f64());
-        let rate = if comp_bw > 0.0 {
+        let mut rate = if comp_bw > 0.0 {
             let bw_rate = comp_bw * gain;
             if matches!(self.mode, BbrMode::Startup)
                 && let Some(s) = srtt.filter(|d| !d.is_zero())
@@ -594,6 +806,21 @@ impl BbrState {
         } else {
             return;
         };
+        // When shallow_bounded is active, cap pacing rate to the sustainable inflight_hi / rtt
+        // ceiling so a stale burst max_bw sample cannot keep overflowing the shallow queue.
+        if self.shallow_bounded
+            && let Some(hi) = self.inflight_hi
+            && let Some(rtt) = self.min_rtt.or(srtt).filter(|d| !d.is_zero())
+        {
+            let eff_rtt = rtt.max(Duration::from_millis(1)).as_secs_f64();
+            let hi_gain = match self.mode {
+                BbrMode::Drain | BbrMode::ProbeBw(ProbeBwPhase::Down) => PROBE_DOWN_GAIN,
+                BbrMode::ProbeBw(ProbeBwPhase::Up) => PROBE_UP_BOUNDED_GAIN,
+                _ => 1.0,
+            };
+            let hi_rate = (hi as f64 / eff_rtt) * hi_gain;
+            rate = rate.min(hi_rate);
+        }
         let rate = rate.max(min_rate);
         if rate > 1.0 && rate.is_finite() {
             self.pacing_rate_bps = Some(rate);
@@ -607,12 +834,13 @@ impl BbrState {
             let keep = LOSS_EWMA_ALPHA.powi(lost_pkts.min(32) as i32);
             self.loss_rate_ewma = self.loss_rate_ewma * keep + (1.0 - keep);
             self.loss_in_round = true;
+            self.round_lost_pkts = self.round_lost_pkts.saturating_add(lost_pkts);
         }
     }
 
     /// Handles congestive loss recovery on entering a new recovery epoch. Non-congestive random
     /// WAN loss (flat RTT) never collapses `cwnd` or `inflight_hi`; congestive queue-buildup loss
-    /// triggers `ProbeBW::Down` and bounds `inflight_hi`.
+    /// or bounded `ProbeBW::Up` tail-drop triggers `ProbeBW::Down` and bounds `inflight_hi`.
     pub(super) fn on_loss(&mut self, ctx: LossContext, now: Instant) -> (usize, bool) {
         let LossContext {
             lost_pkts,
@@ -625,7 +853,14 @@ impl BbrState {
             current_cwnd,
         } = ctx;
         self.record_loss(lost_pkts);
-        if !self.is_queue_building(srtt, latest_rtt, reordering_time) {
+        let probe_up_collision = self.shallow_bounded
+            && matches!(self.mode, BbrMode::ProbeBw(ProbeBwPhase::Up))
+            && self.inflight_hi.is_some()
+            && self.cruise_loss_rate < 0.03
+            && reordering_time.is_zero()
+            && lost_pkts >= PROBE_UP_FAST_EXIT_LOST_PKTS;
+        let queue_building = self.is_queue_building(srtt, latest_rtt, reordering_time);
+        if !queue_building && !probe_up_collision {
             // Pure random WAN loss with flat RTT: never collapse cwnd or inflight_hi.
             return (current_cwnd, false);
         }
@@ -636,17 +871,37 @@ impl BbrState {
             self.prior_cwnd_before_loss = Some(current_cwnd);
             self.prior_mode_before_loss = Some(self.mode);
         }
-        // Congestive loss with queue buildup: cap inflight_hi and enter ProbeBW::Down.
-        let bdp = self.bdp_bytes(srtt, reordering_time);
-        let min_hi = ((bdp as f64) * 1.5).round() as usize;
-        let new_hi = ((inflight_before as f64) * 0.85).round() as usize;
-        let bounded_hi = new_hi.max(min_hi).max(min_cwnd).min(max_cwnd);
+        let bounded_hi = if probe_up_collision && !queue_building {
+            let hi = self.inflight_hi.unwrap_or(inflight_before);
+            (((hi as f64) * 0.96).round() as usize).clamp(min_cwnd.min(max_cwnd), max_cwnd)
+        } else if self.shallow_bounded {
+            let new_hi = ((inflight_before as f64) * 0.85).round() as usize;
+            self.inflight_hi
+                .map_or(new_hi, |hi| hi.min(new_hi))
+                .clamp(min_cwnd.min(max_cwnd), max_cwnd)
+        } else {
+            // Deep-queue congestive buildup: preserve 1.5x BDP floor so transient Startup
+            // queuing under 1-20% random loss does not pin cwnd below BDP.
+            let bdp = self.bdp_bytes(srtt, reordering_time);
+            let min_hi = ((bdp as f64) * 1.5).round() as usize;
+            let new_hi = ((inflight_before as f64) * 0.85).round() as usize;
+            new_hi.max(min_hi).clamp(min_cwnd.min(max_cwnd), max_cwnd)
+        };
         self.inflight_hi = Some(bounded_hi);
+        self.inflight_hi_round = self.round_count;
+        if self.shallow_bounded {
+            self.ceiling_confirmed = true;
+        }
+        self.cruise_loss_rounds = 0;
         if !matches!(self.mode, BbrMode::ProbeRtt) {
             self.enter_probe_bw(ProbeBwPhase::Down, now);
         }
         let shrunk = ((current_cwnd as f64) * 0.75).round() as usize;
-        let next_cwnd = shrunk.clamp(min_cwnd.min(max_cwnd), max_cwnd);
+        let next_cwnd = if self.shallow_bounded {
+            shrunk.min(bounded_hi).clamp(min_cwnd.min(max_cwnd), max_cwnd)
+        } else {
+            shrunk.clamp(min_cwnd.min(max_cwnd), max_cwnd)
+        };
         self.target_cwnd_bytes = next_cwnd;
         self.update_pacing_rate(srtt, reordering_time, next_cwnd, min_cwnd);
         (next_cwnd, next_cwnd < current_cwnd)
@@ -659,7 +914,13 @@ impl BbrState {
         self.loss_rate_ewma =
             ((self.loss_rate_ewma - (1.0 - LOSS_EWMA_ALPHA)) / LOSS_EWMA_ALPHA).max(0.0);
         self.loss_in_round = false;
+        self.round_lost_pkts = self.round_lost_pkts.saturating_sub(1);
         self.inflight_hi = self.prior_inflight_hi.take();
+        if self.inflight_hi.is_none() {
+            self.shallow_bounded = false;
+            self.ceiling_confirmed = false;
+        }
+        self.cruise_loss_rounds = 0;
         if let Some(prior_mode) = self.prior_mode_before_loss.take()
             && matches!(self.mode, BbrMode::ProbeBw(ProbeBwPhase::Down))
         {
@@ -914,5 +1175,199 @@ mod tests {
         );
         assert_eq!(bbr.mode(), BbrMode::ProbeBw(ProbeBwPhase::Cruise));
         assert!(cwnd > min_cwnd, "cwnd must recover after ProbeRTT");
+    }
+
+    #[test]
+    fn bbr_shallow_queue_tail_drop_converges_inflight_hi_and_disables_loss_comp() {
+        let mut bbr = BbrState::new(256 * 1024);
+        let t0 = Instant::now();
+        let min_rtt = Duration::from_millis(100);
+        let link_bps = 12.5 * 1024.0 * 1024.0; // 100 Mbps
+        let full_bdp = (link_bps * min_rtt.as_secs_f64()) as usize; // ~1.25 MiB
+        // Shallow pipe cap: ~450 KiB per RTT (< 0.4x full BDP), with only 5-10ms queuing delay.
+        let pipe_cap_bytes: usize = 450 * 1024;
+        let pkt_bytes: usize = 1493;
+        let mut cwnd = 256 * 1024;
+        let mut delivered: u64 = 0;
+
+        let mut late_sent_pkts = 0usize;
+        let mut late_lost_pkts = 0usize;
+
+        for round in 0..30u64 {
+            let now = t0 + min_rtt * (round as u32 + 1);
+            let pace = bbr.pacing_rate_bps().unwrap_or(cwnd as f64 / min_rtt.as_secs_f64());
+            let desired_bytes = ((pace * min_rtt.as_secs_f64()) as usize).min(cwnd).max(pkt_bytes);
+            let delivered_round = desired_bytes.min(pipe_cap_bytes);
+            let lost_bytes = desired_bytes.saturating_sub(pipe_cap_bytes);
+            let acked_pkts = (delivered_round / pkt_bytes).max(1);
+            let lost_pkts = lost_bytes / pkt_bytes;
+
+            if round >= 10 {
+                late_sent_pkts += acked_pkts + lost_pkts;
+                late_lost_pkts += lost_pkts;
+            }
+
+            // Shallow queue adds only 8ms queuing delay (far below the 43ms deep-queue threshold).
+            let rtt_sample = if lost_pkts > 0 {
+                min_rtt + Duration::from_millis(8)
+            } else {
+                min_rtt + Duration::from_millis(2)
+            };
+
+            if lost_pkts > 0 {
+                let (after_loss, _) = bbr.on_loss(
+                    LossContext {
+                        lost_pkts,
+                        srtt: Some(rtt_sample),
+                        latest_rtt: Some(rtt_sample + Duration::from_millis(2)),
+                        reordering_time: Duration::ZERO,
+                        inflight_before: desired_bytes,
+                        min_cwnd: 16 * 1024,
+                        max_cwnd: 16 * 1024 * 1024,
+                        current_cwnd: cwnd,
+                    },
+                    now,
+                );
+                cwnd = after_loss;
+            }
+
+            let prior = delivered;
+            delivered += delivered_round as u64;
+            // Simulate realistic burst delivery-rate sample (near link_bps for delivered burst).
+            let sample_interval =
+                Duration::from_secs_f64((delivered_round as f64 / link_bps).max(0.005));
+            let sample = RateSample {
+                delivered_bytes: delivered_round as u64,
+                interval: sample_interval,
+                prior_delivered: prior,
+                acked_pkts,
+                acked_bytes: delivered_round,
+                is_app_limited: false,
+                latest_rtt: Some(rtt_sample),
+                srtt: Some(rtt_sample),
+                reordering_time: Duration::ZERO,
+                inflight_before: desired_bytes,
+                inflight_after: desired_bytes / 2,
+            };
+            cwnd = bbr.on_ack(
+                &sample,
+                AckContext {
+                    total_delivered: delivered,
+                    min_cwnd: 16 * 1024,
+                    max_cwnd: 16 * 1024 * 1024,
+                    current_cwnd: cwnd,
+                },
+                now,
+            );
+        }
+
+        let hi = bbr.inflight_hi().expect("shallow queue tail-drop must lock inflight_hi");
+        assert!(
+            hi < (full_bdp * 3) / 2,
+            "inflight_hi must converge below 1.5x BDP: hi={hi} vs 1.5*bdp={}",
+            (full_bdp * 3) / 2
+        );
+        assert!(
+            !bbr.is_non_congested(Some(min_rtt + Duration::from_millis(5))),
+            "bounded shallow-queue state must disable non-congestive loss compensation"
+        );
+        let late_loss_rate = late_lost_pkts as f64 / late_sent_pkts.max(1) as f64;
+        assert!(
+            late_loss_rate < 0.20,
+            "steady-state shallow-queue loss rate must converge well below 20%: {:.2}%",
+            late_loss_rate * 100.0
+        );
+    }
+
+    #[test]
+    fn bbr_bounded_cruise_releases_inflight_hi_under_persistent_random_loss() {
+        let mut bbr = BbrState::new(512 * 1024);
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(100);
+        let min_cwnd = 16 * 1024;
+        let max_cwnd = 16 * 1024 * 1024;
+        let mut cwnd = 1_500_000;
+        let mut delivered = 0u64;
+
+        // Seed min_rtt and BtlBw and exit Startup -> Drain -> Cruise cleanly.
+        for r in 0..6u32 {
+            let now = t0 + rtt * (r + 1);
+            let prior = delivered;
+            delivered += 1_250_000;
+            let sample = RateSample {
+                delivered_bytes: 1_250_000,
+                interval: rtt,
+                prior_delivered: prior,
+                acked_pkts: 80,
+                acked_bytes: 1_250_000,
+                is_app_limited: false,
+                latest_rtt: Some(rtt),
+                srtt: Some(rtt),
+                reordering_time: Duration::ZERO,
+                inflight_before: cwnd,
+                inflight_after: 600_000,
+            };
+            cwnd = bbr.on_ack(
+                &sample,
+                AckContext { total_delivered: delivered, min_cwnd, max_cwnd, current_cwnd: cwnd },
+                now,
+            );
+        }
+        assert_eq!(bbr.mode(), BbrMode::ProbeBw(ProbeBwPhase::Cruise));
+
+        // Trigger shallow_bounded during Cruise via one transient >32% loss burst round.
+        bbr.record_loss(40);
+        let prior = delivered;
+        delivered += 600_000;
+        let burst_sample = RateSample {
+            delivered_bytes: 600_000,
+            interval: rtt,
+            prior_delivered: prior,
+            acked_pkts: 60,
+            acked_bytes: 600_000,
+            is_app_limited: false,
+            latest_rtt: Some(rtt + Duration::from_millis(2)),
+            srtt: Some(rtt + Duration::from_millis(2)),
+            reordering_time: Duration::ZERO,
+            inflight_before: cwnd,
+            inflight_after: cwnd / 2,
+        };
+        cwnd = bbr.on_ack(
+            &burst_sample,
+            AckContext { total_delivered: delivered, min_cwnd, max_cwnd, current_cwnd: cwnd },
+            t0 + rtt * 7,
+        );
+        assert!(bbr.inflight_hi().is_some());
+        assert!(bbr.shallow_bounded);
+
+        // Subsequent rounds have flat RTT and persistent ~18% random loss (inelastic to cwnd cut).
+        for r in 8..20u32 {
+            let now = t0 + rtt * (r + 1);
+            bbr.record_loss(18);
+            let prior = delivered;
+            delivered += 900_000;
+            let sample = RateSample {
+                delivered_bytes: 900_000,
+                interval: rtt,
+                prior_delivered: prior,
+                acked_pkts: 82,
+                acked_bytes: 900_000,
+                is_app_limited: false,
+                latest_rtt: Some(rtt + Duration::from_millis(2)),
+                srtt: Some(rtt + Duration::from_millis(2)),
+                reordering_time: Duration::ZERO,
+                inflight_before: cwnd,
+                inflight_after: cwnd / 2,
+            };
+            cwnd = bbr.on_ack(
+                &sample,
+                AckContext { total_delivered: delivered, min_cwnd, max_cwnd, current_cwnd: cwnd },
+                now,
+            );
+        }
+        assert!(
+            bbr.inflight_hi().is_none(),
+            "persistent flat-RTT random loss must release inflight_hi via causal elasticity check"
+        );
     }
 }

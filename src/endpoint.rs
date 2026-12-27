@@ -718,6 +718,12 @@ impl DemuxRouter {
                 return false;
             }
             self.routes.remove(&cid);
+            self.sync_active_connections();
+        }
+        // 已作为纯客户端 connect(peer_addr) 的 socket 不再为未知或已关闭的 CID 创建入站路由，
+        // 避免连接 drop 后对端迟到/PTO 重传的控制帧被误 accept 成幽灵入站连接阻塞同 CID 复用。
+        if self.connected_peers[socket_idx].is_some() {
+            return false;
         }
         let Ok(false) = Packet::validate_scan(&datagram) else {
             return false;
@@ -1200,6 +1206,59 @@ mod tests {
         router.routes.insert(43, tx3);
         assert!(router.dispatch(0, src, dg99));
         assert!(accept_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn connected_client_socket_rejects_late_control_packet_inbound_route_and_allows_cid_reuse()
+     {
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+        let client_ep = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_ep.local_addr().unwrap();
+
+        let cid = 0xE103u64;
+        let conn = client_ep.connect(peer_addr, cid).await.unwrap();
+        drop(conn);
+        // 等待 ConnectionActor 退出并关闭对应路由通道。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 模拟对端在客户端 drop 后迟到/PTO 重传的 MaxStreamData 与 MaxData 控制包。
+        for (pn, frame) in [
+            (
+                10u64,
+                crate::protocol::Frame::MaxStreamData { stream_id: 1, max_offset: 2 * 1024 * 1024 },
+            ),
+            (11u64, crate::protocol::Frame::MaxData { max_offset: 4 * 1024 * 1024 }),
+        ] {
+            let mut buf = BytesMut::new();
+            Packet { header: crate::protocol::PacketHeader { cid, pn }, frames: vec![frame] }
+                .encode(&mut buf)
+                .unwrap();
+            peer_sock.send_to(&buf, client_addr).await.unwrap();
+        }
+        // 等待 demux 消化完上述控制包并将旧路由清理为 0。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while client_ep.metrics.snapshot().active_connections != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "closed client route should be purged without accepting late control packets"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 纯客户端已 connect 的 socket 不应把上述控制包误 accept 成新的入站路由。
+        let snap = client_ep.metrics.snapshot();
+        assert_eq!(snap.connections_accepted, 0);
+        assert_eq!(snap.active_connections, 0);
+
+        // 同 CID 必须能够立即重新 connect 复用。
+        let reused = client_ep
+            .connect(peer_addr, cid)
+            .await
+            .expect("same CID must be reusable after late control packets on connected client");
+        assert_eq!(reused.cid(), cid);
+        drop(reused);
+        client_ep.close().await;
     }
 
     async fn try_recv_ready(

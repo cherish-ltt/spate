@@ -326,3 +326,116 @@ async fn actor_retransmission_split_and_raw_send_paths() {
     assert!(ack_pkt.frames[0].ack_contains(130));
     assert!(!h.actor.reliability.has_pending_acks());
 }
+
+#[tokio::test]
+async fn actor_event_driven_ack_suppresses_ooo_storm_and_coalesces_control_frames() {
+    let mut h = make_actor(EndpointConfig::default()).await;
+    let peer_addr = h.actor.peer_addr;
+    let make_stream_batch = |pns_offsets: &[(u64, u64)]| -> PktBatch {
+        pns_offsets
+            .iter()
+            .map(|&(pn, offset)| {
+                let pkt = Packet {
+                    header: PacketHeader { cid: 7, pn },
+                    frames: vec![Frame::Stream {
+                        stream_id: 1,
+                        offset,
+                        data: Bytes::from_static(b"0123456789"),
+                    }],
+                };
+                InboundDatagram {
+                    src_addr: peer_addr,
+                    socket_idx: 0,
+                    connected: false,
+                    datagram: encode_pkt(&pkt),
+                }
+            })
+            .collect()
+    };
+
+    let mut ack_timer_armed = false;
+    // Initial packet opens stream 1 -> pending MaxData + MaxStreamData should coalesce with ACK
+    // into a single UDP packet instead of two separate packets.
+    let before = h.actor.metrics.snapshot().packets_sent;
+    h.actor.handle_pkt_batch(make_stream_batch(&[(1, 0)]), &mut ack_timer_armed).await;
+    assert_eq!(h.actor.metrics.snapshot().packets_sent - before, 1);
+    let first_reply = recv_packet(&h.peer).await;
+    assert!(first_reply.frames.iter().any(|f| matches!(f, Frame::Ack { .. })));
+    assert!(first_reply.frames.iter().any(|f| matches!(f, Frame::MaxData { .. })));
+    assert!(first_reply.frames.iter().any(|f| matches!(f, Frame::MaxStreamData { .. })));
+
+    // Missing offset 10 (pn=2): arrival of pn=3 (offset 20) opens an OOO gap -> immediate ACK.
+    let before = h.actor.metrics.snapshot().packets_sent;
+    h.actor.handle_pkt_batch(make_stream_batch(&[(3, 20)]), &mut ack_timer_armed).await;
+    assert_eq!(h.actor.metrics.snapshot().packets_sent - before, 1);
+    assert!(h.actor.conn_ooo_bytes > 0);
+    let gap_ack = recv_packet(&h.peer).await;
+    assert!(gap_ack.frames[0].ack_contains(3));
+
+    // Subsequent small batches while OOO gap remains open must NOT trigger per-batch ACK storm
+    // until ack_batch_threshold (default 8) is reached.
+    let before = h.actor.metrics.snapshot().packets_sent;
+    for i in 0..7u64 {
+        let pn = 4 + i;
+        let off = 30 + i * 10;
+        h.actor.handle_pkt_batch(make_stream_batch(&[(pn, off)]), &mut ack_timer_armed).await;
+    }
+    assert_eq!(
+        h.actor.metrics.snapshot().packets_sent - before,
+        0,
+        "small batches during open OOO gap must batch until threshold instead of emitting per-batch ACKs"
+    );
+
+    // 8th packet hits ack_batch_threshold -> emits one batched ACK covering all 7+1 packets.
+    h.actor.handle_pkt_batch(make_stream_batch(&[(11, 100)]), &mut ack_timer_armed).await;
+    assert_eq!(h.actor.metrics.snapshot().packets_sent - before, 1);
+    let batch_ack = recv_packet(&h.peer).await;
+    assert!(batch_ack.frames[0].ack_contains(11));
+
+    // Duplicate already-delivered data (offset 0..10) triggers immediate ACK to stop spurious retx.
+    let before = h.actor.metrics.snapshot().packets_sent;
+    h.actor.handle_pkt_batch(make_stream_batch(&[(12, 0)]), &mut ack_timer_armed).await;
+    assert_eq!(h.actor.metrics.snapshot().packets_sent - before, 1);
+    let dup_ack = recv_packet(&h.peer).await;
+    assert!(dup_ack.frames[0].ack_contains(12));
+
+    // Filling the hole (offset 10..20) closes OOO (prev_ooo > 0 && new_ooo == 0) -> immediate ACK.
+    let before = h.actor.metrics.snapshot().packets_sent;
+    h.actor.handle_pkt_batch(make_stream_batch(&[(13, 10)]), &mut ack_timer_armed).await;
+    assert_eq!(h.actor.conn_ooo_bytes, 0);
+    assert_eq!(h.actor.metrics.snapshot().packets_sent - before, 1);
+    let close_ack = recv_packet(&h.peer).await;
+    assert!(close_ack.frames[0].ack_contains(13));
+}
+
+#[tokio::test]
+async fn actor_tail_only_fec_marks_only_last_packet_in_batch_as_tail() {
+    let cfg = EndpointConfig {
+        fec_mode: crate::FecMode::TailOnly { loss_threshold_pct: 5 },
+        fast_loss_threshold: None,
+        ..EndpointConfig::default()
+    };
+    let mut h = make_actor(cfg).await;
+    let now = Instant::now();
+    let _s = h.actor.add_stream(1);
+    // Clear initial pending control frames so drain_ready_streams takes the batched send path.
+    h.actor.pending_max_data = false;
+    h.actor.pending_max_stream_data.clear();
+    // Simulate non-congestive loss above 5% threshold (~25%).
+    h.actor.reliability.loss_ewma = 256;
+    // Queue 8 full chunks (fits in one 16-packet UDP_TX_BATCH_MAX batch, leaving queue empty).
+    let chunk = h.actor.pmtu.chunk_size;
+    h.actor.enqueue_write_cmd(StreamWriteCmd::Data {
+        stream_id: 1,
+        data: Bytes::from(vec![b't'; chunk * 8]),
+    });
+    h.actor.drain_ready_streams(now, 64).await;
+    // Previously, `queue_empty` was passed as `true` for every packet in the batch, causing
+    // TailOnly to emit 4 redundant parity packets (every 2 packets). With the fix, only the
+    // final packet of the batch triggers a single tail XOR parity packet covering all 8 chunks.
+    assert_eq!(
+        h.actor.metrics.snapshot().fec_parity_sent,
+        1,
+        "TailOnly must emit exactly 1 parity packet for an 8-packet batch ending in empty queue"
+    );
+}

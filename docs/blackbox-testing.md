@@ -1,33 +1,21 @@
 # 黑盒测试报告（`spate-udp`）
 
-本文记录流读写分离、无锁遥测、空闲保活与关闭通知的组合测试，并保留各自的对照结果。完整统计见[基准与验证报告](benchmarks.md#6-测试套件与代码覆盖率)。第 5 节的历史阶梯压测不计入本轮测试；已发布版本的按字节窗口与弹性预算实测见 [v0.3.2026122406 更新日志](update/v0.3.2026122406.md)。
+本文记录 `v0.4.2026122706` 的全量黑盒测试覆盖、缺陷回归与限时阶梯压测实测结果，并保留关键历史对照记录。完整基准与历史阶段对比见[基准与验证报告](benchmarks.md)。
 
 ## 1. 测试概况
 
 | 项目 | 值 |
 | :--- | :--- |
-| 被测版本 | 组合版 `eb57375`（主干 `48b54df` + 连接生命周期改动）；保活对照 `77e63c6` → `03032c8`，另与 `v0.3.2026122406` 混合互通 |
-| 测试环境 | macOS 27.2.1 arm64；OrbStack Debian 13 arm64，4 CPU，独立网络命名空间 |
-| 工具链 | `rustc 1.100.1` / `cargo 1.100.1`，edition 2024，dev profile（opt-level 1） |
-| 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务 |
-| 外部接口 | `Endpoint`、`EndpointConfig`、`Connection`、`CloseInfo`、`Stream`、`RecvStream`、`SendStream`、`ConnectionStats`、`EndpointStats`、`Frame`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| macOS | 全量复跑 **217 通过，0 失败，1 忽略**：82 单元 + 131 集成（其中 `blackbox_*` 108）+ 4 doctest。首次全量 100ms 公网 MTU 4 MiB 重传率 `11.10%` 超过 `10%`；单独对照主干和组合版均为 7/7 |
-| Linux | 全量 **217 通过，0 失败，1 忽略**，含 RTT 7/7、弹性预算 10/10。此前轮次的失败和复测条件见[基准报告 §3.2](benchmarks.md#32-linux-连接生命周期改动对照)和[§6](benchmarks.md#6-测试套件与代码覆盖率) |
-| 覆盖率 | macOS 行覆盖率 **98.21%**，通过 80% 门槛；LLVM 报告 82 条函数数据不匹配告警，去重为 7 个符号 |
+| 被测版本 | `v0.4.2026122706`（`600fde7`，含 BBRv2、统一 Pacing、混合 ACK、非连续 SACK、可选 XOR FEC、按 CID 聚批路由与 `1 → 128 → 1` 弹性伸缩回归） |
+| 测试环境 | Apple M1 Pro（8 逻辑核），macOS 27.2.1 arm64；OrbStack Debian 13（`7.2.12-orbstack` arm64，4 vCPU，独立网络命名空间） |
+| 工具链 | `rustc 1.101.0` / `cargo 1.101.0`，edition 2024，dev profile（opt-level 1） |
+| 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务（广域网 `tc netem` 实测见 [benchmarks.md §2.11](benchmarks.md#211-stage-17-广域网-tc-netem-弱网优化演进与双标尺对比)） |
+| 外部接口 | `Endpoint`、`EndpointConfig`、`FecMode`、`Connection`、`CloseInfo`、`Stream`、`RecvStream`、`SendStream`、`ConnectionStats`、`EndpointStats`、`Frame`、`AckRange`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
+| macOS | 全量一次通过 **235 通过，0 失败，1 忽略**：99 单元 + 132 集成（其中 `blackbox_*` 109）+ 4 doctest；限时阶梯压测（`--ignored`）1/1 通过（7 阶段、7,477,970 次回显、0 错误） |
+| Linux | 全量一次通过 **235 通过，0 失败，1 忽略**（99 单元 + 132 集成 + 4 doctest），含 RTT 7/7（4.29s）、弹性预算 10/10（12.18s）、`1 → 128 → 1` 弹性伸缩 1/1（1.38s） |
+| 覆盖率 | macOS 行覆盖率 **96.00%**（9403 行中 376 行未覆盖）、函数 **98.25%**、区域 **96.09%**，通过 80% 门槛（LLVM 报告 95 条函数数据不匹配告警） |
 
-**混合版本互通（同步流读写分离前的一次性验证）**：在隔离 Linux 网络中，以 `v0.3.2026122406` 标签源码为旧端。双方 `idle_timeout = 400ms`，仅新版设置 `keep_alive_interval = 80ms`。新版作客户端/服务端分别空闲 `812ms` / `887ms`，初始通告后观察到 9 / 10 个 25B `MaxData`，连接上限始终为 65536 字节。随后双向传输均成功；旧端发起关闭时新版收到 `0x1234` 与原始字节 `00 ff 80`，新版发起关闭时旧端能观察到关闭。
-
-**无锁遥测单项对照**（`77e63c6` → `68c0308`，不含流读写分离与连接生命周期改动）：macOS 197 通过、0 失败、1 忽略，含 72 个单元测试、122 个集成测试（`blackbox_*` 100、smoke 2、e2e 3、专项回归 17）和 3 个 doctest；行覆盖率 98.12%，LLVM 提示 `49 functions have mismatched data`。Linux 定向回归 8/8、RTT 首轮 7/7。首次全量运行在弹性预算套件失败 2 项并中止；增加 `--no-fail-fast` 后完整复测为 197 通过、0 失败、1 忽略。
-
-**Linux 失败复核**：主线（A）和遥测版（B）均沿用各用例原有的配置和断言。以下为额外交叉复测的失败次数，不计入上面的全量结果。
-
-| 用例 | `77e63c6` | `68c0308` | 失败表现 |
-| :--- | ---: | ---: | :--- |
-| 50ms 单连接（`blackbox_rtt_test`） | 6/32 | 7/32 | 数据完整，`cwnd_bytes` 未超过 2 MiB，详见[基准报告第 2.7 节](benchmarks.md#27-无锁遥测前后对照orbstack-debian-13-arm644-逻辑核) |
-| 40ms 多流（`blackbox_elastic_budget_test`） | 2/4 | 4/4 | 两条流长度、摘要校验通过，但 `cwnd_bytes = 2097152`，未严格超过 2 MiB |
-| 30ms 突发连接（同上） | 4/4 | 4/4 | 等待新增连接任务时触发 `burst conn timeout`（20s） |
-
-后两项同时筛选、按 `ABBA BAAB` 顺序运行；另串行各跑一次，两版突发连接均超时，多流仅遥测版未达标。两个失败点在主线也能复现；小样本不足以判断遥测对触发概率的影响。未修改门槛或忽略失败。
+> **历史阶段记录（`v0.3` 时期）**：早期 `v0.3` 流读写分离、无锁遥测、保活与 `v0.3.2026122406` 混合互通对照及 Linux 窗口波动复核记录保留在 [benchmarks.md §2.4–§2.9 / §3.2 / §6](benchmarks.md) 与 [v0.3.2026122516 更新日志](update/v0.3.2026122516.md)；`v0.4` 升级了线协议（不与 `v0.3.x` 互通），且在 `v0.4` 上上述 Linux RTT/弹性预算全量测试已一次全绿。
 
 ## 2. 测试文件与运行命令
 
@@ -42,6 +30,7 @@
 | [`tests/blackbox_stream_split_test.rs`](../tests/blackbox_stream_split_test.rs) | 5 | 是 | `max_concurrent_streams = 1`、64 KiB 收发上限下的跨任务双向传输、满窗丢弃读半部唤醒写方、写半部自动 FIN 后读响应、首帧前停止发送、整窗迟到后新流恢复 |
 | [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 7 | 是 | 10/50/100/200/300ms 回显、128 KiB 单向传输、256 KiB 流控窗口更新、PMTU 预热合并、200ms 尾包恢复、4 MiB 公网 MTU、50ms 单连接 16 MiB 弹性窗口 |
 | [`tests/blackbox_elastic_budget_test.rs`](../tests/blackbox_elastic_budget_test.rs) | 10 | 是 | 单连接封顶、多连接重平衡、收发窗口快扩慢缩、显式上限、慢读与高 RTT |
+| [`tests/blackbox_elastic_scale_test.rs`](../tests/blackbox_elastic_scale_test.rs) | 1 | 是 | `1 → 128 → 1` 动态并发弹性伸缩与内存有界回归 |
 | [`tests/blackbox_dualstack_test.rs`](../tests/blackbox_dualstack_test.rs) | 14 | 是 | Issue #7：IPv4+IPv6 双栈同端口/通配/显式端口/反向入参、跨 socket 共享限额与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、非法监听地址与冲突回滚、IPv4-mapped 规范化与 `AddrNotAvailable`、跨族 ping-pong 迁移 ingress socket、同 CID 双 socket 及 16 原始 socket 并发只 accept 一次、并发 close/循环重绑/Drop 释放 |
 | [`tests/blackbox_brutal_test.rs`](../tests/blackbox_brutal_test.rs) | 6 | 是 | 近期可靠性暴力场景：PMTU 探测全丢回退与普通帧不超 chunk_size；`max_inflight_bytes=1/256`；`rto=250ms` 初始 PTO；100ms RTT 连续 3 轮 Tail Loss Probe；延迟 ACK 旧 PN 回收与 RTT 采样；接收窗口内乱序可重组、超窗丢弃不回 ACK、读后 `MaxStreamData` 更新并恢复 |
 | [`tests/blackbox_budget_brutal_test.rs`](../tests/blackbox_budget_brutal_test.rs) | 5 | 是 | Issue #19 动态预算暴力场景：4 连接共享发送池逐连接释放份额重平衡；单连接 4 流共享发送池逐流释放份额重平衡；64 KiB 发送预算阻塞写入后关闭连接唤醒返回 `BrokenPipe`；未知 CID 纯 ACK 不创建路由/连接槽，`Ack+Stream` 与纯 Stream 正常建连；两连接共享发送池中 abort/drop 连接释放份额后另一连接扩容并完成数据传输 |
@@ -58,7 +47,7 @@
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：82 单元 + 2 smoke + 108 blackbox + 3 e2e + 18 repro + 4 doctest = 217；另有 1 项限时压测默认忽略
+# 默认套件：99 单元 + 2 smoke + 109 blackbox + 3 e2e + 18 repro + 4 doctest = 235；另有 1 项限时压测默认忽略
 cargo test --workspace --all-features --no-fail-fast
 
 # 单独验证六项遥测指标
@@ -78,6 +67,7 @@ cargo test --test blackbox_flow_control_test -- --nocapture
 cargo test --test blackbox_stream_split_test
 cargo test --test blackbox_rtt_test -- --nocapture
 cargo test --test blackbox_elastic_budget_test
+cargo test --test blackbox_elastic_scale_test
 cargo test --test blackbox_dualstack_test
 cargo test --test blackbox_brutal_test -- --nocapture --test-threads=1
 cargo test --test blackbox_budget_brutal_test -- --nocapture --test-threads=1
@@ -120,7 +110,7 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 异常及边界 | 12/12 | 无 | PASS |
 | 业务流程 | 双向半关闭、服务端发起流、close 通知、idle_timeout、迁移 + 统计 | — | PASS |
 | 生命周期与迁移 | 14/14（endpoint close/drop、connection drop、CID 复用、stream 契约、flush、migrate_socket、失败恢复、阻塞写唤醒、stats、PMTU 与协议帧） | — | PASS |
-| RTT / 动态弹性预算 | macOS 复跑和 Linux 全量均为 7/7、10/10 | 重传、窗口和超时波动见第 1 节 | 本轮通过，存在波动 |
+| RTT / 动态弹性预算与伸缩 | macOS 与 Linux 全量均一次通过（RTT 7/7、弹性预算 10/10、`1 → 128 → 1` 伸缩 1/1） | — | PASS |
 | 空闲超时语义 | 4/4（持续流量刷新、畸形报文不刷新、连接隔离、迁移后超时） | — | PASS |
 | 保活与关闭通知 | 保活 3/3；本端、对端各两个等待者和事后查询；空闲、端点关闭、跨路由致命接收错误的原因 | 未验证真实 NAT 映射时限 | PASS |
 | 并发及稳定性 | 6/6（另有双栈并发与多源同 CID 竞争 14/14） | 长时间稳定性（>100s） | PASS |
@@ -130,7 +120,7 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 近期可靠性暴力场景 | 6/6 | 真实公网路径丢包/乱序 | PASS |
 | 动态预算暴力场景 | 5/5 | 真实跨主机并发连接 | PASS |
 | 缺陷回归（已修复） | 16/16（Issue #1 6 + #2 4 + #11 1 + #23 2 + #25 3） | — | PASS |
-| 性能及限时压力 | 1/1（7 阶段，100.12s，历史实测） | 多连接、跨主机 | PASS |
+| 性能及限时压力 | 1/1（7 阶段，100.13s，`v0.4.2026122706` 实测） | 多连接、跨主机 | PASS |
 
 ### 3.2 按功能领域
 
@@ -149,8 +139,8 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 协议编解码 | `Frame`/`Packet` 极端字段 roundtrip、全部帧变体 roundtrip、截断/超长帧拒绝、2000 + 500 次确定性 fuzz | 覆盖率引导 fuzz | PASS |
 | 乱序重组 | `StreamRecvBuffer` 重叠插入模型 fuzz（2000 轮）、EOF 边界；真实 UDP 窗口内乱序重组、超窗丢弃不 ACK、读后窗口更新与恢复 | — | PASS |
 | 并发竞争 | 同 stream id 竞争、并发 flush、connect/close 循环、多客户端多流、双栈 8 任务并发 close | 超大规模并发 | PASS |
-| 限时压力 | 7 阶段 64B 回显阶梯压测（并发 1 → 4 → 16 → 64 → 128 → 1，历史实测） | 多连接、跨主机、长时间稳定 | PASS |
-| 高 RTT 延迟与吞吐 | 10/50/100/200/300ms RTT（单向延迟 RTT/2）下的回显、128 KiB 单向传输和 256 KiB 流控窗口更新；PMTU 合并、TLP 与配置 RTO、4 MiB 公网 MTU 和 16 MiB 弹性窗口 | 真实公网路径与真实网络丢包/乱序未测 | macOS 首次 6/7、复跑 7/7；Linux 7/7 |
+| 限时压力 | 7 阶段 64B 回显阶梯压测（并发 1 → 4 → 16 → 64 → 128 → 1，`v0.4.2026122706` 实测） | 多连接、跨主机、长时间稳定 | PASS |
+| 高 RTT 延迟与吞吐 | 10/50/100/200/300ms RTT（单向延迟 RTT/2）下的回显、128 KiB 单向传输和 256 KiB 流控窗口更新；PMTU 合并、TLP 与配置 RTO、4 MiB 公网 MTU 和 16 MiB 弹性窗口 | 真实公网路径未测（广域网 `tc netem` 弱网实测见 `benchmarks.md §2.11`） | macOS 7/7；Linux 7/7 |
 
 ### 3.3 尚未覆盖的场景
 
@@ -236,36 +226,35 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 - 负载：1 条连接、128 条常驻回显流；每次 64B 确定性负载的 `write_all` → `read_exact` → 逐字节比较。
 - 阶段：预热 10s（并发 1）→ 基准 20s（并发 1）→ 阶梯 4×15s（并发 4/16/64/128）→ 恢复 10s（并发 1），合计 100s；外层 `tokio::time::timeout(120s)` 硬超时。
 - 指标：ops/s、双向 payload MiB/s、延迟样本（每 16 次采样一次，微秒）、成功率、进程 RSS（`ps -o rss=`）、进程 CPU 时间（`ps -o time=`）。
-- 历史实测耗时：**单轮 100.12s**（阶段合计 100.01s）；累计执行 1 轮 100.12s（预算 ≤10 分钟）。以下数据沿用 `v0.3.2026122406` 报告，当前组合版未重跑限时阶梯压测。
+- 实测耗时：**单轮 100.13s**（阶段合计 100.00s）；累计执行 1 轮 100.13s（预算 ≤10 分钟）。以下为 `v0.4.2026122706`（`600fde7`）最新实测。
 
 ### 5.2 实测结果
 
-环境：Apple M1 Pro 8 逻辑核，macOS 27.2.1，dev profile，`cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1`。
+环境：Apple M1 Pro 8 逻辑核，macOS 27.2.1，Rust `1.101.0`，dev profile（opt-level 1），`cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1`。
 
 | 阶段 | 并发 | 耗时 | ops | ops/s | 双向 MiB/s | p50 µs | p95 µs | p99 µs | max µs | 成功率 | RSS (KiB) | 进程 CPU 时间（占墙钟） |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 预热 | 1 | 10.00s | 220,828 | 22,083 | 2.70 | 36 | 83 | 161 | 3,440 | 100% | 8,880 → 10,672 | 8.10s（81%） |
-| 基准 | 1 | 20.00s | 410,147 | 20,507 | 2.50 | 40 | 94 | 178 | 4,620 | 100% | 10,704 → 9,760 | 15.75s（79%） |
-| 阶梯-4 | 4 | 15.00s | 633,526 | 42,235 | 5.16 | 81 | 181 | 281 | 2,492 | 100% | 9,776 → 14,912 | 25.36s（169%） |
-| 阶梯-16 | 16 | 15.00s | 776,161 | 51,731 | 6.31 | 249 | 591 | 1,090 | 43,723 | 100% | 14,928 → 32,528 | 29.13s（194%） |
-| 阶梯-64 | 64 | 15.00s | 1,055,574 | 70,368 | 8.59 | 852 | 1,406 | 1,937 | 24,752 | 100% | 32,544 → 102,064 | 38.11s（254%） |
-| 阶梯-128 | 128 | 15.00s | 1,096,512 | 73,094 | 8.92 | 1,698 | 2,491 | 3,122 | 50,370 | 100% | 101,904 → 149,280 | 39.85s（266%） |
-| 恢复 | 1 | 10.00s | 231,975 | 23,197 | 2.83 | 37 | 74 | 146 | 38,482 | 100% | 149,296 → 108,832 | 8.37s（84%） |
+| 预热 | 1 | 10.00s | 263,994 | 26,399 | 3.22 | 30 | 66 | 108 | 52,586 | 100% | 10,224 → 12,464 | 7.99s（80%） |
+| 基准 | 1 | 20.00s | 364,604 | 18,230 | 2.23 | 52 | 94 | 131 | 3,266 | 100% | 12,464 → 10,896 | 16.16s（81%） |
+| 阶梯-4 | 4 | 15.00s | 509,458 | 33,964 | 4.15 | 113 | 176 | 216 | 23,721 | 100% | 10,896 → 7,536 | 26.92s（179%） |
+| 阶梯-16 | 16 | 15.00s | 1,283,401 | 85,558 | 10.44 | 167 | 265 | 483 | 70,120 | 100% | 7,536 → 9,936 | 32.42s（216%） |
+| 阶梯-64 | 64 | 15.00s | 2,330,351 | 155,321 | 18.96 | 371 | 567 | 922 | 79,265 | 100% | 9,936 → 17,584 | 42.13s（281%） |
+| 阶梯-128 | 128 | 15.00s | 2,577,035 | 171,793 | 20.97 | 714 | 948 | 1,167 | 79,492 | 100% | 17,584 → 22,192 | 46.02s（307%） |
+| 恢复 | 1 | 10.00s | 149,127 | 14,913 | 1.82 | 59 | 106 | 150 | 20,166 | 100% | 22,192 → 22,192 | 8.28s（83%） |
 
-合计：**4,424,723 次回显，0 错误，成功率 100%**，阶段合计 100.01s，总墙钟 100.12s。
+合计：**7,477,970 次回显，0 错误，成功率 100%**，阶段合计 100.00s，总墙钟 100.13s。
 
 ### 5.3 趋势与观察
 
-- **扩展性**：并发 1 → 4 → 16 → 64 时吞吐持续上升（20,507 → 42,235 → 51,731 → 70,368 ops/s）；64 → 128 仅 +3.9%（73,094 ops/s），p99 从 1,937µs 升至 3,122µs（+61%），说明在该负载模型下约 64 并发接近饱和拐点。
-- **延迟**：并发 1 时 p50 40µs / p99 178µs；并发 128 时 p50 1,698µs / p99 3,122µs。最大值 50,370µs 出现在 128 并发阶段。
-- **恢复**：恢复阶段（并发 1）23,197 ops/s，较基准 20,507 ops/s +13.1%，p99 146µs（基准 178µs），负载解除后性能恢复至基准或更好。
-- **资源**：进程 CPU 时间从基准 79% 墙钟升至 128 并发 266% 墙钟；RSS 峰值 149,280 KiB（约 145.8 MiB），恢复后 108,832 KiB（约 106.3 MiB），未回落到基准起点的 10,704 KiB。该现象为单轮观测，未观察到持续增长，尚不能判定为泄漏（可能是分配器高水位保留）。
-- **与历史基线对比**：`docs/benchmarks.md` 的 50 MiB 单向大块吞吐（1,331.20 MiB/s）与本测试的 64B 请求-响应回显负载模型不同，**不可直接比较**；本压测仅用于观察并发扩展与恢复趋势，不设合格阈值。
-- **结论**：7 阶段 0 错误、数据逐次校验一致、恢复良好；未发现新的性能缺陷。
+- **扩展性（对比 `v0.3` 大幅跃升）**：并发 1 → 4 → 16 → 64 → 128 时吞吐持续攀升（18,230 → 33,964 → 85,558 → 155,321 → 171,793 ops/s），128 并发较 `v0.3.2026122406`（73,094 ops/s）提升 **`2.35x`**，合计回显数由 `4,424,723` 增至 **`7,477,970`**（`+69.0%`）。
+- **延迟**：并发 1 基准 p50 52µs / p99 131µs；并发 128 时 p50 714µs / p99 1,167µs（较 `v0.3` 的 p50 1,698µs / p99 3,122µs 分别降低 `58%` / `63%`）。
+- **恢复**：恢复阶段（并发 1）p50 59µs / p99 150µs，0 错误，延迟快速回落至基准水平附近。
+- **资源**：进程 CPU 时间从基准 81% 墙钟升至 128 并发 307% 墙钟；RSS 峰值仅 **22,192 KiB（约 21.7 MiB）**，较 `v0.3` 峰值 149,280 KiB（145.8 MiB）大幅降低 **`85%`**，全程内存占用平稳有界。
+- **与单向吞吐基准口径区分**：`docs/benchmarks.md` 的 50 MiB 单向大块吞吐（`v0.4` 1,508.31 MiB/s）与本测试的 64B 请求-响应回显负载模型不同，**不可直接比较**；本压测仅用于观察并发扩展与恢复趋势，不设合格阈值。
+- **结论**：7 阶段 0 错误、数据逐次校验一致、高并发扩展与内存控制显著优于 `v0.3`；未发现新的性能缺陷。
 
 ## 6. 审查限制与待验证
 
-- 第 5 节的压测为 macOS 本地回环 dev profile（opt-level 1）单轮历史观测，不能代表当前组合版、release 构建或生产网络性能。其他覆盖限制见第 3.3 节。
-- 带 RTT 黑盒测试通过本地 UDP 延迟代理注入 10–300ms RTT（单向延迟 `RTT / 2`），不等同于真实公网链路。默认 `rto = 70ms` 下高 RTT 档的初始重传属预期（见 [issue #8](https://github.com/cherish-ltt/spate/issues/8)），不适用于此前 Linux 全量测试中 10ms 档的重传失败。
-- 保活默认关闭时，10ms 公网 MTU 16 MiB 初测吞吐下降 19.29%。独占空载复核中，四轮耗时均值变化 −2.76%、中位数变化 +1.29%；观察到虚拟机在持续负载下的时序漂移，未发现稳定的代码性能回退。此结论不替代黑盒测试的逐项结果，详见[基准报告 §2.5](benchmarks.md#25-连接保活与关闭通知对照)。
+- 第 5 节的压测为 macOS 本地回环 dev profile（opt-level 1）单轮实测，用于观测高并发回显扩展与恢复趋势，不能直接等同于 release 构建或跨主机公网性能。其他覆盖限制见第 3.3 节。
+- 带 RTT 黑盒测试通过本地 UDP 延迟代理注入 10–300ms RTT（单向延迟 `RTT / 2`），不等同于真实公网链路（真实 Linux `ip netns` + `tc netem` 弱网实测见 [基准报告 §2.11](benchmarks.md#211-stage-17-广域网-tc-netem-弱网优化演进与双标尺对比)）。默认 `rto = 70ms` 下高 RTT 档的初始重传属预期（见 [issue #8](https://github.com/cherish-ltt/spate/issues/8)）。
 - 已报告的缺陷 #1、#2、#11、#23 与 #25 均已修复，对应回归测试已移除 `#[ignore]` 并纳入默认测试套件。

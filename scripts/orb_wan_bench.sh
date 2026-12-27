@@ -20,6 +20,8 @@ FIXED_BYTES=""
 SINGLE_RTT=100
 SINGLE_LOSS=5
 SINGLE_LOSS_DIR="data"
+JITTER_MS="0"
+REORDER_PCT="0"
 ALLOW_FRAG=0
 RATE_MBPS=100
 QUEUE_LIMIT=10000
@@ -45,6 +47,8 @@ Options:
   --rtt MS                 RTT in ms for --mode single (default: 100)
   --loss PCT               Loss percentage for --mode single (default: 5)
   --loss-dir data|bidir    Loss direction for --mode single (default: data)
+  --jitter-ms MS           Symmetric per-direction delay jitter in ms (default: 0, disabled)
+  --reorder-pct PCT        Forward-direction packet reorder percentage (default: 0, disabled)
   --allow-frag             Do not drop IPv4 fragments on ingress (for reproducing PMTU fragmentation)
   --json-out PATH          Write full JSON report to PATH
   --md-out PATH            Write Markdown summary table to PATH
@@ -66,6 +70,8 @@ while [[ $# -gt 0 ]]; do
         --rtt) SINGLE_RTT="$2"; shift 2 ;;
         --loss) SINGLE_LOSS="$2"; shift 2 ;;
         --loss-dir) SINGLE_LOSS_DIR="$2"; shift 2 ;;
+        --jitter-ms) JITTER_MS="$2"; shift 2 ;;
+        --reorder-pct) REORDER_PCT="$2"; shift 2 ;;
         --allow-frag) ALLOW_FRAG=1; shift ;;
         --json-out) JSON_OUT="$2"; shift 2 ;;
         --md-out) MD_OUT="$2"; shift 2 ;;
@@ -204,21 +210,68 @@ apply_netem() {
     local half_rtt
     half_rtt="$(python3 -c "print(f'{${rtt_ms}/2:.1f}'.rstrip('0').rstrip('.'))")"
 
+    local has_jitter=0
+    local has_reorder=0
+    if python3 -c "import sys; sys.exit(0 if float('${JITTER_MS}') > 0 else 1)"; then
+        has_jitter=1
+    fi
+    if python3 -c "import sys; sys.exit(0 if float('${REORDER_PCT}') > 0 else 1)"; then
+        has_reorder=1
+    fi
+
+    local fwd_delay_args=(delay "${half_rtt}ms")
+    local rev_delay_args=(delay "${half_rtt}ms")
+    if [[ "${has_jitter}" -eq 1 ]]; then
+        fwd_delay_args+=("${JITTER_MS}ms")
+        rev_delay_args+=("${JITTER_MS}ms")
+    fi
+    if [[ "${has_reorder}" -eq 1 ]]; then
+        fwd_delay_args+=(reorder "${REORDER_PCT}%")
+    fi
+
+    local fwd_loss_args=()
+    local rev_loss_args=()
+    if python3 -c "import sys; sys.exit(0 if float('${loss_pct}') > 0 else 1)"; then
+        fwd_loss_args=(loss "${loss_pct}%")
+        if [[ "${loss_dir}" == "bidir" ]]; then
+            rev_loss_args=(loss "${loss_pct}%")
+        fi
+    fi
+
+    # When jitter or reordering is enabled alongside a rate cap, attach TBF as root and netem
+    # as child so netem's internal rate shaper does not re-serialize jittered/reordered packets
+    # back into FIFO order. Without jitter/reorder, preserve the exact single-qdisc root netem
+    # configuration for 100% comparability with the standard 12-scenario matrix.
+    if [[ ( "${has_jitter}" -eq 1 || "${has_reorder}" -eq 1 ) && "${RATE_MBPS}" != "0" ]]; then
+        local tbf_burst="128kb"
+        local tbf_limit="2mb"
+        if [[ "${RATE_MBPS}" -ge 500 ]]; then
+            tbf_burst="512kb"
+            tbf_limit="8mb"
+        fi
+        sudo ip netns exec "${NS_C}" tc qdisc del dev "${VETH_C}" root 2>/dev/null || true
+        sudo ip netns exec "${NS_S}" tc qdisc del dev "${VETH_S}" root 2>/dev/null || true
+        sudo ip netns exec "${NS_C}" tc qdisc add dev "${VETH_C}" root handle 1: tbf \
+            rate "${RATE_MBPS}mbit" burst "${tbf_burst}" limit "${tbf_limit}"
+        sudo ip netns exec "${NS_C}" tc qdisc add dev "${VETH_C}" parent 1:1 handle 10: netem \
+            "${fwd_delay_args[@]}" "${fwd_loss_args[@]}" limit "${QUEUE_LIMIT}"
+        sudo ip netns exec "${NS_S}" tc qdisc add dev "${VETH_S}" root handle 1: tbf \
+            rate "${RATE_MBPS}mbit" burst "${tbf_burst}" limit "${tbf_limit}"
+        sudo ip netns exec "${NS_S}" tc qdisc add dev "${VETH_S}" parent 1:1 handle 10: netem \
+            "${rev_delay_args[@]}" "${rev_loss_args[@]}" limit "${QUEUE_LIMIT}"
+        return
+    fi
+
     local rate_args=()
     if [[ "${RATE_MBPS}" != "0" ]]; then
         rate_args=(rate "${RATE_MBPS}mbit")
     fi
 
     sudo ip netns exec "${NS_C}" tc qdisc replace dev "${VETH_C}" root netem \
-        delay "${half_rtt}ms" loss "${loss_pct}%" "${rate_args[@]}" limit "${QUEUE_LIMIT}"
+        "${fwd_delay_args[@]}" "${fwd_loss_args[@]}" "${rate_args[@]}" limit "${QUEUE_LIMIT}"
 
-    if [[ "${loss_dir}" == "bidir" ]]; then
-        sudo ip netns exec "${NS_S}" tc qdisc replace dev "${VETH_S}" root netem \
-            delay "${half_rtt}ms" loss "${loss_pct}%" "${rate_args[@]}" limit "${QUEUE_LIMIT}"
-    else
-        sudo ip netns exec "${NS_S}" tc qdisc replace dev "${VETH_S}" root netem \
-            delay "${half_rtt}ms" "${rate_args[@]}" limit "${QUEUE_LIMIT}"
-    fi
+    sudo ip netns exec "${NS_S}" tc qdisc replace dev "${VETH_S}" root netem \
+        "${rev_delay_args[@]}" "${rev_loss_args[@]}" "${rate_args[@]}" limit "${QUEUE_LIMIT}"
 }
 
 run_one_round() {
@@ -361,7 +414,7 @@ fi
 for sc in "${SCENARIOS[@]}"; do
     read -r rtt_ms loss_pct loss_dir <<<"${sc}"
     apply_netem "${rtt_ms}" "${loss_pct}" "${loss_dir}"
-    echo "[wan-bench] Scenario: RTT=${rtt_ms}ms loss=${loss_pct}% (${loss_dir}) rate=${RATE_DESC} limit=${QUEUE_LIMIT} ${LOAD_DESC} x ${ROUNDS} rounds" >&2
+    echo "[wan-bench] Scenario: RTT=${rtt_ms}ms loss=${loss_pct}% (${loss_dir}) jitter=${JITTER_MS}ms reorder=${REORDER_PCT}% rate=${RATE_DESC} limit=${QUEUE_LIMIT} ${LOAD_DESC} x ${ROUNDS} rounds" >&2
     for ((r = 1; r <= ROUNDS; r++)); do
         run_one_round "${rtt_ms}" "${loss_pct}" "${loss_dir}" "${r}"
     done
@@ -371,7 +424,7 @@ GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unkn
 KERNEL_VER="$(uname -r)"
 RUSTC_VER="$(rustc --version 2>/dev/null || echo unknown)"
 
-python3 - "${WORKDIR}/raw_rounds.jsonl" "${GIT_SHA}" "${KERNEL_VER}" "${RUSTC_VER}" "${BENCH_START_TS}" "${RATE_MBPS}" "${QUEUE_LIMIT}" "${LOAD_DESC}" "${JSON_OUT}" "${MD_OUT}" "${COMPARE_JSON}" <<'PY'
+python3 - "${WORKDIR}/raw_rounds.jsonl" "${GIT_SHA}" "${KERNEL_VER}" "${RUSTC_VER}" "${BENCH_START_TS}" "${RATE_MBPS}" "${QUEUE_LIMIT}" "${LOAD_DESC}" "${JITTER_MS}" "${REORDER_PCT}" "${JSON_OUT}" "${MD_OUT}" "${COMPARE_JSON}" <<'PY'
 import json, math, statistics, sys
 from collections import defaultdict
 
@@ -384,6 +437,8 @@ from collections import defaultdict
     rate_mbps,
     queue_limit,
     load_desc,
+    jitter_ms,
+    reorder_pct,
     json_out,
     md_out,
     compare_path,
@@ -422,8 +477,11 @@ for key in order:
     ]
     pkt_amp = [x["client"]["pkt_amplification"] for x in items]
     pkts_sent = [x["client"]["packets_sent"] for x in items]
+    srv_pkts_sent = [x["server"]["packets_sent"] for x in items]
+    total_pkts = [x["client"]["packets_sent"] + x["server"]["packets_sent"] for x in items]
     pkts_recv = [x["client"]["packets_recv"] for x in items]
     retx_pkts = [x["client"]["retransmissions"] for x in items]
+    spurious_retx = [x["client"].get("spurious_retransmissions", 0) for x in items]
     cwnd_kib = [x["client"]["final_cwnd_bytes"] / 1024.0 for x in items]
     srtt_ms = [x["client"]["srtt_ms"] for x in items]
     cli_hwm_mib = [x["client"]["vm_hwm_kib"] / 1024.0 for x in items]
@@ -457,8 +515,11 @@ for key in order:
         "bidir_wire_overhead_ratio_median": round(med(bidir_wire_ratio), 4),
         "pkt_amplification_median": round(med(pkt_amp), 3),
         "packets_sent_median": int(round(med(pkts_sent))),
+        "server_packets_sent_median": int(round(med(srv_pkts_sent))),
+        "total_packets_median": int(round(med(total_pkts))),
         "packets_recv_median": int(round(med(pkts_recv))),
         "retransmissions_median": int(round(med(retx_pkts))),
+        "spurious_retransmissions_median": int(round(med(spurious_retx))),
         "final_cwnd_kib_median": round(med(cwnd_kib), 1),
         "srtt_ms_median": round(med(srtt_ms), 2),
         "client_vm_hwm_mib_max": round(max(cli_hwm_mib), 2),
@@ -495,6 +556,8 @@ report = {
         "mtu_bytes": 1500,
         "rate_mbps": rate_int,
         "queue_limit": int(queue_limit),
+        "jitter_ms": float(jitter_ms),
+        "reorder_pct": float(reorder_pct),
         "load_mode": load_desc,
     },
     "aggregate": aggregate,
@@ -514,10 +577,16 @@ if compare_path:
     for s in base.get("summary", []):
         baseline_map[s["scenario"]] = s
 
+extra_netem = ""
+if float(jitter_ms) > 0:
+    extra_netem += f", `jitter=±{jitter_ms}ms`"
+if float(reorder_pct) > 0:
+    extra_netem += f", `reorder={reorder_pct}%`"
+
 lines = []
 lines.append(
     f"### OrbStack Debian 13 WAN `tc netem` 弱网基准汇总 "
-    f"(`git={git_sha}`, MTU=1500B, `rate={rate_label}`, `limit={queue_limit}`, `{load_desc}`)"
+    f"(`git={git_sha}`, MTU=1500B, `rate={rate_label}`, `limit={queue_limit}`{extra_netem}, `{load_desc}`)"
 )
 lines.append("")
 agg_line = (
@@ -542,7 +611,7 @@ lines.append("")
 
 header = (
     "| 场景 (RTT/丢包/方向) | 交付量 / 耗时 | Goodput 中位数 (min–max) | 折合 Mbps | 重传率 `retx/sent` (vs 丢包倍数) | "
-    "单向/双向字节放大 `wire/app` | `pkts_sent` / `retx` | `srtt` / `final_cwnd` | 峰值 RSS (C/S) | 峰值缓冲 (Send/Recv) |"
+    "单向/双向字节放大 `wire/app` | `cli` / `tot_pkts` / `retx` (`spur`) | `srtt` / `final_cwnd` | 峰值 RSS (C/S) | 峰值缓冲 (Send/Recv) |"
 )
 sep = "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
 if baseline_map:
@@ -559,7 +628,7 @@ for s in summaries:
         f"{s['goodput_mbps_median']:.2f} | "
         f"{s['retransmission_rate_pct_median']:.2f}% ({s['retx_vs_loss_ratio']:.2f}x) | "
         f"{s['wire_overhead_ratio_median']:.3f}x / {s['bidir_wire_overhead_ratio_median']:.3f}x | "
-        f"{s['packets_sent_median']} / {s['retransmissions_median']} | "
+        f"{s['packets_sent_median']} / {s['total_packets_median']} / {s['retransmissions_median']} ({s['spurious_retransmissions_median']}) | "
         f"{s['srtt_ms_median']:.1f}ms / {s['final_cwnd_kib_median']:.0f}KiB | "
         f"{s['client_vm_hwm_mib_max']:.1f} / {s['server_vm_hwm_mib_max']:.1f} MiB | "
         f"{s['peak_send_buffered_mib_max']:.2f} / {s['peak_recv_buffered_mib_max']:.2f} MiB |"

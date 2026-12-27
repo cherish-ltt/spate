@@ -162,7 +162,7 @@ fn default_bench_config() -> EndpointConfig {
 fn print_server_json(app_bytes: u64, digest: &[u8], stats: &ConnectionStats, peaks: &PeakSnapshot) {
     let mem = read_proc_mem();
     println!(
-        "SERVER_JSON {{\"app_bytes\":{},\"sha256\":\"{}\",\"packets_sent\":{},\"packets_recv\":{},\"wire_bytes_sent\":{},\"wire_bytes_recv\":{},\"retransmissions\":{},\"fec_parity_sent\":{},\"fec_recovered\":{},\"final_cwnd_bytes\":{},\"srtt_ms\":{:.3},\"min_rtt_ms\":{:.3},\"pmtu_chunk_size\":{},\"send_buffered_bytes\":{},\"recv_buffered_bytes\":{},\"peak_recv_buffered_bytes\":{},\"peak_cwnd_bytes\":{},\"peak_inflight_bytes\":{},\"vm_hwm_kib\":{},\"vm_rss_kib\":{}}}",
+        "SERVER_JSON {{\"app_bytes\":{},\"sha256\":\"{}\",\"packets_sent\":{},\"packets_recv\":{},\"wire_bytes_sent\":{},\"wire_bytes_recv\":{},\"retransmissions\":{},\"spurious_retransmissions\":{},\"fec_parity_sent\":{},\"fec_recovered\":{},\"final_cwnd_bytes\":{},\"srtt_ms\":{:.3},\"min_rtt_ms\":{:.3},\"pmtu_chunk_size\":{},\"send_buffered_bytes\":{},\"recv_buffered_bytes\":{},\"peak_recv_buffered_bytes\":{},\"peak_cwnd_bytes\":{},\"peak_inflight_bytes\":{},\"vm_hwm_kib\":{},\"vm_rss_kib\":{}}}",
         app_bytes,
         hex_encode(digest),
         stats.packets_sent,
@@ -170,6 +170,7 @@ fn print_server_json(app_bytes: u64, digest: &[u8], stats: &ConnectionStats, pea
         stats.bytes_sent,
         stats.bytes_received,
         stats.packets_retransmitted,
+        stats.spurious_retransmissions,
         stats.fec_parity_sent,
         stats.fec_recovered,
         stats.cwnd_bytes,
@@ -209,7 +210,7 @@ fn print_client_json(
     let pkt_amplification = stats.packets_sent as f64 / est_data_pkts;
 
     println!(
-        "CLIENT_JSON {{\"app_bytes\":{},\"elapsed_ms\":{:.3},\"goodput_mib_s\":{:.4},\"goodput_mbps\":{:.4},\"sha256\":\"{}\",\"sha256_verified\":true,\"packets_sent\":{},\"packets_recv\":{},\"wire_bytes_sent\":{},\"wire_bytes_recv\":{},\"retransmissions\":{},\"retransmission_rate\":{:.6},\"fec_parity_sent\":{},\"fec_recovered\":{},\"wire_overhead_ratio\":{:.6},\"pkt_amplification\":{:.4},\"final_cwnd_bytes\":{},\"peak_cwnd_bytes\":{},\"peak_inflight_bytes\":{},\"srtt_ms\":{:.3},\"min_rtt_ms\":{:.3},\"pmtu_chunk_size\":{},\"send_buffered_bytes\":{},\"recv_buffered_bytes\":{},\"peak_send_buffered_bytes\":{},\"vm_hwm_kib\":{},\"vm_rss_kib\":{}}}",
+        "CLIENT_JSON {{\"app_bytes\":{},\"elapsed_ms\":{:.3},\"goodput_mib_s\":{:.4},\"goodput_mbps\":{:.4},\"sha256\":\"{}\",\"sha256_verified\":true,\"packets_sent\":{},\"packets_recv\":{},\"wire_bytes_sent\":{},\"wire_bytes_recv\":{},\"retransmissions\":{},\"spurious_retransmissions\":{},\"retransmission_rate\":{:.6},\"fec_parity_sent\":{},\"fec_recovered\":{},\"wire_overhead_ratio\":{:.6},\"pkt_amplification\":{:.4},\"final_cwnd_bytes\":{},\"peak_cwnd_bytes\":{},\"peak_inflight_bytes\":{},\"srtt_ms\":{:.3},\"min_rtt_ms\":{:.3},\"pmtu_chunk_size\":{},\"send_buffered_bytes\":{},\"recv_buffered_bytes\":{},\"peak_send_buffered_bytes\":{},\"vm_hwm_kib\":{},\"vm_rss_kib\":{}}}",
         app_bytes,
         secs * 1000.0,
         goodput_mib_s,
@@ -220,6 +221,7 @@ fn print_client_json(
         stats.bytes_sent,
         stats.bytes_received,
         stats.packets_retransmitted,
+        stats.spurious_retransmissions,
         retx_rate,
         stats.fec_parity_sent,
         stats.fec_recovered,
@@ -330,6 +332,7 @@ async fn run_server(args: ServerArgs) -> Result<(), Box<dyn std::error::Error>> 
             agg_stats.bytes_sent += st.bytes_sent;
             agg_stats.bytes_received += st.bytes_received;
             agg_stats.packets_retransmitted += st.packets_retransmitted;
+            agg_stats.spurious_retransmissions += st.spurious_retransmissions;
             agg_stats.fec_parity_sent += st.fec_parity_sent;
             agg_stats.fec_recovered += st.fec_recovered;
             agg_stats.cwnd_bytes += st.cwnd_bytes;
@@ -476,6 +479,7 @@ async fn run_client(args: ClientArgs) -> Result<(), Box<dyn std::error::Error>> 
             agg_stats.bytes_sent += st.bytes_sent;
             agg_stats.bytes_received += st.bytes_received;
             agg_stats.packets_retransmitted += st.packets_retransmitted;
+            agg_stats.spurious_retransmissions += st.spurious_retransmissions;
             agg_stats.fec_parity_sent += st.fec_parity_sent;
             agg_stats.fec_recovered += st.fec_recovered;
             agg_stats.cwnd_bytes += st.cwnd_bytes;

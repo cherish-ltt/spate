@@ -4,4 +4,4 @@
 
 ## 变更记录
 
-- 暂无（自 `v0.4.2026122706` 发布后尚未产生新的未发布改动）。
+- `docs`：基于 `v0.4.2026122706`（`600fde7`）在 OrbStack Debian 13 隔离网络命名空间与 macOS arm64 上补齐全量 Criterion RTT/0 RTT 基准（25 项）、每连接内存探针（`inflight_mem_probe`，64 连接）、带 RTT 黑盒测试、全量测试/覆盖率及 100s 限时阶梯压测实测，替换 `README.md`、`docs/benchmarks.md` 与 `docs/blackbox-testing.md` 中的旧 `v0.3` 基准数据（待补充合并提交哈希）。

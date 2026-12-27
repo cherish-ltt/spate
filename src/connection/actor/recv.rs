@@ -6,7 +6,7 @@ use bytes::{Buf, Bytes};
 use socket2::SockAddr;
 
 use super::{CloseInfo, ConnectionActor};
-use crate::budget::RECV_STREAM_FLOOR;
+use crate::budget::{RECV_CONN_FLOOR, RECV_STREAM_FLOOR};
 use crate::connection::fec::{FecParityBlock, RecoveredStream};
 use crate::connection::reliability::{AckInput, MAX_ACK_RANGES};
 use crate::endpoint::{
@@ -67,6 +67,12 @@ impl ConnectionActor {
         }
         if saw_ack {
             self.finish_batch_acks(now).await;
+        }
+        // Once the initial conservative window has been advertised (`sent_max_data > 0`), sync
+        // receive activity before flushing ACKs/control frames so fast readers never fall back to
+        // `recv_active = false` while preserving `initial_recv_window` on the very first 1B packet.
+        if self.sent_max_data > 0 {
+            self.maybe_sync_budget_activity();
         }
         // Event-driven ACK pacing: avoid per-batch ACK storms during loss/reordering while
         // immediately acknowledging critical state transitions (EOF, OOO gap open/close,
@@ -421,6 +427,7 @@ impl ConnectionActor {
                 state.recv_end = end;
                 self.conn_bytes_recvd = self.conn_bytes_recvd.saturating_add(new_bytes);
                 self.conn_unread_bytes = self.conn_unread_bytes.saturating_add(new_bytes as usize);
+                self.recv_activity_seen = true;
             }
             if data.is_empty() {
                 state.peer_fin_seen = true;
@@ -443,8 +450,15 @@ impl ConnectionActor {
             }
             let new_ooo = state.recv_buf.ooo_bytes();
             let eof = state.recv_buf.is_eof();
-            let peer_filled_window =
-                self.conn_bytes_recvd >= self.sent_max_data || end >= state.sent_max_stream_data;
+            let conn_prev_span =
+                self.sent_max_data.saturating_sub(self.conn_adv_read).max(RECV_CONN_FLOOR as u64);
+            let stream_prev_span = state
+                .sent_max_stream_data
+                .saturating_sub(state.adv_read)
+                .max(RECV_STREAM_FLOOR as u64);
+            let peer_filled_window = self.conn_bytes_recvd
+                >= self.sent_max_data.saturating_sub(conn_prev_span / 2)
+                || end >= state.sent_max_stream_data.saturating_sub(stream_prev_span / 2);
             let ooo_added = new_ooo.saturating_sub(prev_ooo);
             self.conn_ooo_bytes =
                 self.conn_ooo_bytes.saturating_add(new_ooo).saturating_sub(prev_ooo);

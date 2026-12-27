@@ -2,6 +2,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::super::flow::FLOW_PROBE_MAX_BACKOFF;
 use super::*;
+use crate::budget::{RECV_CONN_FLOOR, RECV_STREAM_FLOOR};
 
 #[tokio::test]
 async fn actor_window_growth_does_not_advertise_before_peer_consumes() {
@@ -558,4 +559,112 @@ async fn actor_window_probe_replies_with_reliable_limits() {
     let reply = recv_packet(&h.peer).await;
     assert!(reply.frames.contains(&Frame::MaxStreamData { stream_id: 1, max_offset: 2048 }));
     assert!(reply.frames.contains(&Frame::MaxData { max_offset: 2048 }));
+}
+
+#[tokio::test]
+async fn actor_prev_span_threshold_unblocks_64k_deadlock_while_guarding_8b_probe() {
+    let mut h = make_actor(EndpointConfig::default()).await;
+    let t0 = Instant::now();
+    let peer_addr = h.actor.peer_addr;
+    let mut eofs = Vec::new();
+    // Simulate a connection whose initial advertised window was clamped to 64 KiB under contention.
+    h.actor.recv_conn_window = RECV_CONN_FLOOR as u64;
+    let first = Packet {
+        header: PacketHeader { cid: 7, pn: 1 },
+        frames: vec![Frame::Stream {
+            stream_id: 1,
+            offset: 0,
+            data: Bytes::from_static(b"01234567"),
+        }],
+    };
+    feed_datagram(&mut h.actor, peer_addr, encode_pkt(&first), &mut eofs, t0).await;
+    let _stream = h.accept_rx.try_recv().unwrap();
+    h.actor.flush_control_frames(t0).await;
+    let adv = recv_packet(&h.peer).await;
+    assert!(adv.frames.contains(&Frame::MaxData { max_offset: RECV_CONN_FLOOR as u64 }));
+    assert!(
+        adv.frames
+            .contains(&Frame::MaxStreamData { stream_id: 1, max_offset: RECV_STREAM_FLOOR as u64 })
+    );
+
+    // Even after recv_conn_window expands to 2 MiB, an 8B probe must NOT trigger premature growth.
+    h.actor.recv_conn_window = AUTO_TUNE_BASE_BYTES as u64;
+    h.actor.refresh_recv_advertisements();
+    assert_eq!(h.actor.pop_pending_control_frame(), None);
+
+    // Once the peer consumes half of the advertised 64 KiB span (e.g. 40 KiB arrived while tail of
+    // the first 64 KiB was lost under 10% packet loss), MaxData/MaxStreamData must advertise 2 MiB.
+    let half_plus = Packet {
+        header: PacketHeader { cid: 7, pn: 2 },
+        frames: vec![Frame::Stream {
+            stream_id: 1,
+            offset: 8,
+            data: Bytes::from(vec![b'a'; 40 * 1024]),
+        }],
+    };
+    feed_datagram(&mut h.actor, peer_addr, encode_pkt(&half_plus), &mut eofs, t0).await;
+    let mut frames = Vec::new();
+    while let Some(frame) = h.actor.pop_pending_control_frame() {
+        frames.push(frame);
+    }
+    assert!(frames.contains(&Frame::MaxData { max_offset: AUTO_TUNE_BASE_BYTES as u64 }));
+    assert!(
+        frames.contains(&Frame::MaxStreamData {
+            stream_id: 1,
+            max_offset: AUTO_TUNE_BASE_BYTES as u64,
+        })
+    );
+}
+
+#[tokio::test]
+async fn actor_fast_reader_stays_recv_active_and_discarded_stream_does_not_inflate_auto_tune() {
+    let mut h = make_actor(EndpointConfig::default()).await;
+    let t0 = Instant::now();
+    let peer_addr = h.actor.peer_addr;
+    let mut eofs = Vec::new();
+
+    let pkt = Packet {
+        header: PacketHeader { cid: 7, pn: 1 },
+        frames: vec![Frame::Stream {
+            stream_id: 1,
+            offset: 0,
+            data: Bytes::from(vec![b'x'; 1024]),
+        }],
+    };
+    feed_datagram(&mut h.actor, peer_addr, encode_pkt(&pkt), &mut eofs, t0).await;
+    let mut stream = h.accept_rx.try_recv().unwrap();
+    // Fast reader drains all unread bytes BEFORE maybe_sync_budget_activity runs.
+    let mut buf = [0u8; 1024];
+    stream.read_exact(&mut buf).await.unwrap();
+    h.actor.process_stream_credits();
+    assert_eq!(h.actor.conn_unread_bytes, 0);
+    h.actor.maybe_sync_budget_activity();
+    assert!(h.actor.recv_active, "fast reader must still activate recv_active");
+
+    // Dropping a stream with a huge unread backlog must not inflate recv_auto_tune.
+    h.actor.recv_conn_window = (AUTO_TUNE_BASE_BYTES * 2) as u64;
+    let chunk = Bytes::from(vec![b'y'; 32 * 1024]);
+    let mut stream2 = None;
+    for i in 0..48u64 {
+        let pkt = Packet {
+            header: PacketHeader { cid: 7, pn: 2 + i },
+            frames: vec![Frame::Stream {
+                stream_id: 2,
+                offset: i * 32 * 1024,
+                data: chunk.clone(),
+            }],
+        };
+        feed_datagram(&mut h.actor, peer_addr, encode_pkt(&pkt), &mut eofs, t0).await;
+        if stream2.is_none() {
+            stream2 = Some(h.accept_rx.try_recv().unwrap());
+        }
+    }
+    let before_target = h.actor.recv_auto_tune.target();
+    drop(stream2);
+    h.actor.process_dropped_streams();
+    assert_eq!(
+        h.actor.recv_auto_tune.target(),
+        before_target,
+        "discarded unread data must not inflate recv_auto_tune"
+    );
 }

@@ -78,14 +78,19 @@ impl ConnectionActor {
 
     fn refresh_conn_advertisement(&mut self) {
         let conn_window = self.recv_conn_window;
-        let conn_threshold = (conn_window / 8).max(1);
+        let prev_span =
+            self.sent_max_data.saturating_sub(self.conn_adv_read).max(RECV_CONN_FLOOR as u64);
+        let conn_threshold = (conn_window / 8).min(prev_span / 4).max(1);
         let new_conn_limit = self.conn_bytes_read.saturating_add(conn_window);
-        let expanded_fast_reader =
-            self.conn_bytes_read > 0 && conn_window > AUTO_TUNE_BASE_BYTES as u64;
+        let half_consumed = self.sent_max_data > 0
+            && self.conn_bytes_recvd >= self.sent_max_data.saturating_sub(prev_span / 2);
+        let window_grew = self.conn_bytes_read > 0
+            && new_conn_limit.saturating_sub(self.sent_max_data) >= conn_threshold
+            && (conn_window > AUTO_TUNE_BASE_BYTES as u64 || conn_window > prev_span);
         if new_conn_limit > self.sent_max_data
             && (self.conn_bytes_recvd >= self.sent_max_data
-                || (expanded_fast_reader
-                    && new_conn_limit.saturating_sub(self.sent_max_data) >= conn_threshold)
+                || half_consumed
+                || window_grew
                 || self.conn_bytes_read.saturating_sub(self.conn_adv_read) >= conn_threshold)
         {
             self.pending_max_data = true;
@@ -95,17 +100,24 @@ impl ConnectionActor {
     pub(super) fn refresh_recv_advertisements(&mut self) {
         self.refresh_conn_advertisement();
         let stream_window = self.recv_stream_window(self.active_recv_streams);
-        let stream_threshold = (stream_window / 8).max(1);
-        let expanded_fast_reader =
-            self.conn_bytes_read > 0 && self.recv_conn_window > AUTO_TUNE_BASE_BYTES as u64;
         for (&stream_id, state) in &self.streams {
+            let prev_span = state
+                .sent_max_stream_data
+                .saturating_sub(state.adv_read)
+                .max(RECV_STREAM_FLOOR as u64);
+            let stream_threshold = (stream_window / 8).min(prev_span / 4).max(1);
             let new_stream_limit = state.bytes_read.saturating_add(stream_window);
+            let half_consumed = state.sent_max_stream_data > 0
+                && state.recv_end >= state.sent_max_stream_data.saturating_sub(prev_span / 2);
+            let window_grew = state.bytes_read > 0
+                && new_stream_limit.saturating_sub(state.sent_max_stream_data) >= stream_threshold
+                && (self.recv_conn_window > AUTO_TUNE_BASE_BYTES as u64
+                    || stream_window > prev_span);
             if !state.recv_stopped
                 && new_stream_limit > state.sent_max_stream_data
                 && (state.recv_end >= state.sent_max_stream_data
-                    || (expanded_fast_reader
-                        && new_stream_limit.saturating_sub(state.sent_max_stream_data)
-                            >= stream_threshold)
+                    || half_consumed
+                    || window_grew
                     || state.bytes_read.saturating_sub(state.adv_read) >= stream_threshold)
             {
                 self.pending_max_stream_data.insert(stream_id);
@@ -132,24 +144,29 @@ impl ConnectionActor {
         self.refresh_conn_advertisement();
     }
 
-    fn credit_connection_window(&mut self, freed: u64) {
+    fn credit_connection_window(&mut self, freed: u64, consumed: u64) {
         if freed == 0 {
             return;
         }
         let now = Instant::now();
         self.conn_bytes_read = self.conn_bytes_read.saturating_add(freed);
         self.conn_unread_bytes = self.conn_unread_bytes.saturating_sub(freed as usize);
-        let recv_share = self.recv_pool_share();
-        let expanded = self.recv_auto_tune.record_progress(
-            freed as usize,
-            now,
-            self.reliability.srtt(),
-            recv_share,
-        );
-        let decayed =
-            self.recv_auto_tune.maybe_decay(now, self.reliability.srtt(), self.conn_unread_bytes);
-        if expanded || decayed {
-            self.apply_budget_snapshot();
+        if consumed > 0 {
+            let recv_share = self.recv_pool_share();
+            let expanded = self.recv_auto_tune.record_progress(
+                consumed as usize,
+                now,
+                self.reliability.srtt(),
+                recv_share,
+            );
+            let decayed = self.recv_auto_tune.maybe_decay(
+                now,
+                self.reliability.srtt(),
+                self.conn_unread_bytes,
+            );
+            if expanded || decayed {
+                self.apply_budget_snapshot();
+            }
         }
         self.refresh_recv_advertisements();
         self.sync_flow_metrics();
@@ -245,28 +262,33 @@ impl ConnectionActor {
             freed_total = freed_total.saturating_add(pending);
         }
         self.active_recv_streams = self.active_recv_streams.saturating_sub(became_idle);
+        let mut consumed_total = freed_total;
         if !self.retired_recv_credits.is_empty() {
-            freed_total = freed_total.saturating_add(self.reap_retired_credits());
+            let (retired_freed, retired_consumed) = self.reap_retired_credits();
+            freed_total = freed_total.saturating_add(retired_freed);
+            consumed_total = consumed_total.saturating_add(retired_consumed);
         }
-        self.credit_connection_window(freed_total);
+        self.credit_connection_window(freed_total, consumed_total);
     }
 
-    fn reap_retired_credits(&mut self) -> u64 {
-        let (mut freed, mut became_idle) = (0u64, 0usize);
+    fn reap_retired_credits(&mut self) -> (u64, u64) {
+        let (mut freed, mut consumed, mut became_idle) = (0u64, 0u64, 0usize);
         self.retired_recv_credits.retain(|_, (shared, unread)| {
             let pending = shared.read_credits.swap(0, Ordering::AcqRel) as usize;
-            let mut released = pending.min(*unread);
-            *unread -= released;
+            let app_read = pending.min(*unread);
+            *unread -= app_read;
+            let mut released = app_read;
             if shared.recv_dropped.load(Ordering::Acquire) {
                 released = released.saturating_add(*unread);
                 *unread = 0;
             }
             freed = freed.saturating_add(released as u64);
+            consumed = consumed.saturating_add(app_read as u64);
             became_idle += usize::from(*unread == 0);
             *unread > 0
         });
         self.active_recv_streams = self.active_recv_streams.saturating_sub(became_idle);
-        freed
+        (freed, consumed)
     }
 
     pub(super) fn process_dropped_streams(&mut self) {
@@ -312,7 +334,7 @@ impl ConnectionActor {
         state.app_tx = None;
         self.pending_max_stream_data.remove(&stream_id);
         self.pending_stop_sending.insert(stream_id);
-        self.credit_connection_window(unread);
+        self.credit_connection_window(unread, 0);
     }
 
     fn record_stream_ack(&mut self, stream_id: u64, offset: u64, len: u64) -> usize {
@@ -339,8 +361,7 @@ impl ConnectionActor {
             return;
         }
         acked.sort_unstable_by_key(|&(sid, off, _)| (sid, off));
-        let (mut freed_total, mut acked_bytes_total, mut cur) =
-            (0usize, 0usize, None::<(u64, usize)>);
+        let (mut freed_total, mut cur) = (0usize, None::<(u64, usize)>);
         let flush_sid = |streams: &FxHashMap<u64, StreamState>, (sid, delta): (u64, usize)| {
             if delta > 0
                 && let Some(st) = streams.get(&sid)
@@ -350,7 +371,6 @@ impl ConnectionActor {
             }
         };
         for &(sid, off, len) in &acked {
-            acked_bytes_total = acked_bytes_total.saturating_add(len as usize);
             let delta = self.record_stream_ack(sid, off, len);
             freed_total += delta;
             match &mut cur {
@@ -370,23 +390,18 @@ impl ConnectionActor {
         if freed_total > 0 {
             self.release_conn_budget(freed_total);
             self.send_buffered_bytes = self.send_buffered_bytes.saturating_sub(freed_total);
-        }
-        // Drive send-side auto-tune from total acknowledged stream bytes (including out-of-order
-        // SACKs) so high-RTT random packet loss does not stall window expansion behind a single
-        // HoL gap while slow senders still stay strictly guarded by per-RTT byte rate.
-        let progress = freed_total.max(acked_bytes_total);
-        if progress > 0 {
+            // Drive send-side auto-tune strictly from deduplicated newly acknowledged bytes
+            // (including out-of-order SACKs via `SendBudget::record_ack`) so retransmissions and
+            // duplicate ACKs never inflate the effective throughput sample.
             let send_share = self.send_pool_share();
             if self.send_auto_tune.record_progress(
-                progress,
+                freed_total,
                 Instant::now(),
                 self.reliability.srtt(),
                 send_share,
             ) {
                 self.apply_budget_snapshot();
             }
-        }
-        if freed_total > 0 {
             self.update_stream_limits();
             self.sync_flow_metrics();
         }
@@ -586,7 +601,7 @@ impl ConnectionActor {
         let now = Instant::now();
         let conn_budget = &self.conn_flow.conn_budget;
         let send_now = !conn_budget.is_closed() && conn_budget.used() > 0;
-        let recv_now = self.conn_unread_bytes > 0;
+        let recv_now = self.conn_unread_bytes > 0 || std::mem::take(&mut self.recv_activity_seen);
         let coalesce = idle_coalesce_delay(self.reliability.srtt());
         let send_delta = sync_activity_side(
             &mut self.send_active,

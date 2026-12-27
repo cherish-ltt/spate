@@ -37,7 +37,7 @@ mod recv;
 mod send;
 mod wire;
 
-const WRITE_CHANNEL_CAPACITY: usize = 8;
+const WRITE_CHANNEL_CAPACITY: usize = 64;
 
 struct StreamState {
     send_offset: u64,
@@ -236,6 +236,7 @@ struct ConnectionActor {
     send_buffered_bytes: usize,
     send_active: bool,
     recv_active: bool,
+    recv_activity_seen: bool,
     send_idle_at: Option<Instant>,
     recv_idle_at: Option<Instant>,
     send_auto_tune: AutoTuneWindow,
@@ -354,6 +355,7 @@ impl ConnectionActor {
             send_buffered_bytes: 0,
             send_active: false,
             recv_active: false,
+            recv_activity_seen: false,
             send_idle_at: None,
             recv_idle_at: None,
             send_auto_tune: AutoTuneWindow::new(now),
@@ -480,6 +482,9 @@ impl ConnectionActor {
             any |= self.enqueue_write_cmd_inner(write_cmd);
         }
         if any {
+            if !self.send_active {
+                self.maybe_sync_budget_activity();
+            }
             self.update_stream_limits();
             self.sync_flow_metrics();
         }
@@ -557,6 +562,7 @@ impl ConnectionActor {
             }
             if self.retx_queue.is_empty()
                 && self.ready_send_streams.is_empty()
+                && self.blocked_send_streams.is_empty()
                 && self.reliability.inflight_bytes() > 0
                 && self.can_send_more()
             {

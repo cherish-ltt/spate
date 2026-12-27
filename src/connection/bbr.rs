@@ -90,6 +90,7 @@ pub(super) struct RateSample {
     pub(super) is_app_limited: bool,
     pub(super) latest_rtt: Option<Duration>,
     pub(super) srtt: Option<Duration>,
+    pub(super) reordering_time: Duration,
     pub(super) inflight_before: usize,
     pub(super) inflight_after: usize,
 }
@@ -109,6 +110,7 @@ pub(super) struct LossContext {
     pub(super) lost_pkts: usize,
     pub(super) srtt: Option<Duration>,
     pub(super) latest_rtt: Option<Duration>,
+    pub(super) reordering_time: Duration,
     pub(super) inflight_before: usize,
     pub(super) min_cwnd: usize,
     pub(super) max_cwnd: usize,
@@ -138,6 +140,9 @@ pub(super) struct BbrState {
     cycle_start_round: u64,
     cycle_start_time: Option<Instant>,
     inflight_hi: Option<usize>,
+    prior_inflight_hi: Option<usize>,
+    prior_cwnd_before_loss: Option<usize>,
+    prior_mode_before_loss: Option<BbrMode>,
     probe_rtt_done_at: Option<Instant>,
     prior_cwnd_before_probe_rtt: Option<usize>,
     loss_rate_ewma: f64,
@@ -166,6 +171,9 @@ impl BbrState {
             cycle_start_round: 0,
             cycle_start_time: None,
             inflight_hi: None,
+            prior_inflight_hi: None,
+            prior_cwnd_before_loss: None,
+            prior_mode_before_loss: None,
             probe_rtt_done_at: None,
             prior_cwnd_before_probe_rtt: None,
             loss_rate_ewma: 0.0,
@@ -201,33 +209,47 @@ impl BbrState {
     }
 
     /// Returns `true` when queuing delay indicates real bottleneck buffer buildup.
+    /// `reordering_time` discounts pure path reordering/jitter spread so out-of-order early
+    /// packets lowering `min_rtt` do not trigger false congestive `cwnd` collapse.
     #[inline]
     pub(super) fn is_queue_building(
         &self,
         srtt: Option<Duration>,
         latest_rtt: Option<Duration>,
+        reordering_time: Duration,
     ) -> bool {
         let Some(min_rtt) = self.min_rtt else {
             return false;
         };
-        let srtt_high = srtt.is_some_and(|s| s > min_rtt + min_rtt / 3 + Duration::from_millis(10));
-        let latest_high =
-            latest_rtt.is_some_and(|l| l > min_rtt + min_rtt / 2 + Duration::from_millis(15));
+        let latest_elevated = latest_rtt
+            .is_none_or(|l| l > min_rtt + min_rtt / 6 + Duration::from_millis(5) + reordering_time);
+        let srtt_high = latest_elevated
+            && srtt.is_some_and(|s| {
+                s > min_rtt + min_rtt / 3 + Duration::from_millis(10) + reordering_time
+            });
+        let latest_high = latest_rtt.is_some_and(|l| {
+            l > min_rtt + min_rtt / 2 + Duration::from_millis(15) + reordering_time
+        });
         srtt_high || latest_high
     }
 
     /// Returns `true` when RTT sits close to `min_rtt` (no meaningful bottleneck queue).
     #[inline]
     pub(super) fn is_non_congested(&self, srtt: Option<Duration>) -> bool {
-        let Some(min_rtt) = self.min_rtt else {
-            return true;
-        };
-        srtt.is_none_or(|s| s <= min_rtt + min_rtt / 4 + Duration::from_millis(5))
+        self.is_non_congested_with_reo(srtt, Duration::ZERO)
     }
 
     #[inline]
-    fn loss_comp_gain(&self, srtt: Option<Duration>) -> f64 {
-        if !self.is_non_congested(srtt) {
+    fn is_non_congested_with_reo(&self, srtt: Option<Duration>, reordering_time: Duration) -> bool {
+        let Some(min_rtt) = self.min_rtt else {
+            return true;
+        };
+        srtt.is_none_or(|s| s <= min_rtt + min_rtt / 4 + Duration::from_millis(5) + reordering_time)
+    }
+
+    #[inline]
+    fn loss_comp_gain(&self, srtt: Option<Duration>, reordering_time: Duration) -> f64 {
+        if !reordering_time.is_zero() || !self.is_non_congested(srtt) {
             return 1.0;
         }
         let loss = self.loss_rate_ewma.clamp(0.0, 0.30);
@@ -235,7 +257,7 @@ impl BbrState {
     }
 
     #[inline]
-    fn compensated_bw(&self, srtt: Option<Duration>) -> f64 {
+    fn compensated_bw(&self, srtt: Option<Duration>, reordering_time: Duration) -> f64 {
         let bw = self.max_bw.max();
         if bw <= 0.0 {
             return 0.0;
@@ -244,7 +266,7 @@ impl BbrState {
             BbrMode::Drain | BbrMode::ProbeBw(ProbeBwPhase::Down) | BbrMode::ProbeRtt => bw,
             BbrMode::Startup
             | BbrMode::ProbeBw(ProbeBwPhase::Cruise | ProbeBwPhase::Refill | ProbeBwPhase::Up) => {
-                bw * self.loss_comp_gain(srtt)
+                bw * self.loss_comp_gain(srtt, reordering_time)
             },
         }
     }
@@ -262,8 +284,8 @@ impl BbrState {
     }
 
     #[inline]
-    fn bdp_bytes(&self, srtt: Option<Duration>) -> usize {
-        let bw = self.compensated_bw(srtt);
+    fn bdp_bytes(&self, srtt: Option<Duration>, reordering_time: Duration) -> usize {
+        let bw = self.compensated_bw(srtt, reordering_time);
         let Some(rtt) = self.min_rtt.or(srtt) else {
             return 0;
         };
@@ -315,8 +337,9 @@ impl BbrState {
         }
 
         let min_rtt_expired = self.update_min_rtt(sample.latest_rtt, now);
-        let queue_building = self.is_queue_building(sample.srtt, sample.latest_rtt);
-        let bdp = self.bdp_bytes(sample.srtt);
+        let queue_building =
+            self.is_queue_building(sample.srtt, sample.latest_rtt, sample.reordering_time);
+        let bdp = self.bdp_bytes(sample.srtt, sample.reordering_time);
 
         self.advance_state(
             round_start,
@@ -335,7 +358,7 @@ impl BbrState {
 
         let new_cwnd = self.compute_cwnd(sample, bdp, (min_cwnd, max_cwnd), current_cwnd);
         self.target_cwnd_bytes = new_cwnd;
-        self.update_pacing_rate(sample.srtt, new_cwnd, min_cwnd);
+        self.update_pacing_rate(sample.srtt, sample.reordering_time, new_cwnd, min_cwnd);
         new_cwnd
     }
 
@@ -364,8 +387,15 @@ impl BbrState {
         match self.mode {
             BbrMode::Startup => {
                 let cwnd_filled = sample.inflight_before >= current_cwnd / 2;
-                if queue_building && self.round_count >= 2 && self.max_bw.max() > 0.0 && cwnd_filled
-                {
+                let has_bw = self.max_bw.max() > 0.0;
+                // Require non-app-limited or round_count >= 3 before queue-based Startup exit so
+                // an early bimodal reordering spike during initial handshake cannot strand Startup
+                // at a low initial bw sample.
+                let queue_exit_ready = self.round_count >= 2
+                    && has_bw
+                    && cwnd_filled
+                    && (sample.reordering_time.is_zero() || self.round_count >= 4);
+                if queue_building && queue_exit_ready {
                     // Real bottleneck queue buildup detected: exit Startup immediately into Drain.
                     self.mode = BbrMode::Drain;
                     self.cycle_start_round = self.round_count;
@@ -402,7 +432,10 @@ impl BbrState {
                 }
                 // Once RTT stays flat in Cruise, relax stale inflight_hi so random loss does not
                 // leave cwnd permanently pinned below 2x BDP.
-                if round_start && self.is_non_congested(sample.srtt) && !queue_building {
+                if round_start
+                    && self.is_non_congested_with_reo(sample.srtt, sample.reordering_time)
+                    && !queue_building
+                {
                     self.inflight_hi = None;
                 }
                 let rounds_elapsed = self.round_count.saturating_sub(self.cycle_start_round);
@@ -491,19 +524,21 @@ impl BbrState {
             current_cwnd <= 256 * 1024 || sample.inflight_before >= current_cwnd / 2;
 
         let mut target = if bdp > 0 {
-            let loss_headroom = if self.is_non_congested(sample.srtt) {
-                self.loss_rate_ewma.clamp(0.0, 0.30) * 2.0
-            } else {
-                0.0
-            };
+            let loss_headroom =
+                if self.is_non_congested_with_reo(sample.srtt, sample.reordering_time) {
+                    self.loss_rate_ewma.clamp(0.0, 0.30) * 2.0
+                } else {
+                    0.0
+                };
             let bdp_cwnd = ((bdp as f64) * (CWND_GAIN + loss_headroom)).round() as usize;
             if matches!(self.mode, BbrMode::Startup) {
                 let ramp = if cwnd_utilized {
-                    let step = if self.is_non_congested(sample.srtt) {
-                        sample.acked_bytes.saturating_mul(2)
-                    } else {
-                        sample.acked_bytes
-                    };
+                    let step =
+                        if self.is_non_congested_with_reo(sample.srtt, sample.reordering_time) {
+                            sample.acked_bytes.saturating_mul(2)
+                        } else {
+                            sample.acked_bytes
+                        };
                     current_cwnd.saturating_add(step)
                 } else {
                     current_cwnd
@@ -532,8 +567,14 @@ impl BbrState {
         target.clamp(min_cwnd.min(max_cwnd), max_cwnd)
     }
 
-    fn update_pacing_rate(&mut self, srtt: Option<Duration>, cwnd_bytes: usize, min_cwnd: usize) {
-        let comp_bw = self.compensated_bw(srtt);
+    fn update_pacing_rate(
+        &mut self,
+        srtt: Option<Duration>,
+        reordering_time: Duration,
+        cwnd_bytes: usize,
+        min_cwnd: usize,
+    ) {
+        let comp_bw = self.compensated_bw(srtt, reordering_time);
         let gain = self.pacing_gain();
         let min_rate =
             srtt.filter(|d| !d.is_zero()).map_or(0.0, |s| min_cwnd as f64 / s.as_secs_f64());
@@ -577,18 +618,26 @@ impl BbrState {
             lost_pkts,
             srtt,
             latest_rtt,
+            reordering_time,
             inflight_before,
             min_cwnd,
             max_cwnd,
             current_cwnd,
         } = ctx;
         self.record_loss(lost_pkts);
-        if !self.is_queue_building(srtt, latest_rtt) {
+        if !self.is_queue_building(srtt, latest_rtt, reordering_time) {
             // Pure random WAN loss with flat RTT: never collapse cwnd or inflight_hi.
             return (current_cwnd, false);
         }
+        // Snapshot pre-shrink state (preserving high watermark across consecutive false shrinks)
+        // so a late ACK confirming spurious loss can cleanly roll back the penalty.
+        if self.prior_cwnd_before_loss.is_none() {
+            self.prior_inflight_hi = self.inflight_hi;
+            self.prior_cwnd_before_loss = Some(current_cwnd);
+            self.prior_mode_before_loss = Some(self.mode);
+        }
         // Congestive loss with queue buildup: cap inflight_hi and enter ProbeBW::Down.
-        let bdp = self.bdp_bytes(srtt);
+        let bdp = self.bdp_bytes(srtt, reordering_time);
         let min_hi = ((bdp as f64) * 1.5).round() as usize;
         let new_hi = ((inflight_before as f64) * 0.85).round() as usize;
         let bounded_hi = new_hi.max(min_hi).max(min_cwnd).min(max_cwnd);
@@ -599,16 +648,28 @@ impl BbrState {
         let shrunk = ((current_cwnd as f64) * 0.75).round() as usize;
         let next_cwnd = shrunk.clamp(min_cwnd.min(max_cwnd), max_cwnd);
         self.target_cwnd_bytes = next_cwnd;
-        self.update_pacing_rate(srtt, next_cwnd, min_cwnd);
+        self.update_pacing_rate(srtt, reordering_time, next_cwnd, min_cwnd);
         (next_cwnd, next_cwnd < current_cwnd)
     }
 
     /// Reverses false loss penalties when a late ACK proves the loss was spurious reordering.
-    pub(super) fn on_spurious_loss(&mut self) {
-        self.loss_rate_ewma *= LOSS_EWMA_ALPHA;
-        self.inflight_hi = None;
-        if matches!(self.mode, BbrMode::ProbeBw(ProbeBwPhase::Down)) {
+    pub(super) fn on_spurious_loss(&mut self, srtt: Option<Duration>, min_cwnd: usize) {
+        // Exact mathematical inverse of one `record_loss(1)` step:
+        // `x' = x * alpha + (1 - alpha)` => `x = (x' - (1 - alpha)) / alpha`.
+        self.loss_rate_ewma =
+            ((self.loss_rate_ewma - (1.0 - LOSS_EWMA_ALPHA)) / LOSS_EWMA_ALPHA).max(0.0);
+        self.loss_in_round = false;
+        self.inflight_hi = self.prior_inflight_hi.take();
+        if let Some(prior_mode) = self.prior_mode_before_loss.take()
+            && matches!(self.mode, BbrMode::ProbeBw(ProbeBwPhase::Down))
+        {
+            self.mode = prior_mode;
+        } else if matches!(self.mode, BbrMode::ProbeBw(ProbeBwPhase::Down)) {
             self.mode = BbrMode::ProbeBw(ProbeBwPhase::Cruise);
+        }
+        if let Some(prior_cwnd) = self.prior_cwnd_before_loss.take() {
+            self.target_cwnd_bytes = self.target_cwnd_bytes.max(prior_cwnd);
+            self.update_pacing_rate(srtt, Duration::ZERO, self.target_cwnd_bytes, min_cwnd);
         }
     }
 }
@@ -642,6 +703,7 @@ mod tests {
                     lost_pkts: 10,
                     srtt: Some(rtt + Duration::from_millis(3)),
                     latest_rtt: Some(rtt + Duration::from_millis(4)),
+                    reordering_time: Duration::ZERO,
                     inflight_before: sent_bytes,
                     min_cwnd: 16 * 1024,
                     max_cwnd: 16 * 1024 * 1024,
@@ -661,6 +723,7 @@ mod tests {
                 is_app_limited: false,
                 latest_rtt: Some(rtt + Duration::from_millis(3)),
                 srtt: Some(rtt + Duration::from_millis(3)),
+                reordering_time: Duration::ZERO,
                 inflight_before: sent_bytes,
                 inflight_after: sent_bytes / 2,
             };
@@ -714,6 +777,7 @@ mod tests {
                 is_app_limited: false,
                 latest_rtt: Some(min_rtt),
                 srtt: Some(min_rtt),
+                reordering_time: Duration::ZERO,
                 inflight_before: 1_250_000,
                 inflight_after: 600_000,
             };
@@ -737,6 +801,7 @@ mod tests {
                 lost_pkts: 5,
                 srtt: Some(congested_rtt),
                 latest_rtt: Some(Duration::from_millis(180)),
+                reordering_time: Duration::ZERO,
                 inflight_before: 2_500_000,
                 min_cwnd: 16 * 1024,
                 max_cwnd: 16 * 1024 * 1024,
@@ -770,6 +835,7 @@ mod tests {
             is_app_limited: false,
             latest_rtt: Some(rtt),
             srtt: Some(rtt),
+            reordering_time: Duration::ZERO,
             inflight_before: 1_000_000,
             inflight_after: 500_000,
         };
@@ -792,6 +858,7 @@ mod tests {
             is_app_limited: false,
             latest_rtt: Some(rtt + Duration::from_millis(10)),
             srtt: Some(rtt + Duration::from_millis(5)),
+            reordering_time: Duration::ZERO,
             inflight_before: 500_000,
             inflight_after: 200_000,
         };
@@ -814,6 +881,7 @@ mod tests {
             is_app_limited: false,
             latest_rtt: Some(rtt),
             srtt: Some(rtt),
+            reordering_time: Duration::ZERO,
             inflight_before: min_cwnd,
             inflight_after: min_cwnd / 2,
         };
@@ -834,6 +902,7 @@ mod tests {
             is_app_limited: false,
             latest_rtt: Some(rtt),
             srtt: Some(rtt),
+            reordering_time: Duration::ZERO,
             inflight_before: min_cwnd,
             inflight_after: 0,
         };

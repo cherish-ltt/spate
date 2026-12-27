@@ -898,6 +898,8 @@ fn reliability_auxiliary_maps_empty_after_full_retirement() {
     assert!(rel.group_members.is_empty(), "group_members leaked");
     assert!(rel.retx_aliases.is_empty(), "retx_aliases leaked");
     assert!(rel.group_aliases.is_empty(), "group_aliases leaked");
+    assert!(rel.pending_retx_groups.is_empty(), "pending_retx_groups leaked");
+    assert!(rel.group_extra_spans.is_empty(), "group_extra_spans leaked");
 }
 
 #[test]
@@ -917,4 +919,230 @@ fn reassign_inflight_pn_always_allocates_fresh_pn_for_rtt_unambiguity() {
     assert!(reassigned > pn, "expected strictly newer PN, got {reassigned} <= {pn}");
     assert!(!rel.inflight_packets.contains_key(&pn));
     assert!(rel.inflight_packets.contains_key(&reassigned));
+}
+
+#[test]
+fn queued_retx_single_pn_allocation_leaves_no_pn_holes_and_releases_budget_on_late_ack() {
+    let mut rel = ReliabilityState::new(128 * 1024, 16 * 1024, 16 * 1024 * 1024, Some(3));
+    let t0 = Instant::now();
+    let mut sent = Vec::new();
+    for i in 0..8u64 {
+        let pn = rel.alloc_pn();
+        sent.push(pn);
+        rel.on_packet_sent(
+            pn,
+            t0 + Duration::from_millis(i),
+            vec![Frame::Stream {
+                stream_id: 7,
+                offset: i * 100,
+                data: Bytes::from(vec![b'a'; 100]),
+            }],
+        );
+    }
+    let next_before_queue = rel.next_pn;
+    // ACK PNs 5..=8 -> PNs 1 and 2 are queued for fast retransmission without allocating PNs yet.
+    if let Frame::Ack { largest_acked, ack_delay_us, first_range, ranges, bitmap, truncated } =
+        Frame::ack_from_pns(sent[7], 0, &sent[4..])
+    {
+        rel.retire_ack_ranges(
+            &AckInput {
+                largest_acked,
+                ack_delay_us,
+                first_range,
+                ranges: &ranges,
+                bitmap,
+                truncated,
+            },
+            t0 + Duration::from_millis(80),
+            true,
+            None,
+        );
+    }
+    rel.acked_stream_data.clear();
+    let queued = rel.collect_fast_retx_queued(t0 + Duration::from_millis(80), true);
+    assert!(queued.len() >= 2, "expected at least 2 queued retx items");
+    assert_eq!(
+        rel.next_pn, next_before_queue,
+        "queuing retransmissions must not allocate phantom PNs"
+    );
+
+    // Late ACK arrives for sent[0] while its retransmission is still queued in `retx_queue`.
+    let mut newly = 0;
+    if let Frame::Ack { largest_acked, ack_delay_us, first_range, ranges, bitmap, truncated } =
+        Frame::ack_from_pns(sent[7], 0, &[sent[0]])
+    {
+        (newly, _) = rel.retire_ack_ranges(
+            &AckInput {
+                largest_acked,
+                ack_delay_us,
+                first_range,
+                ranges: &ranges,
+                bitmap,
+                truncated,
+            },
+            t0 + Duration::from_millis(85),
+            true,
+            None,
+        );
+    }
+    assert_eq!(newly, 1);
+    assert_eq!(
+        rel.spurious_retransmissions(),
+        0,
+        "queued-only retx cancelled before wire send is not a spurious wire retransmission"
+    );
+    assert!(
+        rel.acked_stream_data.contains(&(7, 0, 100)),
+        "late ACK for queued retx alias must immediately release SendBudget span"
+    );
+
+    // Committing queued items: item 0 was already retired so it must return None and consume NO PN;
+    // item 1 commits with a single monotonic PN == next_before_queue and refreshed sent_at.
+    let mut iter = queued.into_iter();
+    let first = iter.next().unwrap();
+    let second = iter.next().unwrap();
+    assert!(
+        rel.commit_retx_send(1, first, t0 + Duration::from_millis(90)).is_none(),
+        "already-retired queued retx must be skipped without consuming a PN"
+    );
+    assert_eq!(rel.next_pn, next_before_queue, "skipped queued retx must not advance next_pn");
+    let pkt = rel
+        .commit_retx_send(1, second, t0 + Duration::from_millis(90))
+        .expect("active queued retx must commit");
+    assert_eq!(pkt.header.pn, next_before_queue, "single PN allocation on wire send, zero holes");
+    assert_eq!(rel.next_pn, next_before_queue + 1);
+    let (recorded_sent_at, _, _) = rel.inflight_packets.get(&pkt.header.pn).unwrap();
+    assert_eq!(*recorded_sent_at, t0 + Duration::from_millis(90), "sent_at refreshed on send");
+
+    // Now late ACK arrives for sent[1] AFTER its retransmission was actually transmitted on wire:
+    // this MUST count as a spurious retransmission (1).
+    let mut newly2 = 0;
+    if let Frame::Ack { largest_acked, ack_delay_us, first_range, ranges, bitmap, truncated } =
+        Frame::ack_from_pns(sent[7], 0, &[sent[1]])
+    {
+        (newly2, _) = rel.retire_ack_ranges(
+            &AckInput {
+                largest_acked,
+                ack_delay_us,
+                first_range,
+                ranges: &ranges,
+                bitmap,
+                truncated,
+            },
+            t0 + Duration::from_millis(95),
+            true,
+            None,
+        );
+    }
+    assert_eq!(newly2, 1);
+    assert_eq!(
+        rel.spurious_retransmissions(),
+        1,
+        "late ACK after wire retransmission must increment spurious_retransmissions"
+    );
+}
+
+#[test]
+fn rack_dynamic_reordering_tolerates_large_gap_without_spurious_storm() {
+    let mut rel = ReliabilityState::new(512 * 1024, 16 * 1024, 16 * 1024 * 1024, Some(3));
+    let t0 = Instant::now();
+    // Send 80 packets over 8ms at 100ms RTT.
+    for i in 0..80u64 {
+        let pn = rel.alloc_pn();
+        rel.on_packet_sent(
+            pn,
+            t0 + Duration::from_micros(i * 100),
+            vec![Frame::Stream {
+                stream_id: 1,
+                offset: i * 1000,
+                data: Bytes::from(vec![b'r'; 1000]),
+            }],
+        );
+    }
+    // Establish initial RTT via PN 2 arriving slightly ahead of PN 1 (minor reordering of 1 pkt).
+    let (r0, _) = rel.on_ack_inner(1, (2, &[2]), t0 + Duration::from_millis(100), true);
+    assert!(r0.is_empty());
+    let (r1, _) = rel.on_ack_inner(1, (2, &[1]), t0 + Duration::from_millis(102), true);
+    assert!(r1.is_empty());
+    assert!(rel.observed_reordering_pkts >= 1);
+
+    // Now PN 60 arrives early (50ms RTT, simulating netem reorder/jitter gap of 57 packets > 12).
+    // Because reordering is active, RACK switches to time-based loss detection and MUST NOT
+    // falsely declare PNs 3..59 lost before loss_delay elapses!
+    let (r2, _) = rel.on_ack_inner(1, (60, &[60]), t0 + Duration::from_millis(104), true);
+    assert!(
+        r2.is_empty(),
+        "reordered link must not trigger packet-threshold false loss storm on 57-pkt gap, got {} retx",
+        r2.len()
+    );
+    // Once loss_delay actually elapses, genuinely lost packets ARE recovered via RACK time_lost.
+    let delay = rel.loss_delay().expect("loss_delay available");
+    let retx_after_delay =
+        rel.collect_fast_retransmissions(1, t0 + delay + Duration::from_millis(10), true);
+    assert!(!retx_after_delay.is_empty(), "real loss must still be detected after loss_delay");
+}
+
+#[test]
+fn spurious_loss_rolls_back_bbr_loss_ewma_and_inflight_hi() {
+    let mut bbr = BbrState::new(512 * 1024);
+    let t0 = Instant::now();
+    let min_rtt = Duration::from_millis(100);
+    let mut cwnd = 512 * 1024;
+    let mut delivered = 0u64;
+    for r in 0..4u32 {
+        let now = t0 + min_rtt * (r + 1);
+        let prior = delivered;
+        delivered += 1_250_000;
+        let sample = RateSample {
+            delivered_bytes: 1_250_000,
+            interval: min_rtt,
+            prior_delivered: prior,
+            acked_pkts: 80,
+            acked_bytes: 1_250_000,
+            is_app_limited: false,
+            latest_rtt: Some(min_rtt),
+            srtt: Some(min_rtt),
+            reordering_time: Duration::ZERO,
+            inflight_before: 1_250_000,
+            inflight_after: 600_000,
+        };
+        cwnd = bbr.on_ack(
+            &sample,
+            AckContext {
+                total_delivered: delivered,
+                min_cwnd: 16 * 1024,
+                max_cwnd: 16 * 1024 * 1024,
+                current_cwnd: cwnd,
+            },
+            now,
+        );
+    }
+    let loss_before = bbr.loss_rate();
+    let mode_before = bbr.mode();
+    let (shrunk, did_shrink) = bbr.on_loss(
+        LossContext {
+            lost_pkts: 1,
+            srtt: Some(Duration::from_millis(180)),
+            latest_rtt: Some(Duration::from_millis(190)),
+            reordering_time: Duration::ZERO,
+            inflight_before: 2_000_000,
+            min_cwnd: 16 * 1024,
+            max_cwnd: 16 * 1024 * 1024,
+            current_cwnd: cwnd,
+        },
+        t0 + Duration::from_millis(550),
+    );
+    assert!(did_shrink);
+    assert!(shrunk < cwnd);
+    assert!(bbr.loss_rate() > loss_before);
+    assert!(bbr.inflight_hi().is_some());
+
+    bbr.on_spurious_loss(Some(min_rtt), 16 * 1024);
+    assert!(
+        (bbr.loss_rate() - loss_before).abs() < 1e-6,
+        "loss_rate_ewma rollback mismatch: before={loss_before}, after={}",
+        bbr.loss_rate()
+    );
+    assert!(bbr.inflight_hi().is_none(), "spurious loss rollback must clear false inflight_hi");
+    assert_eq!(bbr.mode(), mode_before, "spurious loss rollback must restore prior BBR mode");
 }

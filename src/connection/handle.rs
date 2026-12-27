@@ -72,6 +72,9 @@ pub struct ConnectionStats {
     pub fec_parity_sent: u64,
     /// Number of lost stream packets reconstructed via systematic XOR FEC on this connection.
     pub fec_recovered: u64,
+    /// Number of confirmed spurious retransmissions (late ACK received for an original packet
+    /// after it had already been declared lost).
+    pub spurious_retransmissions: u64,
 }
 
 #[derive(Default)]
@@ -92,6 +95,7 @@ pub(super) struct ConnectionMetrics {
     pub(super) pmtu_chunk_size: AtomicUsize,
     pub(super) fec_parity_sent: AtomicU64,
     pub(super) fec_recovered: AtomicU64,
+    pub(super) spurious_retx: AtomicU64,
     pub(super) close_reason: OnceLock<CloseInfo>,
     pub(super) close_notify: Notify,
 }
@@ -119,6 +123,7 @@ impl ConnectionMetrics {
             recv_buffered_bytes: self.recv_buffered.load(Ordering::Relaxed),
             fec_parity_sent: l(&self.fec_parity_sent),
             fec_recovered: l(&self.fec_recovered),
+            spurious_retransmissions: l(&self.spurious_retx),
         }
     }
 }

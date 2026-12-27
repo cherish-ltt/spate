@@ -8,7 +8,10 @@ use spate_udp::{Endpoint, EndpointConfig, Frame, OutboundFilter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
-use common::rtt_proxy::{STANDARD_INTERNET_UDP_PAYLOAD, spawn_rtt_proxy, spawn_rtt_proxy_with_mtu};
+use common::rtt_proxy::{
+    STANDARD_INTERNET_UDP_PAYLOAD, spawn_jitter_reorder_proxy, spawn_rtt_proxy,
+    spawn_rtt_proxy_with_mtu,
+};
 
 const RTT_CASES_MS: [u64; 5] = [10, 50, 100, 200, 300];
 const MESSAGE_COUNT: usize = 3;
@@ -479,4 +482,87 @@ async fn rtt_single_client_elastic_pool_breaks_legacy_2mib_cap() {
     server.close().await;
     client.close().await;
     drop((srv_conn, stream, proxy));
+}
+
+const JITTER_REORDER_BULK_BYTES: usize = 4 * 1024 * 1024;
+
+#[tokio::test]
+async fn rtt_jitter_and_reorder_keep_spurious_retransmissions_minimal() {
+    let cases = [
+        (
+            "100ms ±5ms jitter",
+            Duration::from_millis(100),
+            Duration::from_millis(5),
+            0u32,
+            0x5254_5801,
+        ),
+        ("100ms 15% reorder", Duration::from_millis(100), Duration::ZERO, 15u32, 0x5254_5802),
+    ];
+    for (label, rtt, jitter, reorder_pct, cid) in cases {
+        let cfg = test_config();
+        let server =
+            Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.expect("bind server");
+        let server_addr = server.local_addr().expect("server local addr");
+        let proxy = spawn_jitter_reorder_proxy(
+            server_addr,
+            rtt,
+            jitter,
+            reorder_pct,
+            Some(STANDARD_INTERNET_UDP_PAYLOAD),
+        )
+        .await;
+        let payload = common::make_payload(cid, JITTER_REORDER_BULK_BYTES);
+        let expected = payload.clone();
+
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.expect("server accept");
+            let mut stream = conn.accept_stream().await.expect("server accept stream");
+            let mut received = Vec::with_capacity(JITTER_REORDER_BULK_BYTES);
+            stream.read_to_end(&mut received).await.expect("server read jitter/reorder bulk");
+            (server, conn, received)
+        });
+
+        let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
+        let conn = client.connect(proxy.addr, cid).await.expect("client connect");
+        let mut stream = conn.open_stream(1).await.expect("open stream");
+
+        stream.write_all(&payload).await.expect("client write jitter/reorder bulk");
+        stream.finish().await.expect("client finish jitter/reorder bulk");
+        conn.flush().await.expect("client flush jitter/reorder bulk");
+
+        let stats = conn.stats();
+        let (server, srv_conn, received) = timeout(common::IO_TIMEOUT, server_task)
+            .await
+            .expect("server task timed out")
+            .expect("server task panicked");
+        assert_eq!(received, expected, "{label}: payload mismatch");
+
+        let retx_pct = if stats.packets_sent > 0 {
+            (stats.packets_retransmitted as f64 / stats.packets_sent as f64) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "{label}: sent={}, retx={} ({retx_pct:.2}%), spurious={}, cwnd={}",
+            stats.packets_sent,
+            stats.packets_retransmitted,
+            stats.spurious_retransmissions,
+            stats.cwnd_bytes
+        );
+        assert!(
+            retx_pct < 3.0,
+            "{label}: zero-loss retransmission rate {retx_pct:.2}% exceeded 3% threshold (retx={}, sent={}, spurious={})",
+            stats.packets_retransmitted,
+            stats.packets_sent,
+            stats.spurious_retransmissions
+        );
+        assert!(
+            stats.cwnd_bytes >= 256 * 1024,
+            "{label}: cwnd collapsed to {} bytes under pure reordering",
+            stats.cwnd_bytes
+        );
+        server.close().await;
+        client.close().await;
+        drop((srv_conn, stream, proxy));
+    }
 }

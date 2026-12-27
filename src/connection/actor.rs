@@ -20,13 +20,13 @@ use super::handle::{
 };
 use super::pacer::{BytePacer, PacingParams};
 use super::pmtu::PmtuState;
-use super::reliability::{PtoMode, ReliabilityState};
+use super::reliability::{PtoMode, QueuedRetx, ReliabilityState};
 use crate::budget::{
     AUTO_TUNE_BASE_BYTES, BudgetPool, BudgetSnapshot, INITIAL_PEER_CONN_WINDOW,
     INITIAL_PEER_STREAM_WINDOW, SEND_CONN_FLOOR,
 };
 use crate::endpoint::{BatchPool, EndpointConfig, PktBatch, recv_datagram_into_slab};
-use crate::protocol::{Frame, Packet};
+use crate::protocol::Frame;
 use crate::stream::{
     ConnFlowShared, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd, stream_send_limit,
 };
@@ -214,7 +214,7 @@ struct ConnectionActor {
     metrics: Arc<ConnectionMetrics>,
     last_activity: Instant,
     pmtu: PmtuState,
-    retx_queue: VecDeque<Packet>,
+    retx_queue: VecDeque<QueuedRetx>,
     ready_send_streams: VecDeque<u64>,
     pending_max_stream_data: BTreeSet<u64>,
     pending_stop_sending: BTreeSet<u64>,
@@ -431,7 +431,7 @@ impl ConnectionActor {
             let has_srtt = self.reliability.srtt().is_some();
             // 1. Standard RFC 9002 RACK time-based loss detection for pn < largest_acked.
             if has_srtt {
-                let fast_retx = self.reliability.collect_fast_retransmissions(self.cid, now, true);
+                let fast_retx = self.reliability.collect_fast_retx_queued(now, true);
                 if !fast_retx.is_empty() {
                     self.retx_queue.extend(fast_retx);
                     self.drain_retx_queue(now, 32, false).await;
@@ -450,9 +450,7 @@ impl ConnectionActor {
             let pto_expired = pto_anchor.is_some_and(|t| now.saturating_duration_since(t) >= pto);
             if pto_expired {
                 let mode = if has_srtt { PtoMode::Adaptive } else { PtoMode::InitialProbe };
-                let probes = self
-                    .reliability
-                    .collect_expired_retransmissions_inner(self.cid, now, pto, mode);
+                let probes = self.reliability.collect_expired_retx_queued(now, pto, mode);
                 if !probes.is_empty() {
                     let count = probes.len().min(2);
                     self.retx_queue.extend(probes);
@@ -460,11 +458,10 @@ impl ConnectionActor {
                 }
             } else if has_srtt {
                 // 3. TLP single tail probe when idle at tail before PTO expires.
-                let tlp_probe = self.reliability.collect_tail_probe(self.cid, now, ack_delay);
-                if !tlp_probe.is_empty() {
-                    let count = tlp_probe.len().min(1);
-                    self.retx_queue.extend(tlp_probe);
-                    self.drain_retx_queue(now, count, true).await;
+                if let Some(tlp_probe) = self.reliability.collect_tail_probe_queued(now, ack_delay)
+                {
+                    self.retx_queue.push_back(tlp_probe);
+                    self.drain_retx_queue(now, 1, true).await;
                 }
             }
             self.sync_reliability_metrics();
@@ -797,6 +794,9 @@ impl ConnectionActor {
     fn sync_reliability_metrics(&self) {
         self.sync_inflight_bytes();
         self.metrics.cwnd_bytes.store(self.reliability.cwnd_bytes(), Ordering::Relaxed);
+        self.metrics
+            .spurious_retx
+            .store(self.reliability.spurious_retransmissions(), Ordering::Relaxed);
         if let Some(srtt) = self.reliability.srtt() {
             self.metrics.srtt_us.store(srtt.as_micros() as u64, Ordering::Relaxed);
         }

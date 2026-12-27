@@ -516,17 +516,14 @@ impl ConnectionActor {
             if !bypass_pacer && !self.pacer.ready(now, pacing) {
                 break;
             }
-            let Some(mut pkt) = self.retx_queue.pop_front() else {
+            let Some(item) = self.retx_queue.pop_front() else {
                 break;
             };
-            // Skip packets already retired (e.g. acknowledged via alias/sibling while queued).
-            if !self.reliability.inflight_packets.contains_key(&pkt.header.pn) {
-                self.reliability.recycle_frame_vec(pkt.frames);
+            // Allocate a single monotonic PN right at wire transmission time; skips packets
+            // already retired via alias/sibling while queued without consuming any PN.
+            let Some(pkt) = self.reliability.commit_retx_send(self.cid, item, now) else {
                 continue;
-            }
-            // Assign a fresh PN right at wire transmission time so packets that waited in
-            // `retx_queue` are not falsely declared lost by ACK-gap thresholds while queued.
-            pkt.header.pn = self.reliability.reassign_inflight_pn(pkt.header.pn, now);
+            };
             sent += 1;
             let single_fits = matches!(
                 pkt.frames.as_slice(),

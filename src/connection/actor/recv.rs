@@ -183,7 +183,7 @@ impl ConnectionActor {
 
     pub(super) async fn finish_batch_acks(&mut self, now: Instant) {
         self.release_acked_send_budget();
-        let pkts = self.reliability.collect_fast_retransmissions(self.cid, now, true);
+        let pkts = self.reliability.collect_fast_retx_queued(now, true);
         if !pkts.is_empty() {
             self.retx_queue.extend(pkts);
             self.drain_retx_queue(now, 64, false).await;

@@ -5,41 +5,44 @@ use rustc_hash::FxHashMap;
 
 use super::{ConnectionActor, StreamState};
 use crate::budget::{
-    AUTO_TUNE_BASE_BYTES, RECV_CONN_FLOOR, RECV_STREAM_FLOOR, SEND_CONN_FLOOR, conn_pool_share,
-    idle_coalesce_delay,
+    AUTO_TUNE_BASE_BYTES, ActivityTier, LIGHT_CONN_RESERVE_BYTES, RECV_CONN_FLOOR,
+    RECV_STREAM_FLOOR, SEND_CONN_FLOOR, conn_pool_share, idle_coalesce_delay,
 };
 use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN};
 use crate::stream::{StreamWriteCmd, stream_send_limit};
 
 pub(super) const FLOW_PROBE_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-fn sync_activity_side(
-    active: &mut bool,
+fn sync_tier_side(
+    tier: &mut ActivityTier,
     idle_at: &mut Option<Instant>,
-    now_active: bool,
+    desired: ActivityTier,
     now: Instant,
     coalesce: Duration,
-) -> i8 {
-    if now_active {
+) -> (ActivityTier, ActivityTier) {
+    let prev = *tier;
+    if desired.is_active() {
         *idle_at = None;
-        if !*active {
-            *active = true;
-            return 1;
-        }
-        0
-    } else if *active {
+        let next = if prev == ActivityTier::Heavy || desired == ActivityTier::Heavy {
+            ActivityTier::Heavy
+        } else {
+            ActivityTier::Light
+        };
+        *tier = next;
+        (prev, next)
+    } else if prev.is_active() {
         match *idle_at {
             None => *idle_at = Some(now + coalesce),
             Some(at) if now >= at => {
                 *idle_at = None;
-                *active = false;
-                return -1;
+                *tier = ActivityTier::Idle;
+                return (prev, ActivityTier::Idle);
             },
             Some(_) => {},
         }
-        0
+        (prev, prev)
     } else {
-        0
+        (prev, prev)
     }
 }
 
@@ -49,8 +52,13 @@ pub(super) fn initial_recv_window(
 ) -> usize {
     let cap = max_conn_recv_bytes.unwrap_or(usize::MAX);
     let share = conn_pool_share(
-        true,
-        (snap.recv_pool, snap.recv_active_conns.saturating_add(1), snap.single_conn_ratio),
+        ActivityTier::Light,
+        (
+            snap.recv_pool,
+            snap.recv_light_conns.saturating_add(1),
+            snap.recv_heavy_conns,
+            snap.single_conn_ratio,
+        ),
         RECV_CONN_FLOOR,
         max_conn_recv_bytes,
     );
@@ -534,8 +542,8 @@ impl ConnectionActor {
     fn send_pool_share(&self) -> usize {
         let s = self.budget_pool.snapshot();
         conn_pool_share(
-            self.send_active,
-            (s.send_pool, s.send_active_conns, s.single_conn_ratio),
+            self.send_tier,
+            (s.send_pool, s.send_light_conns, s.send_heavy_conns, s.single_conn_ratio),
             SEND_CONN_FLOOR,
             self.config.max_send_buffer_bytes,
         )
@@ -544,8 +552,8 @@ impl ConnectionActor {
     pub(super) fn recv_pool_share(&self) -> usize {
         let s = self.budget_pool.snapshot();
         conn_pool_share(
-            self.recv_active,
-            (s.recv_pool, s.recv_active_conns, s.single_conn_ratio),
+            self.recv_tier,
+            (s.recv_pool, s.recv_light_conns, s.recv_heavy_conns, s.single_conn_ratio),
             RECV_CONN_FLOOR,
             self.config.max_conn_recv_bytes,
         )
@@ -561,11 +569,12 @@ impl ConnectionActor {
     }
 
     pub(super) fn apply_budget_snapshot(&mut self) {
+        let send_active = self.send_tier.is_active();
         let send_share = self.send_pool_share();
-        if self.send_active {
+        if send_active {
             self.send_auto_tune.clamp_to_share(send_share);
         }
-        let send_limit = if self.send_active {
+        let send_limit = if send_active {
             send_share.min(self.send_auto_tune.target()).max(1)
         } else {
             send_share
@@ -573,16 +582,17 @@ impl ConnectionActor {
         self.conn_flow.conn_budget.set_limit(send_limit);
         let max_cwnd = match self.config.max_inflight_bytes {
             Some(cap) => cap,
-            None if self.send_active => send_limit,
+            None if send_active => send_limit,
             None => send_limit.max(AUTO_TUNE_BASE_BYTES),
         };
         self.reliability.set_max_cwnd_bytes(max_cwnd);
 
+        let recv_active = self.recv_tier.is_active();
         let recv_share = self.recv_pool_share();
-        if self.recv_active {
+        if recv_active {
             self.recv_auto_tune.clamp_to_share(recv_share);
         }
-        let recv_window = if self.recv_active {
+        let recv_window = if recv_active {
             recv_share.min(self.recv_auto_tune.target()).max(1)
         } else if self.conn_bytes_recvd == 0 {
             initial_recv_window(self.budget_pool.snapshot(), self.config.max_conn_recv_bytes)
@@ -600,25 +610,53 @@ impl ConnectionActor {
     pub(super) fn maybe_sync_budget_activity(&mut self) {
         let now = Instant::now();
         let conn_budget = &self.conn_flow.conn_budget;
-        let send_now = !conn_budget.is_closed() && conn_budget.used() > 0;
+        let send_used = conn_budget.used();
+        let send_now = !conn_budget.is_closed() && send_used > 0;
+        let heavy_thresh = LIGHT_CONN_RESERVE_BYTES * 3 / 4;
+        let desired_send = if !send_now {
+            ActivityTier::Idle
+        } else if send_used >= heavy_thresh
+            || !self.blocked_send_streams.is_empty()
+            || self.send_auto_tune.target() > AUTO_TUNE_BASE_BYTES
+        {
+            ActivityTier::Heavy
+        } else {
+            ActivityTier::Light
+        };
+
         let recv_now = self.conn_unread_bytes > 0 || std::mem::take(&mut self.recv_activity_seen);
+        if recv_now && !self.recv_tier.is_active() {
+            self.recv_active_base_bytes = self.conn_bytes_recvd;
+        }
+        let desired_recv = if !recv_now {
+            ActivityTier::Idle
+        } else if self.conn_unread_bytes >= heavy_thresh
+            || self.recv_auto_tune.target() > AUTO_TUNE_BASE_BYTES
+            || self.conn_bytes_recvd.saturating_sub(self.recv_active_base_bytes)
+                >= LIGHT_CONN_RESERVE_BYTES as u64
+        {
+            ActivityTier::Heavy
+        } else {
+            ActivityTier::Light
+        };
+
         let coalesce = idle_coalesce_delay(self.reliability.srtt());
-        let send_delta = sync_activity_side(
-            &mut self.send_active,
+        let send_tr = sync_tier_side(
+            &mut self.send_tier,
             &mut self.send_idle_at,
-            send_now,
+            desired_send,
             now,
             coalesce,
         );
-        let recv_delta = sync_activity_side(
-            &mut self.recv_active,
+        let recv_tr = sync_tier_side(
+            &mut self.recv_tier,
             &mut self.recv_idle_at,
-            recv_now,
+            desired_recv,
             now,
             coalesce,
         );
-        if send_delta != 0 || recv_delta != 0 {
-            self.budget_pool.set_active(send_delta, recv_delta);
+        if send_tr.0 != send_tr.1 || recv_tr.0 != recv_tr.1 {
+            self.budget_pool.set_tiers(send_tr, recv_tr);
             self.apply_budget_snapshot();
         }
     }

@@ -18,6 +18,7 @@ struct ServerArgs {
     bind: String,
     conns: usize,
     timeout: Duration,
+    global_buffer_mb: Option<usize>,
 }
 
 struct ClientArgs {
@@ -28,6 +29,7 @@ struct ClientArgs {
     seed: u64,
     conns: usize,
     timeout: Duration,
+    global_buffer_mb: Option<usize>,
 }
 
 struct PeakSampler {
@@ -147,7 +149,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn default_bench_config() -> EndpointConfig {
+fn default_bench_config(global_buffer_mb: Option<usize>) -> EndpointConfig {
     let fec_mode = match std::env::var("SPATE_FEC_MODE").ok().as_deref() {
         Some("adaptive") => FecMode::adaptive_default(),
         Some("adaptive-k4") => FecMode::Adaptive { loss_threshold_pct: 10, group_size: 4 },
@@ -156,7 +158,11 @@ fn default_bench_config() -> EndpointConfig {
         Some("tail") => FecMode::TailOnly { loss_threshold_pct: 10 },
         _ => FecMode::Off,
     };
-    EndpointConfig { log_migrations: false, fec_mode, ..EndpointConfig::default() }
+    let mut cfg = EndpointConfig { log_migrations: false, fec_mode, ..EndpointConfig::default() };
+    if let Some(mb) = global_buffer_mb {
+        cfg.global_buffer_bytes = mb.max(1).saturating_mul(1024 * 1024);
+    }
+    cfg
 }
 
 fn print_server_json(app_bytes: u64, digest: &[u8], stats: &ConnectionStats, peaks: &PeakSnapshot) {
@@ -271,7 +277,9 @@ async fn handle_server_conn(
 }
 
 async fn run_server(args: ServerArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let server = Endpoint::bind_with_config(args.bind.as_str(), default_bench_config()).await?;
+    let server =
+        Endpoint::bind_with_config(args.bind.as_str(), default_bench_config(args.global_buffer_mb))
+            .await?;
     let local = server.local_addr()?;
     println!("READY {local}");
     std::io::stdout().flush()?;
@@ -361,7 +369,7 @@ async fn send_payload(
     hasher: &mut Sha256,
 ) -> std::io::Result<u64> {
     let mut state = args.seed.max(1);
-    let mut buf = vec![0u8; args.chunk_bytes.max(1024)];
+    let mut buf = vec![0u8; args.chunk_bytes.max(1)];
     let mut sent: u64 = 0;
 
     if let Some(dur) = args.duration {
@@ -391,7 +399,9 @@ async fn send_payload(
 
 async fn run_client(args: ClientArgs) -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = if args.connect.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    let client = Arc::new(Endpoint::bind_with_config(bind_addr, default_bench_config()).await?);
+    let client = Arc::new(
+        Endpoint::bind_with_config(bind_addr, default_bench_config(args.global_buffer_mb)).await?,
+    );
 
     let res = tokio::time::timeout(args.timeout, async {
         if args.conns <= 1 {
@@ -441,8 +451,16 @@ async fn run_client(args: ClientArgs) -> Result<(), Box<dyn std::error::Error>> 
                 let mut stream = conn.open_stream(1).await?;
                 let sampler = PeakSampler::start(conn.clone());
                 let mut hasher = Sha256::new();
-                let sub_args =
-                    ClientArgs { connect, bytes, duration, chunk_bytes, seed, conns: 1, timeout };
+                let sub_args = ClientArgs {
+                    connect,
+                    bytes,
+                    duration,
+                    chunk_bytes,
+                    seed,
+                    conns: 1,
+                    timeout,
+                    global_buffer_mb: None,
+                };
                 let sent_bytes = send_payload(&mut stream, &sub_args, &mut hasher).await?;
                 stream.finish().await?;
                 conn.flush().await?;
@@ -507,6 +525,7 @@ fn parse_server_args(args: &[String]) -> Result<ServerArgs, String> {
     let mut bind = String::from("0.0.0.0:9000");
     let mut conns = 1usize;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
+    let mut global_buffer_mb = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -522,10 +541,20 @@ fn parse_server_args(args: &[String]) -> Result<ServerArgs, String> {
                 timeout_secs = args[i + 1].parse().map_err(|_| "invalid --timeout-secs")?;
                 i += 2;
             },
+            "--global-buffer-mb" if i + 1 < args.len() => {
+                global_buffer_mb =
+                    Some(args[i + 1].parse().map_err(|_| "invalid --global-buffer-mb")?);
+                i += 2;
+            },
             other => return Err(format!("unknown server arg: {other}")),
         }
     }
-    Ok(ServerArgs { bind, conns: conns.max(1), timeout: Duration::from_secs(timeout_secs) })
+    Ok(ServerArgs {
+        bind,
+        conns: conns.max(1),
+        timeout: Duration::from_secs(timeout_secs),
+        global_buffer_mb,
+    })
 }
 
 fn parse_client_args(args: &[String]) -> Result<ClientArgs, String> {
@@ -536,6 +565,7 @@ fn parse_client_args(args: &[String]) -> Result<ClientArgs, String> {
     let mut seed = DEFAULT_SEED;
     let mut conns = 1usize;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
+    let mut global_buffer_mb = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -571,6 +601,11 @@ fn parse_client_args(args: &[String]) -> Result<ClientArgs, String> {
                 timeout_secs = args[i + 1].parse().map_err(|_| "invalid --timeout-secs")?;
                 i += 2;
             },
+            "--global-buffer-mb" if i + 1 < args.len() => {
+                global_buffer_mb =
+                    Some(args[i + 1].parse().map_err(|_| "invalid --global-buffer-mb")?);
+                i += 2;
+            },
             other => return Err(format!("unknown client arg: {other}")),
         }
     }
@@ -583,6 +618,7 @@ fn parse_client_args(args: &[String]) -> Result<ClientArgs, String> {
         seed,
         conns: conns.max(1),
         timeout: Duration::from_secs(timeout_secs),
+        global_buffer_mb,
     })
 }
 

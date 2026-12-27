@@ -22,7 +22,7 @@ use super::pacer::{BytePacer, PacingParams};
 use super::pmtu::PmtuState;
 use super::reliability::{PtoMode, QueuedRetx, ReliabilityState};
 use crate::budget::{
-    AUTO_TUNE_BASE_BYTES, BudgetPool, BudgetSnapshot, INITIAL_PEER_CONN_WINDOW,
+    AUTO_TUNE_BASE_BYTES, ActivityTier, BudgetPool, BudgetSnapshot, INITIAL_PEER_CONN_WINDOW,
     INITIAL_PEER_STREAM_WINDOW, SEND_CONN_FLOOR,
 };
 use crate::endpoint::{BatchPool, EndpointConfig, PktBatch, recv_datagram_into_slab};
@@ -234,9 +234,10 @@ struct ConnectionActor {
     conn_flow: Arc<ConnFlowShared>,
     orphan_budgets: FxHashMap<u64, SendBudget>,
     send_buffered_bytes: usize,
-    send_active: bool,
-    recv_active: bool,
+    send_tier: ActivityTier,
+    recv_tier: ActivityTier,
     recv_activity_seen: bool,
+    recv_active_base_bytes: u64,
     send_idle_at: Option<Instant>,
     recv_idle_at: Option<Instant>,
     send_auto_tune: AutoTuneWindow,
@@ -258,10 +259,8 @@ struct ConnectionActor {
 impl Drop for ConnectionActor {
     fn drop(&mut self) {
         self.terminate_actor(CloseInfo::ActorStopped);
-        self.budget_pool.set_active(
-            if self.send_active { -1 } else { 0 },
-            if self.recv_active { -1 } else { 0 },
-        );
+        self.budget_pool
+            .set_tiers((self.send_tier, ActivityTier::Idle), (self.recv_tier, ActivityTier::Idle));
     }
 }
 
@@ -353,9 +352,10 @@ impl ConnectionActor {
             conn_flow: ConnFlowShared::new(initial_send_limit),
             orphan_budgets: FxHashMap::default(),
             send_buffered_bytes: 0,
-            send_active: false,
-            recv_active: false,
+            send_tier: ActivityTier::Idle,
+            recv_tier: ActivityTier::Idle,
             recv_activity_seen: false,
+            recv_active_base_bytes: 0,
             send_idle_at: None,
             recv_idle_at: None,
             send_auto_tune: AutoTuneWindow::new(now),
@@ -482,7 +482,7 @@ impl ConnectionActor {
             any |= self.enqueue_write_cmd_inner(write_cmd);
         }
         if any {
-            if !self.send_active {
+            if self.send_tier != ActivityTier::Heavy {
                 self.maybe_sync_budget_activity();
             }
             self.update_stream_limits();

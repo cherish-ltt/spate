@@ -639,7 +639,7 @@ async fn actor_fast_reader_stays_recv_active_and_discarded_stream_does_not_infla
     h.actor.process_stream_credits();
     assert_eq!(h.actor.conn_unread_bytes, 0);
     h.actor.maybe_sync_budget_activity();
-    assert!(h.actor.recv_active, "fast reader must still activate recv_active");
+    assert!(h.actor.recv_tier.is_active(), "fast reader must still activate recv_tier");
 
     // Dropping a stream with a huge unread backlog must not inflate recv_auto_tune.
     h.actor.recv_conn_window = (AUTO_TUNE_BASE_BYTES * 2) as u64;

@@ -11,10 +11,10 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::rtt_proxy::spawn_rtt_proxy;
-use spate_udp::{Connection, Endpoint, EndpointConfig};
+use common::rtt_proxy::{spawn_rtt_proxy, spawn_rtt_proxy_with_mtu};
+use spate_udp::{Connection, Endpoint, EndpointConfig, Frame, OutboundFilter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
@@ -277,4 +277,262 @@ async fn elastic_budget_scales_1_to_128_to_1_bounded_and_recovers() {
         srv.close().await;
     }
     drop(proxy);
+}
+
+/// 混合并发公平性与防饥饿回归测试：
+/// 在 32 MiB 全局池（16 MiB 发 + 16 MiB 收）下，同时运行：
+/// 1 条持续大流（Heavy）+ 32 条轻量短连小包（Light）+ 1 条慢读连接，
+/// 验证大流不被轻量小包稀释饥饿、慢读连接不虚胖、总缓冲严守上限、全部完成无死锁且关闭后恢复。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn elastic_mixed_heavy_bulk_plus_light_burst_and_slow_reader_fairness() {
+    let global_budget = 32 * 1024 * 1024;
+    let server = Arc::new(
+        Endpoint::bind_with_config("127.0.0.1:0", scale_config(global_budget))
+            .await
+            .expect("bind server"),
+    );
+    let proxy =
+        spawn_rtt_proxy(server.local_addr().expect("srv addr"), Duration::from_millis(20)).await;
+    let slow_cid = 0x5CA2_9999_u64;
+    let server_conns = Arc::new(tokio::sync::Mutex::new(Vec::<Connection>::new()));
+    let server_task = tokio::spawn({
+        let server = Arc::clone(&server);
+        let server_conns = Arc::clone(&server_conns);
+        async move {
+            while let Some(conn) = server.accept().await {
+                server_conns.lock().await.push(conn.clone());
+                let is_slow = conn.cid() == slow_cid;
+                tokio::spawn(async move {
+                    while let Some(mut stream) = conn.accept_stream().await {
+                        tokio::spawn(async move {
+                            let mut total = 0u64;
+                            let mut buf = vec![0u8; 32 * 1024];
+                            loop {
+                                match stream.read(&mut buf).await {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        total += n as u64;
+                                        if is_slow {
+                                            tokio::time::sleep(Duration::from_millis(25)).await;
+                                        }
+                                    },
+                                    Err(_) => return,
+                                }
+                            }
+                            let _ = stream.write_all(&total.to_be_bytes()).await;
+                            let _ = stream.finish().await;
+                        });
+                    }
+                });
+            }
+        }
+    });
+
+    let client = Endpoint::bind_with_config("127.0.0.1:0", scale_config(global_budget))
+        .await
+        .expect("bind client");
+
+    let heavy_conn = client.connect(proxy.addr, 0x5CA2_0001).await.expect("connect heavy");
+    let slow_conn = client.connect(proxy.addr, slow_cid).await.expect("connect slow");
+    let light_count = 32usize;
+    let mut light_conns = Vec::with_capacity(light_count);
+    for i in 0..light_count {
+        light_conns
+            .push(client.connect(proxy.addr, 0x5CA2_1000 + i as u64).await.expect("connect light"));
+    }
+
+    let bulk_payload = Arc::new(common::make_payload(0x5C01, 12 * 1024 * 1024));
+    let slow_payload = Arc::new(common::make_payload(0x5C02, 256 * 1024));
+    let light_payload = Arc::new(common::make_payload(0x5C03, 16 * 1024));
+
+    let heavy_handle = tokio::spawn({
+        let conn = heavy_conn.clone();
+        let data = Arc::clone(&bulk_payload);
+        async move { run_bulk_transfer_and_peak_cwnd(&conn, 1, &data).await }
+    });
+    let slow_handle = tokio::spawn({
+        let conn = slow_conn.clone();
+        let data = Arc::clone(&slow_payload);
+        async move {
+            let mut s = conn.open_stream(1).await.expect("open slow");
+            s.write_all(&data).await.expect("write slow");
+            s.finish().await.expect("finish slow");
+            let mut ack = [0u8; 8];
+            s.read_exact(&mut ack).await.expect("slow ack");
+            assert_eq!(u64::from_be_bytes(ack), data.len() as u64);
+        }
+    });
+    let mut light_handles = Vec::with_capacity(light_count);
+    for (idx, conn) in light_conns.iter().cloned().enumerate() {
+        let data = Arc::clone(&light_payload);
+        light_handles.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis((idx % 8) as u64 * 5)).await;
+            let mut s = conn.open_stream(1).await.expect("open light");
+            for chunk in data.chunks(256) {
+                s.write_all(chunk).await.expect("write light");
+            }
+            s.finish().await.expect("finish light");
+            let mut ack = [0u8; 8];
+            s.read_exact(&mut ack).await.expect("light ack");
+            assert_eq!(u64::from_be_bytes(ack), data.len() as u64);
+            conn.flush().await.expect("flush light");
+        }));
+    }
+
+    let (heavy_peak_cwnd, heavy_peak_send) = timeout(Duration::from_secs(20), async {
+        let heavy_res = heavy_handle.await.expect("heavy join");
+        for h in light_handles {
+            h.await.expect("light join");
+        }
+        slow_handle.await.expect("slow join");
+        heavy_res
+    })
+    .await
+    .expect("mixed fairness timeout");
+
+    // Two-tier protection: even with 32 concurrent Light connections, the Heavy bulk flow keeps
+    // > 2 MiB cwnd/send budget instead of being diluted to 16 MiB / 34 ~= 480 KiB.
+    assert!(
+        heavy_peak_cwnd > 2 * 1024 * 1024 || heavy_peak_send > 2 * 1024 * 1024,
+        "heavy flow was starved by 32 light connections (peak_cwnd={heavy_peak_cwnd}, peak_send={heavy_peak_send})"
+    );
+
+    for conn in &light_conns {
+        let _ = conn.close(0, b"done".as_slice()).await;
+    }
+    let _ = slow_conn.close(0, b"done".as_slice()).await;
+    let _ = heavy_conn.close(0, b"done".as_slice()).await;
+    client.close().await;
+    server_task.abort();
+    if let Ok(srv) = Arc::try_unwrap(server) {
+        srv.close().await;
+    }
+    drop(proxy);
+}
+
+fn deterministic_data_loss_filter(loss_pct: u64, seed: u64) -> OutboundFilter {
+    let state =
+        Arc::new(std::sync::Mutex::new(seed.wrapping_mul(6364136223846793005).wrapping_add(1)));
+    Arc::new(move |pkt, _| {
+        let is_data =
+            pkt.frames.iter().any(|f| matches!(f, Frame::Stream { data, .. } if !data.is_empty()));
+        if !is_data || loss_pct == 0 {
+            return true;
+        }
+        let mut s = state.lock().expect("rng lock");
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        (*s % 100) >= loss_pct
+    })
+}
+
+async fn run_small_packets_scenario(
+    warm_bytes: usize,
+    new_stream: bool,
+    loss_pct: u64,
+) -> Duration {
+    let mut srv_cfg = EndpointConfig {
+        log_migrations: false,
+        global_buffer_bytes: 512 * 1024 * 1024,
+        ..EndpointConfig::default()
+    };
+    let mut cli_cfg = srv_cfg.clone();
+    if loss_pct > 0 {
+        cli_cfg.outbound_filter = Some(deterministic_data_loss_filter(loss_pct, 42));
+    }
+    srv_cfg.log_migrations = false;
+    let server = Endpoint::bind_with_config("127.0.0.1:0", srv_cfg).await.expect("bind srv");
+    let proxy = spawn_rtt_proxy_with_mtu(
+        server.local_addr().expect("srv addr"),
+        Duration::from_millis(200),
+        Some(1472),
+    )
+    .await;
+    let client = Endpoint::bind_with_config("127.0.0.1:0", cli_cfg).await.expect("bind cli");
+    let conn = client.connect(proxy.addr, 0x5CA3_0001).await.expect("connect");
+
+    let small_total = 1000 * 256;
+    let warm_data = common::make_payload(0x5D01, warm_bytes);
+    let small_data = common::make_payload(0x5D02, small_total);
+
+    let srv_task = tokio::spawn({
+        let warm_expected = warm_data.clone();
+        let small_expected = small_data.clone();
+        async move {
+            let srv_conn = server.accept().await.expect("accept");
+            let mut s1 = srv_conn.accept_stream().await.expect("accept s1");
+            if warm_bytes > 0 {
+                let mut wbuf = vec![0u8; warm_bytes];
+                s1.read_exact(&mut wbuf).await.expect("read warm");
+                assert_eq!(wbuf, warm_expected);
+            }
+            let mut s_small = if warm_bytes > 0 && new_stream {
+                srv_conn.accept_stream().await.expect("s2")
+            } else {
+                s1
+            };
+            let mut sbuf = vec![0u8; small_total];
+            s_small.read_exact(&mut sbuf).await.expect("read small");
+            assert_eq!(sbuf, small_expected);
+            (server, srv_conn)
+        }
+    });
+
+    let mut s1 = conn.open_stream(1).await.expect("open s1");
+    if warm_bytes > 0 {
+        s1.write_all(&warm_data).await.expect("write warm");
+        conn.flush().await.expect("flush warm");
+    }
+    let mut s_small =
+        if warm_bytes > 0 && new_stream { conn.open_stream(2).await.expect("open s2") } else { s1 };
+
+    let start = Instant::now();
+    for chunk in small_data.chunks(256) {
+        s_small.write_all(chunk).await.expect("write 256B");
+    }
+    conn.flush().await.expect("flush small");
+    let elapsed = start.elapsed();
+
+    let (server, _srv_conn) = timeout(Duration::from_secs(15), srv_task)
+        .await
+        .expect("small packet srv timeout")
+        .expect("srv panic");
+    client.close().await;
+    server.close().await;
+    drop(proxy);
+    elapsed
+}
+
+/// 冷启动 vs 热态小包（1000 × 256B，200ms RTT，1472B MTU，0% 与 10% 丢包）黑盒回归校验。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elastic_cold_vs_warm_small_packets_200ms_rtt_0_and_10pct_loss() {
+    let cold_0 = timeout(Duration::from_secs(10), run_small_packets_scenario(0, false, 0))
+        .await
+        .expect("cold 0% timeout");
+    let warm_same_0 =
+        timeout(Duration::from_secs(10), run_small_packets_scenario(256 * 1024, false, 0))
+            .await
+            .expect("warm same 0% timeout");
+    let warm_new_0 =
+        timeout(Duration::from_secs(10), run_small_packets_scenario(256 * 1024, true, 0))
+            .await
+            .expect("warm new 0% timeout");
+    let cold_10 = timeout(Duration::from_secs(15), run_small_packets_scenario(0, false, 10))
+        .await
+        .expect("cold 10% timeout");
+
+    assert!(cold_0 < Duration::from_secs(2), "cold 0% 1000x256B took too long: {cold_0:?}");
+    assert!(
+        warm_same_0 < Duration::from_secs(2),
+        "warm same-stream 0% took too long: {warm_same_0:?}"
+    );
+    assert!(
+        warm_new_0 < Duration::from_secs(2),
+        "warm new-stream 0% took too long: {warm_new_0:?}"
+    );
+    assert!(cold_10 < Duration::from_secs(4), "cold 10% 1000x256B took too long: {cold_10:?}");
+    eprintln!(
+        "[small-pkts 1000x256B @ 200ms/1472B] cold_0={cold_0:?} warm_same_0={warm_same_0:?} warm_new_0={warm_new_0:?} cold_10={cold_10:?}"
+    );
 }

@@ -29,8 +29,8 @@
 - **Stream 多路复用与全双工读写**：单连接内并发多条独立 `Stream`（实现 `tokio::io::AsyncRead` / `AsyncWrite`），乱序只影响本流的 `BTreeMap<u64, Bytes>` 重组缓冲。`let (recv, send) = stream.into_split();` 可将同一条流的读写交给不同任务，无需额外的互斥锁；[关闭语义](docs/architecture.md)按方向独立。
 - **Connected UDP 快速路径与按 CID 聚批路由**：客户端单对端首次 `connect()` 后自动关联对应监听地址族的 `UdpSocket::connect()`，通过 `try_send` / `recv_buf` 跳过逐包内核路由查找；服务端保持无连接收发并由 `DemuxRouter` 按 `CID` 聚批路由（单连接满 64 包提前投递、轮末统一刷新），降低多连接交错到包时的唤醒与锁竞争。
 - **IPv4 / IPv6 双栈统一监听**：单个 `Endpoint` 可同时监听一个 IPv4 与一个 IPv6 地址（如 `Endpoint::bind(["127.0.0.1:0", "[::1]:0"])`），共用连接表、`accept` 队列与限额；IPv6 监听强制 `IPV6_V6ONLY=1`，回包走收到报文的 ingress socket，支持跨地址族迁移。详见 [docs/production-guide.md](docs/production-guide.md)。
-- **DF 位隔离 + 独立 `Frame::PmtuProbe` DPLPMTUD**：UDP Socket 自动设置 DF 位（Linux/Android `IP_PMTUDISC_DO` / `IPV6_MTU_DISCOVER`，macOS/BSD `IP_DONTFRAG` / `IPV6_DONTFRAG`）防止路径分片雪崩；默认 `1337B` 安全起步，通过独立非业务 `Frame::PmtuProbe` 探测帧试探路径 MTU（支持时自动升至 `4096 / 9181B`，遇 `EMSGSIZE` 立刻停止，探测丢包不计入丢包率与拥塞降窗），连接迁移时重置。
-- **BBRv2 拥塞控制、统一 `BytePacer` 与可选有界 XOR FEC**：采用 BBRv2 带宽-延迟积拥塞控制（抗随机丢包不萎缩，队列抬升即时排空防 Bufferbloat）与统一 `BytePacer` 速率管线（驱动全路径新包与重传包及批量发送）；单连接在途字节上限 `max_inflight_bytes` 默认 `None`（随动态发送缓冲弹性突破，亦可显式设硬封顶）。内置内存严格有界的系统码 XOR FEC（`EndpointConfig::fec_mode`），默认 `FecMode::Off`（零冗余开销），支持按需开启 `Adaptive` / `TailOnly` 以改善高丢包短流尾延迟。
+- **DF 位隔离 + 独立 `Frame::PmtuProbe` DPLPMTUD**：UDP Socket 自动设置 DF 位（Linux/Android `IP_PMTUDISC_DO` / `IPV6_MTU_DISCOVER`，macOS/BSD `IP_DONTFRAG` / `IPV6_DONTFRAG`）防止路径分片雪崩；默认 `1337B` 安全起步，通过独立非业务 `Frame::PmtuProbe` 探测帧试探路径 MTU（公网 1500B 自动阶梯升至 `1437B` / 隧道兜底 `1417B`，巨帧路径支持 `4096 / 9181B`，遇 `EMSGSIZE` 上界收敛且零回退，探测丢包不计入丢包率与拥塞降窗），连接迁移时重置。
+- **BBRv2 拥塞控制、统一 `BytePacer` 与可选有界 XOR FEC**：采用 BBRv2 带宽-延迟积拥塞控制（抗随机丢包不萎缩，队列抬升即时排空防 Bufferbloat，并针对公网 `< 1×BDP` 浅队列瓶颈抑制尾丢风暴）与统一 `BytePacer` 速率管线（驱动全路径新包与重传包及批量发送）；单连接在途字节上限 `max_inflight_bytes` 默认 `None`（随动态发送缓冲弹性突破，亦可显式设硬封顶）。内置内存严格有界的系统码 XOR FEC（`EndpointConfig::fec_mode`），默认 `FecMode::Off`（零冗余开销），支持按需开启 `Adaptive` / `TailOnly` 以改善高丢包短流尾延迟。
 - **CID 无状态连接迁移**：基于 64 位 Connection ID（`CID`）路由，客户端切换端口或网络后服务端自动更新对端地址与 ingress socket，传输无缝继续。
 - **空闲保活与关闭通知**：`keep_alive_interval` 默认关闭，单端开启即可复用可靠 `MaxData` 探测对端。多个任务可用 `conn.closed().await` 等待关闭，或用 `conn.close_reason()` 查询首次关闭原因。见[配置与诊断示例](docs/production-guide.md#空闲保活与关闭诊断)。
 - **全局动态弹性流控与内存有界**：`global_buffer_bytes`（默认 `256 MiB`）按 `send_budget_ratio`（默认 `50%`）拆分为发送池与接收池，多连接按活跃连接数满额均分，单连接最高占单向池 `single_conn_budget_ratio`（默认 `60%`，保留 `40%` 突发热备）；每连接 `max_send_buffer_bytes` / `max_conn_recv_bytes` / `max_inflight_bytes` 默认均为 `None`（收发双向从 `2 MiB` 起步按真实吞吐快扩慢缩，单连接/单流在低并发下可自动突破至池子 `60%` 上限，慢连接自动压在 `2 MiB` 且连续低利用温和折半回落，保底 `64 KiB`；需要强控单连接上限时可显式传 `Some(...)`）。发送侧支持非连续 SACK 区间即时去重释放预算，彻底解除高 RTT 随机丢包下的发送侧队头阻塞。连接内每流按活跃流数均分连接预算与接收窗口（发送流保底 `16 KiB`，接收流保底 `64 KiB`，单条活跃流独享连接 `100%`）。失活宽限期随链路 RTT 自适应（`max(10ms, 2×srtt)`，上限 `1.5s`）；配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测，超窗帧严格丢弃且不回 ACK，由发送端可靠重传恢复。配合 `max_accept_backlog`（默认 `1024`）、`max_connections = 1024` 与 `max_concurrent_streams`（默认 `256`），避免慢消费者或无人 `accept` 时内存无界增长。要求对端支持上述流控帧。
@@ -107,6 +107,11 @@ async fn main() -> std::io::Result<()> {
 | 500 Mbps 单 Endpoint 1 / 4 / 8 并发连接聚合 | — | **49.87 / 51.31 / 51.22 MiB/s** | 逼近 500 Mbps 线速 | `1.01%–1.03%` |
 
 完整 12 档明细、演进轨迹与自适应 XOR FEC A/B 实测结论见 [docs/benchmarks.md](docs/benchmarks.md#211-stage-17-广域网-tc-netem-弱网优化演进与双标尺对比)。
+
+> **最新主干未发布发包效率与浅队列优化（`69b6a29`，较 `v0.4.2026122706` 同配置复测）**：
+> - **发包效率逼近物理极限**：100 Mbps 12 档每 MiB 双向总包再降 **`-16.5%`～`-19.8%`**（服务端反向 ACK 降 **`-72.5%`～`-78.6%`**），全场景 1500B MTU 稳升 `1437B` 零分片，双向字节放大降至 **`1.147x`**（`Retx/Loss = 0.98x–1.03x`），Goodput 持平（`-0.50%`）；500 Mbps 5% 丢包双向总包降 **`-20.3%`**（`49.83 MiB/s`）。
+> - **抖动 / 乱序假重传清零级压制**：0% 丢包 `±2ms`～`±10ms jitter` 与 `1%`～`15% reorder` 假重传率由 `20.7%–61.3%` 降至 **`0.00%–0.71%`**，Goodput 提升 **`+28%`～`+931%`**（`500M ±5ms jitter` 由 `28.06` 升至 **`52.05 MiB/s`**）。
+> - **公网浅队列尾丢风暴治理**：`< 1×BDP` 浅队列（`100M lim=80–300` / `500M lim=400–2000`）重传率由 `39.6%–66.4%` 压降至 **`8.6%–17.5%`**（总包降 `-39%`～`-68%`），Goodput 同步提升 `+2.0%`～`+15.1%`。完整对比数据见 [docs/benchmarks.md §2.12](docs/benchmarks.md#212-弱网发包效率与浅队列优化全量同配置对比2b22352--69b6a29stage-14)。
 
 ### 16 MiB 单流持续传输（`v0.4.2026122706` Criterion 基准）
 

@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -54,22 +54,32 @@ impl ConnFlowShared {
 /// Per-stream shared state allocated in a single `Arc` per stream.
 #[derive(Debug)]
 pub(crate) struct StreamShared {
+    stream_id: u64,
     pub(crate) budget: ByteBudget,
     pub(crate) read_credits: AtomicU64,
-    pub(crate) handle_dropped: AtomicU8,
+    pub(crate) recv_dropped: AtomicBool,
+    pub(crate) fin_pending: AtomicBool,
     pub(crate) stopped: AtomicBool,
     pub(crate) conn: Arc<ConnFlowShared>,
 }
 
 impl StreamShared {
-    pub(crate) fn new(stream_limit: usize, conn: Arc<ConnFlowShared>) -> Arc<Self> {
+    pub(crate) fn new(stream_id: u64, stream_limit: usize, conn: Arc<ConnFlowShared>) -> Arc<Self> {
         Arc::new(Self {
+            stream_id,
             budget: ByteBudget::new(stream_limit),
             read_credits: AtomicU64::new(0),
-            handle_dropped: AtomicU8::new(0),
+            recv_dropped: AtomicBool::new(false),
+            fin_pending: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             conn,
         })
+    }
+
+    fn notify_drop(&self) {
+        if !self.conn.dropped_dirty.swap(true, Ordering::AcqRel) {
+            self.conn.credit_notify.notify_one();
+        }
     }
 
     #[inline]
@@ -383,38 +393,158 @@ async fn wait_for_budget(shared: Arc<StreamShared>, need: usize) -> Result<(), (
 /// receive window (`max_conn_recv_bytes` dynamic per-stream share) does not bound the number of
 /// buffered message chunks.
 pub struct Stream {
-    stream_id: u64,
+    // 未拆分时先提交 FIN，再通知 Actor 停止接收。
+    send: SendStream,
+    recv: RecvStream,
+}
+
+/// [`Stream::into_split`] 返回的读半部。丢弃时释放未读数据，并请求对端停止发送，
+/// 不影响本端的 [`SendStream`]。
+pub struct RecvStream {
     rx: mpsc::UnboundedReceiver<Bytes>,
     read_buf: Bytes,
+    shared: Arc<StreamShared>,
+}
+
+/// [`Stream::into_split`] 返回的写半部。丢弃时自动补发 FIN，不影响 [`RecvStream`]。
+/// 需要处理关闭错误时请显式调用 [`finish`](Self::finish)。
+pub struct SendStream {
     write_tx: mpsc::Sender<StreamWriteCmd>,
     reserve_fut: Option<ReserveFut>,
     budget_fut: Option<BudgetFut>,
-    budgeted_len: usize,
     write_slab: BytesMut,
     write_block_size: usize,
     shutdown_sent: bool,
     shared: Arc<StreamShared>,
 }
 
-impl Drop for Stream {
-    fn drop(&mut self) {
-        let fin_in_chan = self.shutdown_sent
-            || self.write_tx.try_send(StreamWriteCmd::Finish { stream_id: self.stream_id }).is_ok();
-        let drop_code = if fin_in_chan { 1 } else { 2 };
-        self.shared.handle_dropped.store(drop_code, Ordering::Release);
-        self.shared.conn.dropped_dirty.store(true, Ordering::Release);
-        self.shared.conn.credit_notify.notify_one();
-        self.shared.close_stream_budget();
+impl std::fmt::Debug for Stream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stream").field("stream_id", &self.stream_id()).finish_non_exhaustive()
     }
 }
 
-impl std::fmt::Debug for Stream {
+impl std::fmt::Debug for RecvStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Stream").field("stream_id", &self.stream_id).finish_non_exhaustive()
+        f.debug_struct("RecvStream").field("stream_id", &self.stream_id()).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for SendStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendStream").field("stream_id", &self.stream_id()).finish_non_exhaustive()
     }
 }
 
 impl Stream {
+    pub(crate) fn new(
+        rx: mpsc::UnboundedReceiver<Bytes>,
+        write_tx: mpsc::Sender<StreamWriteCmd>,
+        shared: Arc<StreamShared>,
+    ) -> Self {
+        Self {
+            recv: RecvStream { rx, read_buf: Bytes::new(), shared: shared.clone() },
+            send: SendStream {
+                write_tx,
+                reserve_fut: None,
+                budget_fut: None,
+                write_slab: BytesMut::new(),
+                write_block_size: STREAM_WRITE_BLOCK,
+                shutdown_sent: false,
+                shared,
+            },
+        }
+    }
+
+    pub fn stream_id(&self) -> u64 {
+        self.send.stream_id()
+    }
+
+    pub async fn finish(&mut self) -> io::Result<()> {
+        self.send.finish().await
+    }
+
+    /// 按读、写顺序移出两个可独立交给不同任务的半部，不分配内存或引入读写锁。
+    /// 拆分保留未读数据和发送状态；丢弃任一半部只关闭该方向。
+    pub fn into_split(self) -> (RecvStream, SendStream) {
+        (self.recv, self.send)
+    }
+}
+
+impl AsyncRead for Stream {
+    #[inline]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Stream {
+    #[inline]
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.send).poll_write(cx, buf)
+    }
+
+    #[inline]
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send).poll_flush(cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send).poll_shutdown(cx)
+    }
+}
+
+impl RecvStream {
+    /// 返回原双向流的 ID。
+    pub fn stream_id(&self) -> u64 {
+        self.shared.stream_id
+    }
+}
+
+impl Drop for RecvStream {
+    fn drop(&mut self) {
+        self.shared.recv_dropped.store(true, Ordering::Release);
+        self.shared.notify_drop();
+    }
+}
+
+impl Drop for SendStream {
+    fn drop(&mut self) {
+        self.shared.close_stream_budget();
+        if self.shutdown_sent || self.shared.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        // 取消尚未完成的通道预约，避免占着最后一个可用槽位。
+        self.reserve_fut = None;
+        let fin = StreamWriteCmd::Finish { stream_id: self.stream_id() };
+        if let Err(TrySendError::Full(_)) = self.write_tx.try_send(fin) {
+            self.shared.fin_pending.store(true, Ordering::Release);
+            self.shared.notify_drop();
+        }
+    }
+}
+
+impl SendStream {
+    /// 返回原双向流的 ID。
+    pub fn stream_id(&self) -> u64 {
+        self.shared.stream_id
+    }
+
+    /// 等价于 [`AsyncWriteExt::shutdown`]。仅提交 FIN，不等待对端 ACK；
+    /// 如需等待确认，请调用 [`Connection::flush`](crate::Connection::flush)。
+    pub async fn finish(&mut self) -> io::Result<()> {
+        self.shutdown().await
+    }
+
     fn next_write_len(&self, buf_len: usize) -> usize {
         let limit = effective_stream_limit(&self.shared);
         if self.shared.budget.limit() != limit {
@@ -432,35 +562,6 @@ impl Stream {
             return 1;
         }
         buf_len.min(self.write_block_size).min(remaining).max(1)
-    }
-
-    pub(crate) fn new(
-        stream_id: u64,
-        rx: mpsc::UnboundedReceiver<Bytes>,
-        write_tx: mpsc::Sender<StreamWriteCmd>,
-        shared: Arc<StreamShared>,
-    ) -> Self {
-        Self {
-            stream_id,
-            rx,
-            read_buf: Bytes::new(),
-            write_tx,
-            reserve_fut: None,
-            budget_fut: None,
-            budgeted_len: 0,
-            write_slab: BytesMut::new(),
-            write_block_size: STREAM_WRITE_BLOCK,
-            shutdown_sent: false,
-            shared,
-        }
-    }
-
-    pub fn stream_id(&self) -> u64 {
-        self.stream_id
-    }
-
-    pub async fn finish(&mut self) -> io::Result<()> {
-        self.shutdown().await
     }
 
     fn poll_send_cmd(
@@ -493,7 +594,7 @@ impl Stream {
     }
 }
 
-impl AsyncRead for Stream {
+impl AsyncRead for RecvStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -530,7 +631,7 @@ impl AsyncRead for Stream {
     }
 }
 
-impl AsyncWrite for Stream {
+impl AsyncWrite for SendStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -545,45 +646,46 @@ impl AsyncWrite for Stream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        loop {
-            if self.budgeted_len == 0 {
-                let chunk_len = self.next_write_len(buf.len());
-                match try_acquire_budgets(&self.shared, chunk_len as u32) {
-                    Ok(()) => self.budgeted_len = chunk_len,
-                    Err(BudgetError::Closed) => {
+        let chunk_len = loop {
+            let len = self.next_write_len(buf.len());
+            match try_acquire_budgets(&self.shared, len as u32) {
+                Ok(()) => break len,
+                Err(BudgetError::Closed) => {
+                    return Poll::Ready(Err(broken_pipe("stream or connection closed")));
+                },
+                Err(BudgetError::Full) => {
+                    let this = self.as_mut().get_mut();
+                    let fut = this
+                        .budget_fut
+                        .get_or_insert_with(|| Box::pin(wait_for_budget(this.shared.clone(), len)));
+                    let res = std::task::ready!(fut.as_mut().poll(cx));
+                    self.budget_fut = None;
+                    if res.is_err() {
                         return Poll::Ready(Err(broken_pipe("stream or connection closed")));
-                    },
-                    Err(BudgetError::Full) => {
-                        let this = self.as_mut().get_mut();
-                        let shared = &this.shared;
-                        let fut = this.budget_fut.get_or_insert_with(|| {
-                            Box::pin(wait_for_budget(shared.clone(), chunk_len))
-                        });
-                        let res = std::task::ready!(fut.as_mut().poll(cx));
-                        self.budget_fut = None;
-                        if res.is_err() {
-                            return Poll::Ready(Err(broken_pipe("stream or connection closed")));
-                        }
-                        continue;
-                    },
-                }
-            }
-            let (chunk_len, stream_id) = (self.budgeted_len, self.stream_id);
-            let res = std::task::ready!(self.poll_send_cmd(cx, |slab| {
-                let data = if chunk_len <= SMALL_WRITE_MAX {
-                    if slab.capacity() < chunk_len {
-                        *slab = BytesMut::with_capacity(SMALL_WRITE_SLAB);
                     }
-                    slab.extend_from_slice(&buf[..chunk_len]);
-                    slab.split().freeze()
-                } else {
-                    Bytes::copy_from_slice(&buf[..chunk_len])
-                };
-                StreamWriteCmd::Data { stream_id, data }
-            }));
-            self.budgeted_len = 0;
-            return Poll::Ready(res.map(|()| chunk_len));
+                },
+            }
+        };
+        let stream_id = self.stream_id();
+        let result = self.poll_send_cmd(cx, |slab| {
+            let data = if chunk_len <= SMALL_WRITE_MAX {
+                if slab.capacity() < chunk_len {
+                    *slab = BytesMut::with_capacity(SMALL_WRITE_SLAB);
+                }
+                slab.extend_from_slice(&buf[..chunk_len]);
+                slab.split().freeze()
+            } else {
+                Bytes::copy_from_slice(&buf[..chunk_len])
+            };
+            StreamWriteCmd::Data { stream_id, data }
+        });
+        // Pending 后调用者可以取消写入、改用更短的缓冲区、结束或直接丢弃写半部。
+        // 只有已入队的字节交给 Actor 结算，不能跨 poll 持有未提交的预算。
+        if !matches!(result, Poll::Ready(Ok(()))) {
+            self.shared.release_stream(chunk_len);
+            self.shared.conn.conn_budget.release(chunk_len);
         }
+        result.map_ok(|()| chunk_len)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -603,7 +705,7 @@ impl AsyncWrite for Stream {
         if self.shutdown_sent {
             return Poll::Ready(Ok(()));
         }
-        let stream_id = self.stream_id;
+        let stream_id = self.stream_id();
         let res = self.poll_send_cmd(cx, |_| StreamWriteCmd::Finish { stream_id });
         if matches!(res, Poll::Ready(Ok(()))) {
             self.shutdown_sent = true;
@@ -617,9 +719,9 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
-    fn test_shared() -> Arc<StreamShared> {
+    fn test_shared(stream_id: u64) -> Arc<StreamShared> {
         let conn = ConnFlowShared::new(4 * 1024 * 1024);
-        StreamShared::new(4 * 1024 * 1024, conn)
+        StreamShared::new(stream_id, 4 * 1024 * 1024, conn)
     }
 
     impl Stream {
@@ -629,8 +731,8 @@ mod tests {
             write_tx: mpsc::Sender<StreamWriteCmd>,
             write_block_size: usize,
         ) -> Self {
-            let mut s = Self::new(stream_id, rx, write_tx, test_shared());
-            s.write_block_size = write_block_size.max(1);
+            let mut s = Self::new(rx, write_tx, test_shared(stream_id));
+            s.send.write_block_size = write_block_size.max(1);
             s
         }
     }
@@ -768,9 +870,12 @@ mod tests {
         let (_app_tx, app_rx) = mpsc::unbounded_channel();
         let (write_tx, write_rx) = mpsc::channel(1);
         drop(write_rx);
-        let mut stream = Stream::new(1, app_rx, write_tx, test_shared());
+        let shared = test_shared(1);
+        let mut stream = Stream::new(app_rx, write_tx, shared.clone());
 
         assert_eq!(stream.write(b"abc").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(shared.budget.used(), 0);
+        assert_eq!(shared.conn.conn_budget.used(), 0);
         assert_eq!(stream.flush().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(stream.finish().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
@@ -864,10 +969,10 @@ mod tests {
 
     #[tokio::test]
     async fn stream_read_credits_stopped_flag_and_drop_signal() {
-        let shared = test_shared();
+        let shared = test_shared(1);
         let (app_tx, app_rx) = mpsc::unbounded_channel();
         let (write_tx, _write_rx) = mpsc::channel(4);
-        let mut stream = Stream::new(1, app_rx, write_tx, shared.clone());
+        let mut stream = Stream::new(app_rx, write_tx, shared.clone());
         app_tx.send(Bytes::from_static(b"hello")).unwrap();
 
         let mut first = [0u8; 3];
@@ -890,7 +995,7 @@ mod tests {
         assert_eq!(shared.read_credits.load(Ordering::Relaxed), 5);
 
         drop(stream);
-        assert!(shared.handle_dropped.load(Ordering::Acquire) > 0);
+        assert!(shared.recv_dropped.load(Ordering::Acquire));
         assert!(shared.budget.is_closed());
         drop(app_tx);
     }

@@ -8,8 +8,8 @@ use bytes::{Bytes, BytesMut};
 use socket2::SockAddr;
 use tokio::net::UdpSocket;
 
-pub(crate) const UDP_TX_BATCH_MAX: usize = 32;
-pub(crate) const UDP_RX_BATCH_MAX: usize = 32;
+pub(crate) const UDP_TX_BATCH_MAX: usize = 64;
+pub(crate) const UDP_RX_BATCH_MAX: usize = 64;
 
 /// Reusable slab + batch scratch buffer for UDP receives so unread slices never pin oversized
 /// stride-padded slabs in memory (avoids up to 6.7x memory amplification on 1337B MTU).

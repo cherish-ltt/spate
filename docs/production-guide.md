@@ -6,7 +6,7 @@
 
 | 字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `max_chunk_size` | `1337` | 单帧流载荷的起始和探测失败重传分块大小（字节）。默认对齐 IPv4 MTU：`1337 + 35B(协议头) + 28B(IP/UDP) = 1400B`，配置上限 `9216 - 35 = 9181`。路径支持时由 DPLPMTUD 升至 `4096 → 9181`，实际值见 `pmtu_chunk_size` |
+| `max_chunk_size` | `1337` | 单帧流载荷的起始和探测失败重传分块大小（字节）。默认对齐 IPv4 MTU：`1337 + 35B(协议头) + 28B(IP/UDP) = 1400B`，配置上限 `9216 - 35 = 9181`。路径支持时由 DPLPMTUD 按阶梯升至 `1437B`（IPv6/隧道兜底 `1417B`）→ `4096B` → `9181B`，实际值见 `pmtu_chunk_size` |
 | `rto` | `70 ms` | 初始 RTO 与自适应 RTO 上限；未测出 RTT 前按该值指数退避，测得 RTT 后使用计入 `ack_delay` 的自适应 PTO 并配合约 `2×RTT` 的 Tail Loss Probe |
 | `ack_delay` | `5 ms` | 延迟 ACK 合并定时器，同时计入已测 RTT 后的 PTO 基数 |
 | `ack_batch_threshold` | `8` | 累计待确认包数达到阈值后立即发送 ACK |
@@ -88,7 +88,7 @@ match conn.closed().await {
 - **观察关闭**：`conn.close_reason()` 在关闭前返回 `None`，关闭后返回 `Some(CloseInfo)`。所有克隆及并发的 `closed().await` 等待者都得到同一首次原因，事后等待立即返回；取消等待不影响连接。`Local` / `Peer` 保存 `u16` 错误码和原始 `Bytes`，不要求 UTF-8。`EndpointClosed` 表示本端端点关闭或丢弃，`TransportError` 保留端点接收任务退出的 I/O 错误种类，`ActorStopped` 是连接任务意外停止的兜底。
 - **主动关闭**：需要确认数据已送达时，先 `conn.flush().await?`，再 `conn.close(error_code, reason).await?`。关闭帧本身不等 ACK；`Local` 不保证对端已经收到。`reason` 最多 `MAX_CLOSE_REASON_LEN`（`9195` 字节），超限返回 `InvalidInput`，发送失败返回 `io::Error`，两者均不会发布 `Local`。合法的重复关闭幂等，不覆盖首次原因。
 
-升级时，使用 `..EndpointConfig::default()` 构造配置无需改动；手写全字段字面量需补齐 `keep_alive_interval: None` 与 `fec_mode: FecMode::Off`，穷举解构需补新字段或 `..`。注意当前未发布主干已升级[线协议](protocol.md)（`Frame::Ack`、`Frame::PmtuProbe`、`Frame::FecParity`），详见 [docs/update/unreleased.md](update/unreleased.md)。
+升级时，使用 `..EndpointConfig::default()` 构造配置无需改动；手写全字段字面量需补齐 `keep_alive_interval: None` 与 `fec_mode: FecMode::Off`，穷举解构需补新字段或 `..`。注意 `v0.4.x` 已升级[线协议](protocol.md)（`Frame::Ack`、`Frame::PmtuProbe`、`Frame::FecParity`），不与 `v0.3.x` 互通，详见 [docs/update/v0.4.2026122706.md](update/v0.4.2026122706.md#1-升级与兼容性) 与 [docs/update/v0.4.2026122716.md](update/v0.4.2026122716.md#1-升级与兼容性)。
 
 ## 3. 实时遥测
 
@@ -106,6 +106,7 @@ match conn.closed().await {
 | `send_buffered_bytes` / `recv_buffered_bytes` | 发送预算中的应用字节（已接受但尚未确认，支持非连续 SACK 区间精确去重释放，重传不重复扣减）/ 已接收但应用尚未读取的字节 |
 | `pmtu_chunk_size` | 当前普通 `Stream` 帧的载荷上限（字节），不含包头、帧头。起始为 `max_chunk_size`，探测得到 ACK 才升档；本端迁移或检测到对端地址变化时恢复配置值 |
 | `fec_parity_sent` / `fec_recovered` | 累计发送的系统码 XOR FEC 校验包数 / 通过 FEC 重建恢复的丢包数（`fec_mode = FecMode::Off` 时恒为 `0`） |
+| `spurious_retransmissions` | 累计已确认的假重传包数（原包被判丢重传后又收到原始 `PN` 的迟到 ACK） |
 
 例如，刚打开流、只发出了可靠流控帧时，`send_buffered_bytes` 可以为 `0` 而 `inflight_bytes` 大于 `0`。单个保活 `MaxData` 在确认前也计入 `25` 个在途字节，不占应用发送预算。当 `conn.is_closed()` 为真时，再读取的 `active_streams` 和 `inflight_bytes` 均为 `0`；累计计数和关闭前最后一批 ACK 更新的 RTT 仍可查询。
 
@@ -121,14 +122,14 @@ match conn.closed().await {
 
 ### 下游迁移（Rust 源码不兼容）
 
-两个快照均标记 `#[non_exhaustive]`，当前未发布主干另新增了 `ConnectionStats::{fec_parity_sent, fec_recovered}` 与 `EndpointConfig::fec_mode` 并升级了线协议（见 [docs/update/unreleased.md](update/unreleased.md)）。直接读取字段的代码无需修改；外部 crate 不能再用结构体字面量构造快照（包括 `..Default::default()`）。实际数据用 `stats()` 获取，测试占位值用 `ConnectionStats::default()` 或 `EndpointStats::default()` 创建，解构时保留 `..`，例如 `let ConnectionStats { active_streams, .. } = conn.stats();`。
+两个快照均标记 `#[non_exhaustive]`，`v0.4.x` 新增了 `ConnectionStats::{fec_parity_sent, fec_recovered, spurious_retransmissions}` 与 `EndpointConfig::fec_mode` 并升级了线协议（见 [docs/update/v0.4.2026122706.md](update/v0.4.2026122706.md#1-升级与兼容性) 与 [docs/update/v0.4.2026122716.md](update/v0.4.2026122716.md#1-升级与兼容性)）。直接读取字段的代码无需修改；外部 crate 不能再用结构体字面量构造快照（包括 `..Default::default()`）。实际数据用 `stats()` 获取，测试占位值用 `ConnectionStats::default()` 或 `EndpointStats::default()` 创建，解构时保留 `..`，例如 `let ConnectionStats { active_streams, .. } = conn.stats();`。
 
 > **`Connection::flush()` 语义**：等待全部已入队流数据、FIN 以及当前在途的可靠控制帧（包括保活）被对端 ACK，不是仅把数据写入本机 UDP 套接字。连续发送多条消息时应先全部写入，再统一调用一次 `flush()`；逐条 `write + flush` 会退化为逐条等待 RTT。
 
 ## 4. 云服务器 MTU 与内核 UDP 调优建议
 
 - **MTU 选型**：
-  - **公网、跨地域专线、容器 Overlay（VXLAN/Flannel）或 PPPoE/VPN 链路**：实际路径 MTU 常在 `1400–1450` 字节，若单包超过路径 MTU 将触发 IP 分片（任意分片丢失即导致整包作废）。默认 `max_chunk_size = 1337` 可保证 IPv4 总包长 `<= 1400B`，免分片通用最稳妥（若走纯 IPv6 公网可收紧至 `1317`）；长流在路径支持时由 RFC 8899 DPLPMTUD 逐级试探 `4096 → 9181`。探测丢包后按 `max_chunk_size` 拆分重传，已生效的 `pmtu_chunk_size` 不升档；后续探测按已确认包数退避，达到尝试上限后停止。
+  - **公网、跨地域专线、容器 Overlay（VXLAN/Flannel）或 PPPoE/VPN 链路**：实际路径 MTU 常在 `1400–1500` 字节，若单包超过路径 MTU 将触发 IP 分片（任意分片丢失即导致整包作废）。默认 `max_chunk_size = 1337` 可保证 IPv4 总包长 `<= 1400B`，免分片通用最稳妥（若走纯 IPv6 公网可收紧至 `1317`）；长流在路径支持时由 RFC 8899 DPLPMTUD 逐级试探 `1437B`（IPv6/隧道兜底 `1417B`）→ `4096B` → `9181B`。探测丢包或遇 `EMSGSIZE` 时通过 `failed_ceiling` 收敛并保持在已确认档位且不回退，后续探测按已确认包数退避，达到尝试上限后停止。
   - **同 VPC 内网高速传输**：应区分网卡 MTU 与流载荷。`9181` 字节是协议允许的最大探测载荷，另有 `35` 字节协议头和 IP/UDP 头，不保证所有巨帧链路都能无分片承载。手动调大 `max_chunk_size` 前应确认全路径支持对应包长。
 - **UDP 缓冲区调优**：Spate 在绑定监听 socket 时会自动尝试申请 `2 MiB` 内核收发缓冲（系统上限不足时静默降级）并配合字节级 Pacing 平滑发包；若在生产高并发或超大 `max_inflight_bytes` 场景下仍观测到内核丢包，建议适当调大系统 UDP 接收缓冲区：
 

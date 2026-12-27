@@ -35,7 +35,7 @@
 - **空闲保活与关闭通知**：`keep_alive_interval` 默认关闭，单端开启即可复用可靠 `MaxData` 探测对端。多个任务可用 `conn.closed().await` 等待关闭，或用 `conn.close_reason()` 查询首次关闭原因。见[配置与诊断示例](docs/production-guide.md#空闲保活与关闭诊断)。
 - **全局动态弹性流控与内存有界**：`global_buffer_bytes`（默认 `256 MiB`）按 `send_budget_ratio`（默认 `50%`）拆分为发送池与接收池，多连接按活跃连接数满额均分，单连接最高占单向池 `single_conn_budget_ratio`（默认 `60%`，保留 `40%` 突发热备）；每连接 `max_send_buffer_bytes` / `max_conn_recv_bytes` / `max_inflight_bytes` 默认均为 `None`（收发双向从 `2 MiB` 起步按真实吞吐快扩慢缩，单连接/单流在低并发下可自动突破至池子 `60%` 上限，慢连接自动压在 `2 MiB` 且连续低利用温和折半回落，保底 `64 KiB`；需要强控单连接上限时可显式传 `Some(...)`）。发送侧支持非连续 SACK 区间即时去重释放预算，彻底解除高 RTT 随机丢包下的发送侧队头阻塞。连接内每流按活跃流数均分连接预算与接收窗口（发送流保底 `16 KiB`，接收流保底 `64 KiB`，单条活跃流独享连接 `100%`）。失活宽限期随链路 RTT 自适应（`max(10ms, 2×srtt)`，上限 `1.5s`）；配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测，超窗帧严格丢弃且不回 ACK，由发送端可靠重传恢复。配合 `max_accept_backlog`（默认 `1024`）、`max_connections = 1024` 与 `max_concurrent_streams`（默认 `256`），避免慢消费者或无人 `accept` 时内存无界增长。要求对端支持上述流控帧。
 - **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、动态接收窗口与发送预算、空闲超时和 `ConnectionClose` 优雅关闭；超窗帧丢弃且不回 ACK，由发送端可靠重传恢复。
-- **[无锁遥测](docs/production-guide.md#3-实时遥测)**：`ConnectionStats` 可查看活跃流数、在途字节、当前分块上限、最小 RTT 及 FEC 统计（`fec_parity_sent`、`fec_recovered`）；`EndpointStats` 可查看入站连接准入数与因容量不足被拒的尝试次数。
+- **[无锁遥测](docs/production-guide.md#3-实时遥测)**：`ConnectionStats` 可查看活跃流数、在途字节、当前分块上限、最小 RTT、假重传计数（`spurious_retransmissions`）及 FEC 统计（`fec_parity_sent`、`fec_recovered`）；`EndpointStats` 可查看入站连接准入数与因容量不足被拒的尝试次数。
 
 ## 构建与运行
 
@@ -108,7 +108,7 @@ async fn main() -> std::io::Result<()> {
 
 完整 12 档明细、演进轨迹与自适应 XOR FEC A/B 实测结论见 [docs/benchmarks.md](docs/benchmarks.md#211-stage-17-广域网-tc-netem-弱网优化演进与双标尺对比)。
 
-> **最新主干未发布发包效率与浅队列优化（`69b6a29`，较 `v0.4.2026122706` 同配置复测）**：
+> **最新发版效率与浅队列优化（`v0.4.2026122716`，较 `v0.4.2026122706` 同配置复测）**：
 > - **发包效率逼近物理极限**：100 Mbps 12 档每 MiB 双向总包再降 **`-16.5%`～`-19.8%`**（服务端反向 ACK 降 **`-72.5%`～`-78.6%`**），全场景 1500B MTU 稳升 `1437B` 零分片，双向字节放大降至 **`1.147x`**（`Retx/Loss = 0.98x–1.03x`），Goodput 持平（`-0.50%`）；500 Mbps 5% 丢包双向总包降 **`-20.3%`**（`49.83 MiB/s`）。
 > - **抖动 / 乱序假重传清零级压制**：0% 丢包 `±2ms`～`±10ms jitter` 与 `1%`～`15% reorder` 假重传率由 `20.7%–61.3%` 降至 **`0.00%–0.71%`**，Goodput 提升 **`+28%`～`+931%`**（`500M ±5ms jitter` 由 `28.06` 升至 **`52.05 MiB/s`**）。
 > - **公网浅队列尾丢风暴治理**：`< 1×BDP` 浅队列（`100M lim=80–300` / `500M lim=400–2000`）重传率由 `39.6%–66.4%` 压降至 **`8.6%–17.5%`**（总包降 `-39%`～`-68%`），Goodput 同步提升 `+2.0%`～`+15.1%`。完整对比数据见 [docs/benchmarks.md §2.12](docs/benchmarks.md#212-弱网发包效率与浅队列优化全量同配置对比2b22352--69b6a29stage-14)。
@@ -167,6 +167,7 @@ async fn main() -> std::io::Result<()> {
 <summary>版本更新日志</summary>
 
 - [docs/update/unreleased.md](docs/update/unreleased.md) — 未发布改动记录
+- [docs/update/v0.4.2026122716.md](docs/update/v0.4.2026122716.md) — RACK-TLP 乱序/抖动容忍、事件驱动 ACK 节流与流控帧合并、1500B DPLPMTUD 阶梯探测、BBRv2 浅队列尾丢治理与假重传遥测
 - [docs/update/v0.4.2026122706.md](docs/update/v0.4.2026122706.md) — BBRv2 拥塞控制、统一 Pacing、混合 ACK、非连续 SACK、可选 XOR FEC 与按 CID 聚批路由（含线协议不兼容升级说明）
 - [docs/update/v0.3.2026122516.md](docs/update/v0.3.2026122516.md) — 批量 UDP、流拆分、遥测、保活与关闭通知（含 Rust 源码兼容性说明）
 - [docs/update/v0.3.2026122406.md](docs/update/v0.3.2026122406.md) — 版本更新日志与发版说明（`v0.3.2026122406`）

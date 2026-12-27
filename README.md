@@ -32,7 +32,7 @@
 - **DF 位隔离 + 独立 `Frame::PmtuProbe` DPLPMTUD**：UDP Socket 自动设置 DF 位（Linux/Android `IP_PMTUDISC_DO` / `IPV6_MTU_DISCOVER`，macOS/BSD `IP_DONTFRAG` / `IPV6_DONTFRAG`）防止路径分片雪崩；默认 `1337B` 安全起步，通过独立非业务 `Frame::PmtuProbe` 探测帧试探路径 MTU（支持时自动升至 `4096 / 9181B`，遇 `EMSGSIZE` 立刻停止，探测丢包不计入丢包率与拥塞降窗），连接迁移时重置。
 - **BBRv2 拥塞控制、统一 `BytePacer` 与可选有界 XOR FEC**：采用 BBRv2 带宽-延迟积拥塞控制（抗随机丢包不萎缩，队列抬升即时排空防 Bufferbloat）与统一 `BytePacer` 速率管线（驱动全路径新包与重传包及批量发送）；单连接在途字节上限 `max_inflight_bytes` 默认 `None`（随动态发送缓冲弹性突破，亦可显式设硬封顶）。内置内存严格有界的系统码 XOR FEC（`EndpointConfig::fec_mode`），默认 `FecMode::Off`（零冗余开销），支持按需开启 `Adaptive` / `TailOnly` 以改善高丢包短流尾延迟。
 - **CID 无状态连接迁移**：基于 64 位 Connection ID（`CID`）路由，客户端切换端口或网络后服务端自动更新对端地址与 ingress socket，传输无缝继续。
-- **空闲保活与关闭通知**：`keep_alive_interval` 默认关闭，单端开启即可复用 `v0.3.x` 的 `MaxData` 探测对端。多个任务可用 `conn.closed().await` 等待关闭，或用 `conn.close_reason()` 查询首次关闭原因。见[配置与诊断示例](docs/production-guide.md#空闲保活与关闭诊断)。
+- **空闲保活与关闭通知**：`keep_alive_interval` 默认关闭，单端开启即可复用可靠 `MaxData` 探测对端。多个任务可用 `conn.closed().await` 等待关闭，或用 `conn.close_reason()` 查询首次关闭原因。见[配置与诊断示例](docs/production-guide.md#空闲保活与关闭诊断)。
 - **全局动态弹性流控与内存有界**：`global_buffer_bytes`（默认 `256 MiB`）按 `send_budget_ratio`（默认 `50%`）拆分为发送池与接收池，多连接按活跃连接数满额均分，单连接最高占单向池 `single_conn_budget_ratio`（默认 `60%`，保留 `40%` 突发热备）；每连接 `max_send_buffer_bytes` / `max_conn_recv_bytes` / `max_inflight_bytes` 默认均为 `None`（收发双向从 `2 MiB` 起步按真实吞吐快扩慢缩，单连接/单流在低并发下可自动突破至池子 `60%` 上限，慢连接自动压在 `2 MiB` 且连续低利用温和折半回落，保底 `64 KiB`；需要强控单连接上限时可显式传 `Some(...)`）。发送侧支持非连续 SACK 区间即时去重释放预算，彻底解除高 RTT 随机丢包下的发送侧队头阻塞。连接内每流按活跃流数均分连接预算与接收窗口（发送流保底 `16 KiB`，接收流保底 `64 KiB`，单条活跃流独享连接 `100%`）。失活宽限期随链路 RTT 自适应（`max(10ms, 2×srtt)`，上限 `1.5s`）；配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测，超窗帧严格丢弃且不回 ACK，由发送端可靠重传恢复。配合 `max_accept_backlog`（默认 `1024`）、`max_connections = 1024` 与 `max_concurrent_streams`（默认 `256`），避免慢消费者或无人 `accept` 时内存无界增长。要求对端支持上述流控帧。
 - **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、动态接收窗口与发送预算、空闲超时和 `ConnectionClose` 优雅关闭；超窗帧丢弃且不回 ACK，由发送端可靠重传恢复。
 - **[无锁遥测](docs/production-guide.md#3-实时遥测)**：`ConnectionStats` 可查看活跃流数、在途字节、当前分块上限、最小 RTT 及 FEC 统计（`fec_parity_sent`、`fec_recovered`）；`EndpointStats` 可查看入站连接准入数与因容量不足被拒的尝试次数。
@@ -41,7 +41,7 @@
 
 当前源码最低支持 Rust `1.101.0`（edition 2024）。仓库通过 `rust-toolchain.toml` 固定该版本，与 CI 和发布工作流一致。
 
-> **升级提示**：当前 `main` 主干（未发布改动）升级了线协议（`Frame::Ack`、`Frame::PmtuProbe`、`Frame::FecParity`），并新增 `EndpointConfig::fec_mode` 与 `ConnectionStats::{fec_parity_sent, fec_recovered}` 字段，详见 [docs/update/unreleased.md](docs/update/unreleased.md)。从早期 `0.3.x` 升级至 `v0.3.2026122516` 的源码迁移说明见 [docs/update/v0.3.2026122516.md](docs/update/v0.3.2026122516.md#1-升级与兼容性)。
+> **升级提示**：`v0.4.x` 升级了线协议（`Frame::Ack`、`Frame::PmtuProbe`、`Frame::FecParity`），不与 `v0.3.x` 互通，请双端同步升级；同时新增 `EndpointConfig::fec_mode`、`FecMode` 与 `ConnectionStats::{fec_parity_sent, fec_recovered}`，详见 [docs/update/v0.4.2026122706.md](docs/update/v0.4.2026122706.md#1-升级与兼容性)。从早期 `0.3.x` 升级至 `v0.3.2026122516` 的源码迁移说明见 [docs/update/v0.3.2026122516.md](docs/update/v0.3.2026122516.md#1-升级与兼容性)。
 
 ```bash
 cargo build
@@ -56,7 +56,7 @@ cargo bench --bench spate_bench
 
 ```toml
 [dependencies]
-spate-udp = "0.3"
+spate-udp = "0.4"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -96,9 +96,9 @@ async fn main() -> std::io::Result<()> {
 
 ### 广域网弱网 `tc netem` 实测摘要（100–200ms RTT × 1%–20% 丢包）
 
-在 OrbStack Debian 13（arm64、4 vCPU、`ip netns` + veth `MTU = 1500B` 不可分片路径 + 双向 `tc netem` 限速，3 轮中位数，全量 SHA-256 校验）下，当前 `main`（`acf7e70`，BBRv2 + 统一 Pacing + 非连续 SACK + 按 CID 聚批路由，默认 `FecMode::Off`）相对 `v0.3.2026122516` 原始基线的 12 档矩阵汇总：
+在 OrbStack Debian 13（arm64、4 vCPU、`ip netns` + veth `MTU = 1500B` 不可分片路径 + 双向 `tc netem` 限速，3 轮中位数，全量 SHA-256 校验）下，`v0.4.2026122706`（基于 `acf7e70`，BBRv2 + 统一 Pacing + 非连续 SACK + 按 CID 聚批路由，默认 `FecMode::Off`）相对 `v0.3.2026122516` 原始基线的 12 档矩阵汇总：
 
-| 链路标尺与场景 | 原始基线 | 当前主干（Stage 7） | 提升幅度 | 平均重传 / 丢包比 |
+| 链路标尺与场景 | 原始基线 | `v0.4.2026122706` | 提升幅度 | 平均重传 / 丢包比 |
 | :--- | ---: | ---: | ---: | :--- |
 | 100 Mbps 12 档 GeoMean | 6.938 MiB/s | **9.576 MiB/s**（Stage 6 `9.640`） | **+38.0%–38.9%** | `9.34%`（全 12 档 `0.97x–1.03x`） |
 | 500 Mbps 12 档 GeoMean（`--queue-limit 50000`） | 9.280 MiB/s | **43.425 MiB/s**（364.28 Mbps） | **4.68x** | `9.35%`（全 12 档 `0.99x–1.01x`） |
@@ -162,6 +162,7 @@ async fn main() -> std::io::Result<()> {
 <summary>版本更新日志</summary>
 
 - [docs/update/unreleased.md](docs/update/unreleased.md) — 未发布改动记录
+- [docs/update/v0.4.2026122706.md](docs/update/v0.4.2026122706.md) — BBRv2 拥塞控制、统一 Pacing、混合 ACK、非连续 SACK、可选 XOR FEC 与按 CID 聚批路由（含线协议不兼容升级说明）
 - [docs/update/v0.3.2026122516.md](docs/update/v0.3.2026122516.md) — 批量 UDP、流拆分、遥测、保活与关闭通知（含 Rust 源码兼容性说明）
 - [docs/update/v0.3.2026122406.md](docs/update/v0.3.2026122406.md) — 版本更新日志与发版说明（`v0.3.2026122406`）
 - [docs/update/v0.2.2026122315.md](docs/update/v0.2.2026122315.md) — 版本更新日志与发版说明（`v0.2.2026122315`）

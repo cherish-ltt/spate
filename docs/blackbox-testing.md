@@ -1,19 +1,19 @@
 # 黑盒测试报告（`spate-udp`）
 
-本文记录 `v0.4.2026122706` 的全量黑盒测试覆盖、缺陷回归与限时阶梯压测实测结果，并保留关键历史对照记录。完整基准与历史阶段对比见[基准与验证报告](benchmarks.md)。
+本文记录当前主干（`main@438bd45`，基于 `v0.4.2026122716` 合入大小包动态扩缩容、稳态防抖与高低并发防饥饿优化 PR #54）的全量黑盒测试覆盖、缺陷回归，并保留 `v0.4.2026122706` 限时阶梯压测及关键历史对照记录。完整基准与历史阶段对比见[基准与验证报告](benchmarks.md)。
 
 ## 1. 测试概况
 
 | 项目 | 值 |
 | :--- | :--- |
-| 被测版本 | `v0.4.2026122706`（`600fde7`，含 BBRv2、统一 Pacing、混合 ACK、非连续 SACK、可选 XOR FEC、按 CID 聚批路由与 `1 → 128 → 1` 弹性伸缩回归） |
-| 测试环境 | Apple M1 Pro（8 逻辑核），macOS 27.2.1 arm64；OrbStack Debian 13（`7.2.12-orbstack` arm64，4 vCPU，独立网络命名空间） |
+| 被测版本 | `main@438bd45`（基于 `v0.4.2026122716`，含 BBRv2 浅队列保护、DPLPMTUD 1500B 阶梯探测、RACK-TLP 乱序容忍、Light/Heavy 两级防饥饿池、`AutoTuneWindow` 滞回冷却、冷/热小包与混合并发回归） |
+| 测试环境 | Apple M1 Pro（8 逻辑核），macOS 27.2.0 arm64；OrbStack Debian 13（`7.2.12-orbstack` arm64，4 vCPU，独立网络命名空间 `unshare -Urn`） |
 | 工具链 | `rustc 1.101.0` / `cargo 1.101.0`，edition 2024，dev profile（opt-level 1） |
-| 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务（广域网 `tc netem` 实测见 [benchmarks.md §2.11](benchmarks.md#211-stage-17-广域网-tc-netem-弱网优化演进与双标尺对比)） |
+| 网络 | 本地回环 `127.0.0.1:0` / `[::1]:0`，真实 UDP 套接字，无 mock 服务（广域网 `tc netem` 实测见 [benchmarks.md §2.11–§2.13](benchmarks.md#213-大小包动态扩缩容稳态防抖与高低并发优化全量复测438bd45)） |
 | 外部接口 | `Endpoint`、`EndpointConfig`、`FecMode`、`Connection`、`CloseInfo`、`Stream`、`RecvStream`、`SendStream`、`ConnectionStats`、`EndpointStats`、`Frame`、`AckRange`、`Packet`、`PacketHeader`、`ProtocolError`、`OutboundFilter`、`stream::StreamRecvBuffer` |
-| macOS | 全量一次通过 **235 通过，0 失败，1 忽略**：99 单元 + 132 集成（其中 `blackbox_*` 109）+ 4 doctest；限时阶梯压测（`--ignored`）1/1 通过（7 阶段、7,477,970 次回显、0 错误） |
-| Linux | 全量一次通过 **235 通过，0 失败，1 忽略**（99 单元 + 132 集成 + 4 doctest），含 RTT 7/7（4.29s）、弹性预算 10/10（12.18s）、`1 → 128 → 1` 弹性伸缩 1/1（1.38s） |
-| 覆盖率 | macOS 行覆盖率 **96.00%**（9403 行中 376 行未覆盖）、函数 **98.25%**、区域 **96.09%**，通过 80% 门槛（LLVM 报告 95 条函数数据不匹配告警） |
+| macOS | 全量一次通过 **251 通过，0 失败，1 忽略**：112 单元 + 135 集成（其中 `blackbox_*` 112）+ 4 doctest；限时阶梯压测（`--ignored`，`v0.4.2026122706` 实测）1/1 通过（7 阶段、7,477,970 次回显、0 错误） |
+| Linux | 全量一次通过 **251 通过，0 失败，1 忽略**（112 单元 + 135 集成 + 4 doctest），含 RTT 8/8（4.41s）、弹性预算 10/10（11.66s）、`1 → 128 → 1` 与混合防饥饿/冷热小包 3/3（3.29s） |
+| 覆盖率 | macOS 行覆盖率 **96.15%**（10802 行中 416 行未覆盖）、函数 **98.13%**（804 中 15 未覆盖）、区域 **96.21%**，通过 80% 门槛（LLVM 报告 89 条函数数据不匹配告警） |
 
 > **历史阶段记录（`v0.3` 时期）**：早期 `v0.3` 流读写分离、无锁遥测、保活与 `v0.3.2026122406` 混合互通对照及 Linux 窗口波动复核记录保留在 [benchmarks.md §2.4–§2.9 / §3.2 / §6](benchmarks.md) 与 [v0.3.2026122516 更新日志](update/v0.3.2026122516.md)；`v0.4` 升级了线协议（不与 `v0.3.x` 互通），且在 `v0.4` 上上述 Linux RTT/弹性预算全量测试已一次全绿。
 
@@ -30,7 +30,7 @@
 | [`tests/blackbox_stream_split_test.rs`](../tests/blackbox_stream_split_test.rs) | 5 | 是 | `max_concurrent_streams = 1`、64 KiB 收发上限下的跨任务双向传输、满窗丢弃读半部唤醒写方、写半部自动 FIN 后读响应、首帧前停止发送、整窗迟到后新流恢复 |
 | [`tests/blackbox_rtt_test.rs`](../tests/blackbox_rtt_test.rs) | 8 | 是 | 10/50/100/200/300ms 回显、128 KiB 单向传输、256 KiB 流控窗口更新、PMTU 预热合并与 `1437B` 公网 MTU 升档、200ms 尾包恢复、4 MiB 公网 MTU、50ms 单连接 16 MiB 弹性窗口、100ms 抖动/乱序低假重传回归 |
 | [`tests/blackbox_elastic_budget_test.rs`](../tests/blackbox_elastic_budget_test.rs) | 10 | 是 | 单连接封顶、多连接重平衡、收发窗口快扩慢缩、显式上限、慢读与高 RTT |
-| [`tests/blackbox_elastic_scale_test.rs`](../tests/blackbox_elastic_scale_test.rs) | 1 | 是 | `1 → 128 → 1` 动态并发弹性伸缩与内存有界回归 |
+| [`tests/blackbox_elastic_scale_test.rs`](../tests/blackbox_elastic_scale_test.rs) | 3 | 是 | `1 → 128 → 1` 动态并发弹性伸缩、1 大流 + 32 轻连 + 慢读混合防饥饿公平性、200ms RTT/1472B MTU 下 `1000 × 256B` 冷/热态小包（0%/10% 丢包）回归 |
 | [`tests/blackbox_dualstack_test.rs`](../tests/blackbox_dualstack_test.rs) | 14 | 是 | Issue #7：IPv4+IPv6 双栈同端口/通配/显式端口/反向入参、跨 socket 共享限额与关闭后跨族释放槽位、仅 IPv6 拒收 IPv4、非法监听地址与冲突回滚、IPv4-mapped 规范化与 `AddrNotAvailable`、跨族 ping-pong 迁移 ingress socket、同 CID 双 socket 及 16 原始 socket 并发只 accept 一次、并发 close/循环重绑/Drop 释放 |
 | [`tests/blackbox_brutal_test.rs`](../tests/blackbox_brutal_test.rs) | 6 | 是 | 近期可靠性暴力场景：PMTU 探测全丢回退与普通帧不超 chunk_size；`max_inflight_bytes=1/256`；`rto=250ms` 初始 PTO；100ms RTT 连续 3 轮 Tail Loss Probe；延迟 ACK 旧 PN 回收与 RTT 采样；接收窗口内乱序可重组、超窗丢弃不回 ACK、读后 `MaxStreamData` 更新并恢复 |
 | [`tests/blackbox_budget_brutal_test.rs`](../tests/blackbox_budget_brutal_test.rs) | 5 | 是 | Issue #19 动态预算暴力场景：4 连接共享发送池逐连接释放份额重平衡；单连接 4 流共享发送池逐流释放份额重平衡；64 KiB 发送预算阻塞写入后关闭连接唤醒返回 `BrokenPipe`；未知 CID 纯 ACK 不创建路由/连接槽，`Ack+Stream` 与纯 Stream 正常建连；两连接共享发送池中 abort/drop 连接释放份额后另一连接扩容并完成数据传输 |
@@ -47,7 +47,7 @@
 | [`tests/performance_stress_test.rs`](../tests/performance_stress_test.rs) | 1 | `#[ignore]` | 限时阶梯压力测试（约 100s） |
 
 ```bash
-# 默认套件：107 单元 + 2 smoke + 110 blackbox + 3 e2e + 18 repro + 4 doctest = 244；另有 1 项限时压测默认忽略
+# 默认套件：112 单元 + 2 smoke + 112 blackbox + 3 e2e + 18 repro + 4 doctest = 251；另有 1 项限时压测默认忽略
 cargo test --workspace --all-features --no-fail-fast
 
 # 单独验证六项遥测指标
@@ -110,7 +110,7 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 异常及边界 | 12/12 | 无 | PASS |
 | 业务流程 | 双向半关闭、服务端发起流、close 通知、idle_timeout、迁移 + 统计 | — | PASS |
 | 生命周期与迁移 | 14/14（endpoint close/drop、connection drop、CID 复用、stream 契约、flush、migrate_socket、失败恢复、阻塞写唤醒、stats、PMTU 与协议帧） | — | PASS |
-| RTT / 动态弹性预算与伸缩 | macOS 与 Linux 全量均一次通过（RTT 7/7、弹性预算 10/10、`1 → 128 → 1` 伸缩 1/1） | — | PASS |
+| RTT / 动态弹性预算与伸缩 | macOS 与 Linux 全量均一次通过（RTT 8/8、弹性预算 10/10、`1 → 128 → 1` + 混合防饥饿 + 冷/热小包 3/3） | — | PASS |
 | 空闲超时语义 | 4/4（持续流量刷新、畸形报文不刷新、连接隔离、迁移后超时） | — | PASS |
 | 保活与关闭通知 | 保活 3/3；本端、对端各两个等待者和事后查询；空闲、端点关闭、跨路由致命接收错误的原因 | 未验证真实 NAT 映射时限 | PASS |
 | 并发及稳定性 | 6/6（另有双栈并发与多源同 CID 竞争 14/14） | 长时间稳定性（>100s） | PASS |
@@ -140,7 +140,7 @@ cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
 | 乱序重组 | `StreamRecvBuffer` 重叠插入模型 fuzz（2000 轮）、EOF 边界；真实 UDP 窗口内乱序重组、超窗丢弃不 ACK、读后窗口更新与恢复 | — | PASS |
 | 并发竞争 | 同 stream id 竞争、并发 flush、connect/close 循环、多客户端多流、双栈 8 任务并发 close | 超大规模并发 | PASS |
 | 限时压力 | 7 阶段 64B 回显阶梯压测（并发 1 → 4 → 16 → 64 → 128 → 1，`v0.4.2026122706` 实测） | 多连接、跨主机、长时间稳定 | PASS |
-| 高 RTT 延迟与吞吐 | 10/50/100/200/300ms RTT（单向延迟 RTT/2）下的回显、128 KiB 单向传输和 256 KiB 流控窗口更新；PMTU 合并、TLP 与配置 RTO、4 MiB 公网 MTU 和 16 MiB 弹性窗口 | 真实公网路径未测（广域网 `tc netem` 弱网实测见 `benchmarks.md §2.11`） | macOS 7/7；Linux 7/7 |
+| 高 RTT 延迟与吞吐 | 10/50/100/200/300ms RTT（单向延迟 RTT/2）下的回显、128 KiB 单向传输和 256 KiB 流控窗口更新；PMTU 合并、TLP 与配置 RTO、4 MiB 公网 MTU、16 MiB 弹性窗口、100ms 抖动/乱序低假重传及 200ms 冷/热小包 | 真实公网路径未测（广域网 `tc netem` 弱网实测见 `benchmarks.md §2.11–§2.13`） | macOS 8/8；Linux 8/8 |
 
 ### 3.3 尚未覆盖的场景
 

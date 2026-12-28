@@ -47,11 +47,11 @@ Spate 采用大端序定长包头 + TLV（Type-Length-Value）帧结构，完全
   - 每流与每连接分别维护绝对字节上限 `max_offset = bytes_read + 当前接收窗口`；连接窗口按 `global_buffer_bytes` 拆分出的接收池在活跃接收连接间均分并 clamp 到 `[64 KiB, max_conn_recv_bytes]`，每流窗口再按连接窗口在活跃接收流间均分（保底 `64 KiB`）。建连初期接收端按弹性池配额通告健康初始接收窗口（低并发单连最高 `2 MiB`，小池/高并发严格受限，保底 `64 KiB`）；快读者触发 `AutoTuneWindow` 扩容后立即主动通告新的 `MaxData`/`MaxStreamData`（初始未读或未超 `2 MiB` 时仍保守通告，慢读者严格守住 `2 MiB` 上限），常规读取则在累计已读达窗口 `1/8` 或对端接近满窗时更新。对端发送端仍以 `64 KiB` 保守初始信用起步，收到 `MaxStreamData`/`MaxData` 后单调扩展。
   - 接收端对 `Stream` 帧统一执行窗口校验（快速路径与乱序路径一致）：`end = offset + len`，`new_bytes = end.saturating_sub(recv_end)`；超出当前单流或连接窗口时丢弃该帧且不回 ACK，由发送端重传恢复。动态份额下调时已缓冲未读数据保留，后续超窗帧丢弃等待重传。
   - `Stream::into_split()` 仅拆分本端所有权，不改变帧格式。丢弃 `RecvStream` 时释放未读额度、清空接收缓存并发送 `StopSending`；迟到的在途数据仍 ACK，但不再交付，仅按新增偏移归还连接信用。丢弃 `SendStream` 时在已提交数据之后补发 FIN。丢弃完整 `Stream` 同时关闭两个方向。
-  - `StopSending` 可能早于首个 `Stream` 帧到达。接收方暂存停止发送请求，待建流时生效，不提前交付流；暂存 ID 达到 `max_concurrent_streams` 时对新增请求不回 ACK，等待重传。旧实现会忽略未知流 ID 的 `StopSending`，依赖首帧前停止发送时需升级接收该控制帧的一端。
+  - `StopSending` 可能早于首个 `Stream` 帧到达。接收方暂存停止发送请求，待建流时生效，不提前交付流；暂存 ID 达到 `max_concurrent_streams` 时对新增请求不回 ACK，等待重传。
   - 发送端以保守初始额度 `64 KiB`（每流与每连接）起步，收到 `MaxStreamData`/`MaxData` 后单调扩展；额度为 0 时按流独立阻塞，并通过不可靠 `WindowProbe`（初始间隔为自适应 PTO，指数退避上限 `5s`，收到额度更新后清零）探测零窗口，避免死锁。
   - 收到 `StopSending` 后丢弃待发队列、释放发送缓冲预算并标记发送侧停止；后续 `write`/`flush`/`finish` 返回 `BrokenPipe`，`poll_read` 仍可读完已接收数据；对端发送侧停止不要求再发送 FIN。
 
-### 2.2 空闲保活与关闭通知（兼容 `v0.3.x`）
+### 2.2 空闲保活与关闭通知
 
 保活无需协商，也不增加 `Ping` 或其他帧类型。启用 `keep_alive_interval` 后，连接空闲达到间隔且没有可靠帧在途时，用新 `PN` 发送单个 `MaxData { max_offset: sent_max_data }`，UDP 载荷共 `25B`（`16B` 包头 + `1B` 类型 + `8B` 上限）。这是对**已通告绝对上限**的重复声明，不重新计算窗口、不累加信用。与 `WindowProbe` 不同，重复的 `MaxData` 仍触发 ACK，适用既有延迟 ACK、RTT 采样、尾包探测和 PTO/RTO 重传规则。
 

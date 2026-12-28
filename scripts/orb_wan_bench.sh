@@ -1130,9 +1130,10 @@ wan_summaries = [s for s in summaries if s["suite"] in ("layer_a_wan", "legacy_m
 primary_summaries = wan_summaries if wan_summaries else [s for s in summaries if s.get("msg_iters", 0) == 0]
 legacy_12_items = [
     s for s in summaries
-    if (s["rtt_ms"], float(s["loss_pct"]), s["loss_dir"]) in LEGACY_12
+    if s["suite"] in ("layer_a_wan", "legacy_matrix")
+    and (s["rtt_ms"], float(s["loss_pct"]), s["loss_dir"]) in LEGACY_12
     and s["rate_mbps"] == 100 and s["queue_limit"] == 10000
-    and s["jitter_ms"] == 0 and s["reorder_pct"] == 0 and s["conns"] == 1
+    and s["jitter_ms"] == 0 and s["reorder_pct"] == 0 and s["loss_corr_pct"] == 0 and s["conns"] == 1
     and s.get("msg_iters", 0) == 0 and s["load_kind"] == "dur"
 ]
 

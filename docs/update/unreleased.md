@@ -16,3 +16,8 @@
   - 清理 `README.md` 堆积的阶段性战报引用块与历史版本对比列，收紧核心特性描述，原地更新为当前态精简性能摘要表。
   - 将 `docs/benchmarks.md` 从 651 行重构精简至 306 行，移除全部按 Stage/commit 追加的历史流水账小节与对比列，按稳定主题维度重组保留当前版本全量实测数据与复现命令。
   - 同步清理 `docs/blackbox-testing.md`、`docs/protocol.md`、`docs/architecture.md`、`docs/production-guide.md` 中的历史过渡表述并修正全部内部交叉引用锚点。
+- **基准体系重构（标准真实弱网四层正交 + 0ms 极限矩阵与全量实测，GITHUB-52 / GITHUB-54 / GITHUB-53，PR #57 commit `cd2d127`）**：
+  - 修复 `scripts/orb_wan_bench.sh` 小数丢包种子崩溃、参数透传缺失、`0ms` `tc netem delay` 异常及 `tbf` 双层深缓冲污染；升级 `examples/wan_netem_bench.rs` 支持同步多连接计时、按 CID 独立 SHA-256、动态 PMTU 放大比、CPU/kpps/ΔRTT/Jain's Fairness 与单进程连续短流迭代（`--msg-iters`）。
+  - 实现 `--profile quick|standard`、`--mode loopback-limit`、`--rotate` 与 `--render-md` 工具链；将 `benches/spate_bench.rs` 0ms 基准统一为 `16 MiB` × `0/0.1/1/5/10/20%` 6 档；在 `AGENTS.md` §11.1 / §11.9 / §11.10 固化标准矩阵与双版本滚动对照规则。
+  - 在 OrbStack Debian 13（`7.3.7-orbstack` arm64）完成 `--profile standard` 全量 97 档 / 219 轮实测（全量 SHA-256 通过）、对齐后 Criterion 基准与 64 连接内存探针实测；移除过时 `docs/wan_baseline_main.json`，落库瘦身双槽位 `docs/bench_results/{previous,latest}.json`（`4.7 KB` / `26.1 KB`），按双版本滚动规则更新 `docs/benchmarks.md` 并原地精简更新 `README.md`（仅最新 1 次摘要）。
+

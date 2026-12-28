@@ -74,7 +74,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           components: rustfmt, clippy
 
       - name: Show rustup info
@@ -109,7 +109,7 @@ jobs:
 - **版本与特性约束（区分库 crate 与应用 crate）**：
   - **可发布库 crate（`[lib]`）**：`[dependencies]` **必须**使用 SemVer 兼容约束（如 `bytes = "1.12.2"`），禁止使用 `=` 锁死具体版本（避免与下游产生版本冲突，确定性构建由 `Cargo.lock` 保障）；且 **禁止** 开启 `features = ["full"]` 等全量特性，必须收敛为最小必需特性集（如测试/基准才需要的 `rt-multi-thread` 等特性应放入 `[dev-dependencies]`）。
   - **终端应用 / 二进制 crate（`[[bin]]`）**：可使用 `version = "=x.y.z"` 锁定具体版本。
-- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如：`rust-version = "1.100.1"`。
+- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如：`rust-version = "1.101.0"`。
 
 示例结构（库 crate）：
 
@@ -118,7 +118,7 @@ jobs:
 name = "my_crate"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 authors = ["Your Name <email@example.com>"]
 description = "A short description"
 license = "MIT OR Apache-2.0"
@@ -166,7 +166,7 @@ merge_derives = false
 use_field_init_shorthand = true
 ```
 
-- 当 `rust-toolchain.toml` 锁定的是 `stable` 工具链（如 `1.100.1`）时，`.rustfmt.toml` **禁止**包含仅限 `nightly` 通道的选项（例如 `group_imports`、`imports_granularity` 等）。
+- 当 `rust-toolchain.toml` 锁定的是 `stable` 工具链（如 `1.101.0`）时，`.rustfmt.toml` **禁止**包含仅限 `nightly` 通道的选项（例如 `group_imports`、`imports_granularity` 等）。
 - 所有代码必须通过 `cargo fmt --all -- --check` 检查，且不得产生任何警告。
 
 ---
@@ -181,7 +181,7 @@ cognitive-complexity-threshold = 15
 too-many-arguments-threshold = 5
 too-many-lines-threshold = 30
 allow-unwrap-in-tests = true
-msrv = "1.100.1"
+msrv = "1.101.0"
 ```
 
 所有代码必须通过 `cargo clippy --all-targets -- -D warnings` 检查，无警告。
@@ -194,7 +194,7 @@ msrv = "1.100.1"
 
 ```toml
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 ```
 
 ---
@@ -235,6 +235,9 @@ channel = "1.100.1"
 - **使用DDD+洋葱结构，严格遵循此结构开发(非强制或必须)**
 - **禁止单`mod.rs`文件写入大量代码，代码较多时候将代码拆分到更小的带具体名称的代码文件中(如 utils.rs)**
 - **保持单代码文件简洁和更细致的 crate 划分以加速增量编译**
+- `src/connection/mod.rs` 仅用于模块声明和重导出；事件循环在 `actor.rs`，收包、流控、发送调度与报文发送分别在 `actor/` 下维护（见[连接模块分工](docs/architecture.md)）。
+- `Stream` 与 `into_split()` 共用 `RecvStream` / `SendStream` 的读写和关闭实现；调整流生命周期时须同时验证整流、独立半关闭、满通道与配额回收。
+- 扩展 `ConnectionStats` / `EndpointStats` 时复用现有状态，按批次或状态变化更新原子指标，保持 `stats()` 无锁，并同步[统计口径与兼容性说明](docs/production-guide.md#3-实时遥测)。
 
 ---
 
@@ -242,7 +245,7 @@ channel = "1.100.1"
 
 - **保持本文件（AGENTS.md）更新**：每次修正代码或引入新规范后，请同步更新此文档。
 - **所有变更**必须通过 CI 检查（格式、lint、构建、测试）。
-- **版本锁定**：工具链版本统一使用环境中的版本，但需>=1.100.1（如 CI 和 clippy 配置所示）。
+- **版本锁定**：工具链与开发环境保持同步，当前固定为 Rust `1.101.0`，也是最低支持版本（MSRV）。升级时同步 `rust-toolchain.toml`、`Cargo.toml`、`.clippy.toml`、CI、发布工作流及 README。
 - **遵循设计**：改动必须遵循原有结构设计，不得私自添加和修改，除非用户发出明确重构指令。
 - **后续开发追加 AGENTS.md 内容**：写入对应追加章节。
 - **测试**：编写单元测试，如果已经安装`cargo-llvm-cov`则检测测试覆盖率>=80%。
@@ -257,19 +260,28 @@ channel = "1.100.1"
 
 ### 11.1 README 及附加文档内容更新规则
 
-- 保持 README 简洁干净，其他扩展内容以链接的形式放在 README 中( md 文件放入 docs 文件夹下)
-- 一般情况下不大修大概 README 的内容
--  docs 下的 md 文档应尽量详细，以补充 README 中缺少的章节
-- README 中的版本更新日志链接必须使用 `<details><summary>版本更新日志</summary> ... </details>` 折叠展示，避免占用过多版面
+- **现状优先、原地替换（Current-State Only）**：
+  - `README.md`（及未来可能新增的 `README*.md`）与常驻技术/基准文档（`docs/benchmarks.md`、`docs/protocol.md`、`docs/architecture.md`、`docs/production-guide.md`、`docs/blackbox-testing.md`）**只描述当前版本的能力、架构与最新实测数据**。
+  - 每次优化或版本更新时，必须**原地替换**原有旧数据与旧结论；**严禁**以 `> **最新 xxx 优化（较 vX.Y / main@xxxx 复测）**`、`Stage 1–N`、`§2.12 (commit1 → commit2)` 等形式不断追加阶段性战报引用块、历史版本对比列或按提交堆砌的流水账小节。
+- **README 精简原则**：
+  - `README.md` 保持精简、清晰、结构稳定，一般情况下不大修整体框架，只包含：项目定位、精简的核心特性列表、构建与运行、快速上手、精简的当前态核心性能摘要表（带 RTT 主表 + `<details>` 折叠的 0 RTT 参考表）、补充文档索引（含 `<details><summary>版本更新日志</summary> ... </details>` 折叠列表）、贡献指南与许可证。
+  - **禁止**在 `README.md` 堆砌冗长的内部实现参数流水账、内部 Stage 编号、commit hash 对比、临时调优叙事或“较上一版提升 +xx%”引用块；详细机制与完整数据统一以链接引导至 `docs/` 专项文档。
+- **职责分层清晰**：
+  - `README.md`：项目门面与当前态精简总览；
+  - `docs/benchmarks.md`、`docs/blackbox-testing.md`、`docs/protocol.md`、`docs/architecture.md`、`docs/production-guide.md`：当前版本的完整技术说明、完整基准数据、测试环境与复现命令，按稳定主题维度组织，**禁止**按 Stage / commit 不断往后追加历史流水账；
+  - `docs/update/unreleased.md` 与 `docs/update/v<版本号>.md`：唯一承接“相较于上一版本做了什么改动、对应 commit hash 及历史版本演进对比”的载体。
+- **强约束审查项**：
+  - 后续所有 PR 审查（含 `pr-review-merge`）若发现往 `README*` 或 `docs/` 常驻文档追加“较 xxx 提升了 xxx / main@xxx 战报 / Stage N 演进块”或历史版本对比列，**一律打回整改**。
 
 ### 11.2 crates.io 发布工作流规范
 
-- `.github/workflows/cargo-publish.yml` 中的工具链安装方式必须与 `.github/workflows/rust-ci.yml` 保持一致，统一使用 `dtolnay/rust-toolchain@master` 配合 `with: toolchain: "1.100.1"`（避免直接引用失效或非标准版本 tag）。
+- `.github/workflows/cargo-publish.yml` 中的工具链安装方式必须与 `.github/workflows/rust-ci.yml` 保持一致，统一使用 `dtolnay/rust-toolchain@master` 配合 `with: toolchain: "1.101.0"`（避免直接引用失效或非标准版本 tag）。
 - 发布命令**必须**使用干净的 `cargo publish`，禁止附带 `--allow-dirty`，防止 CI 打包未跟踪或未提交文件。
 
 ### 11.3 异步测试确定性与文档同步规范
 
 - **禁止**在异步网络/I/O 测试中使用固定时长 `tokio::time::sleep(...)` 等待事件就绪（在高负载或 CI 调度抖动下易出现竞态失败）；必须改用事件驱动等待机制（如先清空就绪状态后调用 `socket.readable().await` + `timeout`、channel 信号或显式通知）。
+- 连接生命周期回归通过有超时保护的 `Connection::closed()` 或实际收发事件等待状态变化。保活既要验证正常对端跨过空闲时限仍可传输，也要验证对端静默时探测和重传不会阻止本端回收。
 - 每次增删基准测试场景（`benches/`）或新增端到端/回归测试（`tests/`）时，必须同步更新 `docs/benchmarks.md` 等对应文档的场景枚举、测试计数与回归说明，确保文档与实际代码完全一致。
 
 ### 11.4 版本更新记录规范
@@ -302,17 +314,17 @@ channel = "1.100.1"
 - 默认测试套件必须包含带 RTT 黑盒测试（`tests/blackbox_rtt_test.rs`）；`benches/spate_bench.rs` 的 RTT 基准组（`spate_rtt_latency`、`spate_rtt_throughput`、`spate_rtt_large_throughput`）必须保持可运行。
 - 不得通过放宽断言阈值、删除 RTT 场景或改为 `#[ignore]` 来掩盖高 RTT 性能退化；确需调整阈值时，必须在 PR/提交说明与 `docs/benchmarks.md` 中给出实测依据。
 
-### 11.8 性能优先与流量取舍原则
+### 11.8 性能优先与流量取舍原则（广域网修订）
 
-- Spate 的核心目标是为上层应用提供更快速的网络协议；在可靠性、数据完整性与安全性不降级的前提下，允许以更多流量/带宽换取更高吞吐和更低恢复延迟。
-- 默认参数应偏向激进性能（例如默认 `rto = 70ms`、激进的初始重传与尾包探测、默认 `max_inflight_bytes = 2 MiB`），不以“节省重传流量”为由采用保守默认值。
-- 评估性能改动时优先关注延迟、恢复速度与吞吐指标；可接受高 RTT 下出现一定量的初始重传，只要不造成延迟或吞吐退化、不引起资源失控。
-- 不因局部重传流量增加而回退或削弱激进默认值；如需调整默认值，应给出带 RTT 延迟代理的实测依据并同步更新文档。
+- Spate 的核心目标是为上层应用提供更快速的网络协议；在可靠性、数据完整性与安全性不降级的前提下，优先追求**广域网带宽受限链路下的真实有效吞吐（Goodput）与低恢复延迟**。
+- **广域网带宽受限场景下，降重传与去无效放大优先于盲目冗余发包**：当瓶颈带宽有限且存在真实丢包（1%–20%）时，无意义的重复发包、伪重传或分片雪崩会直接侵占有效带宽并放大队列抖动；只有在实测证明净 Goodput 提升且双向字节放大比可控的前提下，才允许使用适度冗余（如极端高丢包尾包探测）。
+- 评估性能改动时应综合考察有效吞吐（Goodput）、重传率（`retx/sent` 与丢包率倍数）、双向总字节放大比（`wire/app`）及恢复延迟；不得以牺牲广域网有效吞吐或引入无界资源增长为代价保留历史激进参数。
+- 如需调整默认参数或传输机制，应给出带 RTT 延迟代理及 OrbStack Linux 广域网 `tc netem` 弱网矩阵的同口径实测依据，并同步更新文档。
 
 ### 11.9 RTT 优先的性能验收与内存取舍原则
 
 - 性能优化与验收以带 RTT 的链路场景（`10ms`、`50ms`、`100ms`、`200ms`、`300ms` RTT，单向延迟按 `RTT / 2` 注入）为主要依据；0 RTT 本地回环吞吐仅作记录，不作为主要验收红线。
-- 禁止以追求 0 RTT 回环吞吐为由牺牲每连接内存占用或 RTT 场景延迟/吞吐；涉及内存占用、发送缓冲、排队调度、写块粒度或默认参数的改动，必须在 `docs/benchmarks.md` 给出 10–300ms RTT 实测对比（含 `blackbox_rtt_test` 与 `spate_rtt_latency`/`spate_rtt_throughput`/`spate_rtt_large_throughput`）。
+- 禁止以追求 0 RTT 回环吞吐为由牺牲每连接内存占用或 RTT 场景延迟/吞吐；涉及内存占用、发送缓冲、排队调度、写块粒度或默认参数的改动，必须在 `docs/benchmarks.md` 原地更新 10–300ms RTT 最新实测数据（含 `blackbox_rtt_test` 与 `spate_rtt_latency`/`spate_rtt_throughput`/`spate_rtt_large_throughput`），版本间变化对比统一记入 `docs/update/unreleased.md` 与 PR 描述。
 - 带 RTT 黑盒测试的延迟上限、完整性、重传阈值不得放宽；RTT 基准中位耗时/吞吐波动应控制在 5% 以内，超出需回退或给出实测依据并经维护者确认。
 - 高并发/多连接场景默认配置应优先控制每连接内存，使默认 `max_connections` 下的总内存可估算、可承受；高带宽高延迟大文件场景通过显式调大发送缓冲/在途预算实现。
 - `README.md` 的性能概览以带 RTT 的实测结果为主表并作为后续更新重点；0 RTT 本地回环吞吐表保留但折叠展示（`<details>`），不作为主要验收与宣传指标。

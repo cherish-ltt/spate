@@ -10,7 +10,7 @@
   <a href="https://docs.rs/spate-udp">
     <img src="https://docs.rs/spate-udp/badge.svg" alt="documentation"/>
   </a>
-  <a href="https://github.com/cherish-ltt/lynn_tcp/blob/main/LICENSE-MIT">
+  <a href="https://github.com/cherish-ltt/spate/blob/main/LICENSE-MIT">
     <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license: MIT OR Apache-2.0"/>
   </a>
   <a href="https://www.rust-lang.org">
@@ -25,23 +25,22 @@
 
 ## 核心特性（参考 QUIC 设计）
 
-- **可靠 UDP 与精准丢包恢复**：Packet Number（`PN`）严格单调递增且永不复用，配合混合 Range + 128-bit Bitmap 非破坏性 ACK 与显式 `ack_delay_us`、RFC 9002 §5.3 去噪 RTT 采样、RACK-TLP + Spurious Loss 自适应乱序容忍及重传 Pacing 化，消除重传歧义与伪重传放大。
-- **Stream 多路复用与全双工读写**：单连接内并发多条独立 `Stream`（实现 `tokio::io::AsyncRead` / `AsyncWrite`），乱序只影响本流的 `BTreeMap<u64, Bytes>` 重组缓冲。`let (recv, send) = stream.into_split();` 可将同一条流的读写交给不同任务，无需额外的互斥锁；[关闭语义](docs/architecture.md)按方向独立。
-- **Connected UDP 快速路径与按 CID 聚批路由**：客户端单对端首次 `connect()` 后自动关联对应监听地址族的 `UdpSocket::connect()`，通过 `try_send` / `recv_buf` 跳过逐包内核路由查找；服务端保持无连接收发并由 `DemuxRouter` 按 `CID` 聚批路由（单连接满 64 包提前投递、轮末统一刷新），降低多连接交错到包时的唤醒与锁竞争。
-- **IPv4 / IPv6 双栈统一监听**：单个 `Endpoint` 可同时监听一个 IPv4 与一个 IPv6 地址（如 `Endpoint::bind(["127.0.0.1:0", "[::1]:0"])`），共用连接表、`accept` 队列与限额；IPv6 监听强制 `IPV6_V6ONLY=1`，回包走收到报文的 ingress socket，支持跨地址族迁移。详见 [docs/production-guide.md](docs/production-guide.md)。
-- **DF 位隔离 + 独立 `Frame::PmtuProbe` DPLPMTUD**：UDP Socket 自动设置 DF 位（Linux/Android `IP_PMTUDISC_DO` / `IPV6_MTU_DISCOVER`，macOS/BSD `IP_DONTFRAG` / `IPV6_DONTFRAG`）防止路径分片雪崩；默认 `1337B` 安全起步，通过独立非业务 `Frame::PmtuProbe` 探测帧试探路径 MTU（公网 1500B 自动阶梯升至 `1437B` / 隧道兜底 `1417B`，巨帧路径支持 `4096 / 9181B`，遇 `EMSGSIZE` 上界收敛且零回退，探测丢包不计入丢包率与拥塞降窗），连接迁移时重置。
-- **BBRv2 拥塞控制、统一 `BytePacer` 与可选有界 XOR FEC**：采用 BBRv2 带宽-延迟积拥塞控制（抗随机丢包不萎缩，队列抬升即时排空防 Bufferbloat，并针对公网 `< 1×BDP` 浅队列瓶颈抑制尾丢风暴）与统一 `BytePacer` 速率管线（驱动全路径新包与重传包及批量发送）；单连接在途字节上限 `max_inflight_bytes` 默认 `None`（随动态发送缓冲弹性突破，亦可显式设硬封顶）。内置内存严格有界的系统码 XOR FEC（`EndpointConfig::fec_mode`），默认 `FecMode::Off`（零冗余开销），支持按需开启 `Adaptive` / `TailOnly` 以改善高丢包短流尾延迟。
+- **可靠 UDP 与精准丢包恢复**：Packet Number（`PN`）严格单调递增且永不复用，配合混合 Range + 128-bit Bitmap 非破坏性 ACK、RFC 9002 §5.3 去噪 RTT 采样、RACK-TLP 与 Spurious Loss 自适应乱序容忍及重传 Pacing 化，消除重传歧义与伪重传放大。
+- **Stream 多路复用与全双工读写**：单连接内并发多条独立 `Stream`（实现 `tokio::io::AsyncRead` / `AsyncWrite`），乱序仅影响本流重组缓冲。`let (recv, send) = stream.into_split();` 可将同一条流的读写交给不同任务，无需额外互斥锁，[关闭语义](docs/architecture.md)按方向独立。
+- **Connected UDP 快速路径与按 CID 聚批路由**：客户端单对端首次 `connect()` 后自动启用对应地址族的 `UdpSocket::connect()` 快速收发；服务端由 `DemuxRouter` 按 `CID` 聚批路由，配合跨平台批量 UDP 收发降低多连接唤醒与锁竞争。
+- **IPv4 / IPv6 双栈统一监听**：单个 `Endpoint` 可同时监听一个 IPv4 与一个 IPv6 地址（如 `Endpoint::bind(["127.0.0.1:0", "[::1]:0"])`），共用连接表、`accept` 队列与限额；IPv6 强制 `IPV6_V6ONLY=1`，回包走 ingress socket，支持跨地址族迁移。详见 [docs/production-guide.md](docs/production-guide.md#双栈监听ipv4--ipv6)。
+- **DF 位隔离 + 独立 DPLPMTUD**：UDP Socket 自动设置 DF 位防止路径分片雪崩；默认 `1337B` 起步，通过独立非业务 `Frame::PmtuProbe` 试探路径 MTU（公网 1500B 自动升至 `1437B` / 隧道兜底 `1417B`，巨帧路径支持 `4096 / 9181B`），探测丢包不污染业务拥塞状态，迁移时重置。
+- **BBRv2 拥塞控制、统一 `BytePacer` 与可选有界 XOR FEC**：BBRv2 带宽-延迟积拥塞控制兼顾广域网随机丢包抗萎缩与浅队列尾丢保护，配合统一 `BytePacer` 平滑发包；内置内存严格有界的系统码 XOR FEC（`EndpointConfig::fec_mode`），默认 `FecMode::Off`（零冗余），支持按需开启 `Adaptive` / `TailOnly`。
 - **CID 无状态连接迁移**：基于 64 位 Connection ID（`CID`）路由，客户端切换端口或网络后服务端自动更新对端地址与 ingress socket，传输无缝继续。
-- **空闲保活与关闭通知**：`keep_alive_interval` 默认关闭，单端开启即可复用可靠 `MaxData` 探测对端。多个任务可用 `conn.closed().await` 等待关闭，或用 `conn.close_reason()` 查询首次关闭原因。见[配置与诊断示例](docs/production-guide.md#空闲保活与关闭诊断)。
-- **全局动态弹性流控与内存有界**：`global_buffer_bytes`（默认 `256 MiB`）按 `send_budget_ratio`（默认 `50%`）拆分为发送池与接收池，引入 Light/Heavy 两级防饥饿池核算（当重载大流与大量轻载短连并存时，轻载连接保底 `256 KiB`，重载连接共享剩余大池；低并发或满载时自动退化为全员均分，总预算严格 `<= global_buffer_bytes`），单连接最高占单向池 `single_conn_budget_ratio`（默认 `60%`，保留 `40%` 突发热备）；每连接 `max_send_buffer_bytes` / `max_conn_recv_bytes` / `max_inflight_bytes` 默认均为 `None`（收发双向从 `2 MiB` 起步按真实吞吐快扩慢缩，内置 `[0.20, 0.25)` 滞回死区与缩容冷却消除稳态窗口震荡，单连接/单流在低并发下可自动突破至池子 `60%` 上限，慢连接自动压在 `2 MiB` 且连续低利用温和折半回落，保底 `64 KiB`；需要强控单连接上限时可显式传 `Some(...)`）。发送侧支持非连续 SACK 区间即时去重释放预算，彻底解除高 RTT 随机丢包下的发送侧队头阻塞。连接内每流按活跃流数均分连接预算与接收窗口（发送流保底 `16 KiB`，接收流保底 `64 KiB`，单条活跃流独享连接 `100%`）。失活宽限期随链路 RTT 自适应（`max(10ms, 2×srtt)`，上限 `1.5s`）；配合可靠 `MaxStreamData`/`MaxData`/`StopSending` 控制帧与 `WindowProbe` 零窗口探测，超窗帧严格丢弃且不回 ACK，由发送端可靠重传恢复。配合 `max_accept_backlog`（默认 `1024`）、`max_connections = 1024` 与 `max_concurrent_streams`（默认 `256`），避免慢消费者或无人 `accept` 时内存无界增长。要求对端支持上述流控帧。
-- **零拷贝与生产级防护**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码，提供连接/流并发限额、动态接收窗口与发送预算、空闲超时和 `ConnectionClose` 优雅关闭；超窗帧丢弃且不回 ACK，由发送端可靠重传恢复。
-- **[无锁遥测](docs/production-guide.md#3-实时遥测)**：`ConnectionStats` 可查看活跃流数、在途字节、当前分块上限、最小 RTT、假重传计数（`spurious_retransmissions`）及 FEC 统计（`fec_parity_sent`、`fec_recovered`）；`EndpointStats` 可查看入站连接准入数与因容量不足被拒的尝试次数。
+- **空闲保活与关闭通知**：`keep_alive_interval` 默认关闭，单端开启即可复用可靠 `MaxData` 探测对端；支持多任务等待 `conn.closed().await` 或通过 `conn.close_reason()` 查询首次关闭原因。见[配置与诊断示例](docs/production-guide.md#空闲保活与关闭诊断)。
+- **全局动态弹性流控与内存有界**：全局收发缓冲池（默认 `256 MiB`）内置 Light/Heavy 两级防饥饿核算与双向自适应窗口（`AutoTuneWindow`），低并发自动弹性扩窗、高并发平滑回落，发送侧支持非连续 SACK 即时释放预算，配合连接数、并发流数与 `accept` 队列限额确保内存严格有界。详见 [docs/architecture.md](docs/architecture.md) 与 [docs/production-guide.md](docs/production-guide.md)。
+- **零拷贝与[无锁遥测](docs/production-guide.md#3-实时遥测)**：基于 `bytes::Bytes` / `BytesMut` 手工二进制编解码；`ConnectionStats` 与 `EndpointStats` 无锁暴露活跃流、在途字节、PMTU、RTT、假重传、FEC 及连接准入/拒绝统计。
 
 ## 构建与运行
 
 当前源码最低支持 Rust `1.101.0`（edition 2024）。仓库通过 `rust-toolchain.toml` 固定该版本，与 CI 和发布工作流一致。
 
-> **升级提示**：`v0.4.x` 升级了线协议（`Frame::Ack`、`Frame::PmtuProbe`、`Frame::FecParity`），不与 `v0.3.x` 互通，请双端同步升级；同时新增 `EndpointConfig::fec_mode`、`FecMode` 与 `ConnectionStats::{fec_parity_sent, fec_recovered}`，详见 [docs/update/v0.4.2026122706.md](docs/update/v0.4.2026122706.md#1-升级与兼容性)。从早期 `0.3.x` 升级至 `v0.3.2026122516` 的源码迁移说明见 [docs/update/v0.3.2026122516.md](docs/update/v0.3.2026122516.md#1-升级与兼容性)。
+> **协议兼容性提示**：`v0.4.x` 线协议（`Frame::Ack`、`Frame::PmtuProbe`、`Frame::FecParity`）不与 `v0.3.x` 互通，升级时请双端同步更新，详见 [docs/protocol.md](docs/protocol.md) 与 [docs/update/v0.4.2026122706.md](docs/update/v0.4.2026122706.md#1-升级与兼容性)。
 
 ```bash
 cargo build
@@ -94,32 +93,26 @@ async fn main() -> std::io::Result<()> {
 
 ## 性能概览（10–300ms RTT，隔离 Linux 实测）
 
-### 广域网弱网 `tc netem` 实测摘要（100–200ms RTT × 1%–20% 丢包）
+以下数据在 Apple M1 Pro 上的 OrbStack Debian 13（arm64、4 vCPU、独立网络命名空间）中实测，Rust `1.101.0`，默认配置（BBRv2 + 统一 Pacing + 非连续 SACK + Light/Heavy 弹性池 + `FecMode::Off`）。
 
-在 OrbStack Debian 13（arm64、4 vCPU、`ip netns` + veth `MTU = 1500B` 不可分片路径 + 双向 `tc netem` 限速，3 轮中位数，全量 SHA-256 校验）下，`v0.4.2026122706`（基于 `acf7e70`，BBRv2 + 统一 Pacing + 非连续 SACK + 按 CID 聚批路由，默认 `FecMode::Off`）相对 `v0.3.2026122516` 原始基线的 12 档矩阵汇总：
+### 广域网弱网 `tc netem` 实测摘要（MTU 1500B，3 轮中位数）
 
-| 链路标尺与场景 | 原始基线 | `v0.4.2026122706` | 提升幅度 | 平均重传 / 丢包比 |
-| :--- | ---: | ---: | ---: | :--- |
-| 100 Mbps 12 档 GeoMean | 6.938 MiB/s | **9.576 MiB/s**（Stage 6 `9.640`） | **+38.0%–38.9%** | `9.34%`（全 12 档 `0.97x–1.03x`） |
-| 500 Mbps 12 档 GeoMean（`--queue-limit 50000`） | 9.280 MiB/s | **43.425 MiB/s**（364.28 Mbps） | **4.68x** | `9.35%`（全 12 档 `0.99x–1.01x`） |
-| 500 Mbps `100ms/1%/data` | 20.471 MiB/s | **50.840 MiB/s**（426.48 Mbps） | **2.48x** | `1.01%`（`1.01x`） |
-| 500 Mbps `200ms/10%/bidir` / `200ms/20%/data` | 5.197 / 4.197 MiB/s | **39.794 / 29.934 MiB/s** | **7.66x / 7.13x** | `10.01%` / `19.99%`（`1.00x`） |
-| 500 Mbps 单 Endpoint 1 / 4 / 8 并发连接聚合 | — | **49.87 / 51.31 / 51.22 MiB/s** | 逼近 500 Mbps 线速 | `1.01%–1.03%` |
+独立 `ip netns` + veth `MTU = 1500B` 不可分片路径 + 双向 `tc netem` 限速，全量 SHA-256 校验通过：
 
-完整 12 档明细、演进轨迹与自适应 XOR FEC A/B 实测结论见 [docs/benchmarks.md](docs/benchmarks.md#211-stage-17-广域网-tc-netem-弱网优化演进与双标尺对比)。
+| 链路标尺与场景 | Goodput / 延迟 | 重传率 / 丢包比 | 双向字节放大 / 备注 |
+| :--- | ---: | :--- | :--- |
+| 100 Mbps 12 档矩阵 GeoMean（100–200ms × 1%–20%） | **9.211 MiB/s**（77.27 Mbps） | 均值 `9.33%`（全 12 档 `0.99x–1.02x`） | `1.147x`，全 12 档稳升 `1437B` MTU |
+| 500 Mbps `100ms / 0%` 与 `5%` 丢包（`lim=50000`） | **51.17 / 48.93 MiB/s** | `0.00%` / `5.01%`（`1.00x`） | `1.025x` / `1.085x`，单 Endpoint 4 连接聚合 **51.31 MiB/s** |
+| 100 Mbps 抖动 / 乱序（`±5ms jitter` / `15% reorder`，0% 丢包） | **10.65 / 10.74 MiB/s** | `0.04%` / `0.10%` | `1.027x` / `1.036x` |
+| 公网浅队列瓶颈（`500M lim=2000` / `100M lim=150`，0% 丢包） | **43.57 / 3.48 MiB/s** | `8.56%` / `10.40%` | `1.123x` / `1.159x`，峰值 RSS `32.7 / 7.5 MiB` |
+| 200ms RTT 50 MiB 大包（`0%/1%/5%/10%` 丢包） | **9.61 / 9.12 / 8.57 / 8.39 MiB/s** | `0.01% / 1.00% / 5.07% / 9.90%` | 客户端峰值 RSS **14.2–21.9 MiB** |
+| 200ms RTT `1000 × 256B` 冷启动小包（`0%/1%/5%/10%` 丢包） | **474.6 / 642.7 / 882.2 / 876.7 ms** | `0.77% / 1.20% / 5.88% / 9.65%` | 客户端峰值 RSS `4.4 MiB` |
 
-> **最新发版效率与浅队列优化（`v0.4.2026122716`，较 `v0.4.2026122706` 同配置复测）**：
-> - **发包效率逼近物理极限**：100 Mbps 12 档每 MiB 双向总包再降 **`-16.5%`～`-19.8%`**（服务端反向 ACK 降 **`-72.5%`～`-78.6%`**），全场景 1500B MTU 稳升 `1437B` 零分片，双向字节放大降至 **`1.147x`**（`Retx/Loss = 0.98x–1.03x`），Goodput 持平（`-0.50%`）；500 Mbps 5% 丢包双向总包降 **`-20.3%`**（`49.83 MiB/s`）。
-> - **抖动 / 乱序假重传清零级压制**：0% 丢包 `±2ms`～`±10ms jitter` 与 `1%`～`15% reorder` 假重传率由 `20.7%–61.3%` 降至 **`0.00%–0.71%`**，Goodput 提升 **`+28%`～`+931%`**（`500M ±5ms jitter` 由 `28.06` 升至 **`52.05 MiB/s`**）。
-> - **公网浅队列尾丢风暴治理**：`< 1×BDP` 浅队列（`100M lim=80–300` / `500M lim=400–2000`）重传率由 `39.6%–66.4%` 压降至 **`8.6%–17.5%`**（总包降 `-39%`～`-68%`），Goodput 同步提升 `+2.0%`～`+15.1%`。完整对比数据见 [docs/benchmarks.md §2.12](docs/benchmarks.md#212-弱网发包效率与浅队列优化全量同配置对比2b22352--69b6a29stage-14)。
+完整广域网矩阵、浅队列梯度、高低并发弹性伸缩及可选 XOR FEC 实测见 [docs/benchmarks.md §2](docs/benchmarks.md#2-广域网弱网-tc-netem-实测orbstack-debian-13mtu-1500b)。
 
-> **最新主干动态扩缩容、流控与防饥饿优化（`main@438bd45`，较 `v0.4.2026122716` 复测）**：
-> - **大包峰值内存大降且守住吞吐/重传红线**：`200ms RTT × 0%/1%/5%/10%` 50 MiB 大包实测 Goodput `9.612 / 9.122 / 8.572 / 8.385 MiB/s`（重传率精准贴合 `0.01% / 1.00% / 5.07% / 9.90%`），客户端峰值 RSS 由 `39.6–47.6 MiB` 压降至 **`14.2–21.9 MiB`**（降幅 **`-54%`～`-64%`**）；100 Mbps 12 档 WAN 矩阵复测 GeoMean **`9.211 MiB/s`**（相对原始基线 `+32.8%`，均值重传 `9.33%`、双向放大 `1.147x`），`500M lim=2000` 浅队列达 **`43.574 MiB/s`**（重传 `8.56%`），`100M ±5ms jitter` / `15% reorder` 分别达 **`10.646 / 10.736 MiB/s`**（重传 `0.04% / 0.10%`）。
-> - **冷/热态小包与稳态防抖显著改善**：消除 `AutoTuneWindow` 在 `128–1024 KiB/RTT` 稳态下的 `2↔4 MiB` 极限环震荡（12s 切换 `11–12 次 → 0–1 次`）；`200ms RTT × 1472B MTU` 下 `1000 × 256B` 冷启动实测中位耗时 `0%/1%/5%/10%` 丢包为 **`474.6 / 642.7 / 882.2 / 876.7 ms`**（`5%/10%` 丢包尾延迟较 `7b16f1e` 最高下降 **`-46%`**），Light/Heavy 两级防饥饿池守住 `1 → 128 → 1` 与大流 + 32 轻连并发公平性。完整数据见 [docs/benchmarks.md §2.13](docs/benchmarks.md#213-大小包动态扩缩容稳态防抖与高低并发优化全量复测438bd45)。
+### 16 MiB 单流持续传输（Criterion 基准，公网 1500B MTU）
 
-### 16 MiB 单流持续传输（`main@438bd45` Criterion 基准）
-
-`main@438bd45`（在 `v0.4.2026122716` 基础上合入 PR #54）在 Apple M1 Pro 上的 OrbStack Debian 13（arm64、4 vCPU、独立网络命名空间）中实测，Rust `1.101.0`，默认配置（BBRv2 + 统一 Pacing + 非连续 SACK + Light/Heavy 弹性池 + `FecMode::Off`）。每档取 10 个样本的中位耗时，包含端点创建、传输和关闭。UDP 代理双向各延迟 `RTT / 2`，4 MiB 和 16 MiB 组将 UDP 载荷限制为 1472 B，模拟 IPv4 MTU 1500 B。
+每档取 10 个样本的中位耗时，包含端点创建、传输和关闭。本地 UDP 延迟代理双向各延迟 `RTT / 2`，4 MiB 和 16 MiB 组将 UDP 载荷限制为 `1472 B`（对应 IPv4 MTU 1500 B）。
 
 | RTT (ms) | 中位耗时 (ms) | 吞吐 (MiB/s) | 速率 (Mbps) |
 | ---: | ---: | ---: | ---: |
@@ -139,12 +132,12 @@ async fn main() -> std::io::Result<()> {
 | 200 | 203.94 | 429.05 | 0.291 | — | — |
 | 300 | 304.43 | 638.70 | 0.196 | — | — |
 
-4 MiB 组仅测 50/100ms。以上为模拟链路数据，完整 `main@438bd45` / `v0.4` 实测、冷热小包与高低并发验证、内存探针及历史对照见[基准报告](docs/benchmarks.md)。
+4 MiB 组仅测 50/100ms。完整 Criterion 基准、带 RTT 黑盒测试、内存探针与复现命令见[性能基准与验证报告](docs/benchmarks.md)。
 
 <details>
 <summary>0 RTT 本地回环吞吐（参考，非主要验收）</summary>
 
-同一 Linux 环境（`main@438bd45`），不注入延迟。丢包率由客户端出站过滤器模拟；无丢包和丢包组的传输量不同。v0.4 禁用 0 RTT 无效多副本盲发并采用受控 Pacing 与浅队列尾丢保护，本地极高人为丢包（30%–70%）下的回环速率低于早期版本，但真实广域网 100/500 Mbps 弱网有效吞吐全面大幅领先且重传率收敛至物理丢包率的 `~1.00x`。
+同一隔离 Linux 环境，不注入延迟；丢包率由客户端出站过滤器模拟，无丢包（50 MiB）与丢包组（10 MiB）传输量不同。默认配置以广域网有效吞吐与受控 Pacing / 浅队列保护为优先（不采用盲目多副本冗余），0 RTT 回环结果仅作参考。
 
 | 丢包率 | 传输量 (MiB) | 中位耗时 (ms) | 吞吐 (MiB/s) | 速率 (Mbps) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -164,8 +157,8 @@ async fn main() -> std::io::Result<()> {
 - [docs/protocol.md](docs/protocol.md) — 线缆协议格式、帧定义及与 QUIC（RFC 9000）的对照说明
 - [docs/architecture.md](docs/architecture.md) — 并发架构、连接模块分工、可靠性状态机与连接迁移流程
 - [docs/production-guide.md](docs/production-guide.md) — 生产配置项、DoS 资源限额、监控指标与系统调优
-- [docs/benchmarks.md](docs/benchmarks.md) — 基准测试复现方法、全量实测数据与调优演进
-- [docs/blackbox-testing.md](docs/blackbox-testing.md) — 黑盒测试覆盖矩阵、缺陷复现与限时阶梯压测实测
+- [docs/benchmarks.md](docs/benchmarks.md) — 当前版本全量基准实测数据、测试环境与复现命令
+- [docs/blackbox-testing.md](docs/blackbox-testing.md) — 黑盒测试覆盖矩阵、缺陷回归与限时阶梯压测实测
 
 <details>
 <summary>版本更新日志</summary>

@@ -43,11 +43,10 @@
   - 单地址端口 `0` 由系统分配。
 - **统一服务语义**：所有监听地址共用同一个连接表、`CID` 路由、`accept` 队列、`EndpointConfig`、`max_connections`、`max_concurrent_streams` 与统计；路由键仅为 `CID`，不包含本地监听地址或地址族。同一 `CID` 从任意监听 socket（含跨 IPv4/IPv6）并发首次到达也只创建一个连接、只投递一次 `accept`。不额外承诺跨 socket 的全局到达顺序。
 - **收发与迁移**：连接记录最近一次收包使用的 ingress socket，回包通过该 socket 发出；允许跨监听地址（含 IPv4/IPv6 之间）迁移，收到合法迁移报文后同步更新 `peer_addr` 与 ingress socket。沿用“最后到达的合法报文来源地址生效”的迁移语义，不新增地址验证或加密。`Connection::migrate` / `migrate_socket` 行为不变（使用连接自有 socket，不要求属于监听地址集合）。
-- **地址查询**：`local_addr()` 保持返回单个地址：有 IPv4 返回 IPv4，否则返回 IPv6；新增 `local_addrs() -> io::Result<Vec<SocketAddr>>` 返回全部实际监听地址，固定 IPv4 在前、IPv6 在后（端口为 `0` 时返回系统分配后的端口）；`Debug` 输出全部监听地址。
+- **地址查询**：`local_addr()` 返回单个地址（有 IPv4 返回 IPv4，否则返回 IPv6）；`local_addrs() -> io::Result<Vec<SocketAddr>>` 返回全部实际监听地址，固定 IPv4 在前、IPv6 在后（端口为 `0` 时返回系统分配后的端口）；`Debug` 输出全部监听地址。
 - **客户端 `connect`**：从监听地址集合中选择与目标地址族匹配的本地 socket；不存在匹配地址族时返回 `AddrNotAvailable` 并说明缺少的地址族监听。目标为 IPv4-mapped IPv6（如 `::ffff:192.0.2.1`）时自动规范化为对应 IPv4 地址，按 IPv4 选择本地 socket，`peer_addr()` 返回规范化后的 IPv4 地址。
 - **关闭与释放**：`Endpoint::close` 关闭全部监听 socket 接收与 demux 任务且保持幂等，关闭后 `connect` 返回 `BrokenPipe`；`Drop` 释放全部监听 socket。绑定失败时关闭已绑定 socket 并保留原始 `io::ErrorKind`，不降级为单栈运行。
-- **兼容性变化**：旧调用传入域名（如 `"localhost:0"`）现在会被拒绝并返回 `InvalidInput`；`connect` 的 IPv4-mapped 目标会被规范化为 IPv4 地址。
-- **限制**：不承诺同一地址族监听多个地址、每监听地址独立配置/路由/限额；不引入 `SO_REUSEPORT`、每监听地址独立统计或回调；不修改线协议，保持与旧版本对端互通。
+- **输入约束与限制**：传入域名（如 `"localhost:0"`）会返回 `InvalidInput`；不支持同一地址族监听多个地址、每监听地址独立配置/路由/限额或 `SO_REUSEPORT`。
 
 ## 2. 安全防护与资源回收
 
@@ -88,7 +87,7 @@ match conn.closed().await {
 - **观察关闭**：`conn.close_reason()` 在关闭前返回 `None`，关闭后返回 `Some(CloseInfo)`。所有克隆及并发的 `closed().await` 等待者都得到同一首次原因，事后等待立即返回；取消等待不影响连接。`Local` / `Peer` 保存 `u16` 错误码和原始 `Bytes`，不要求 UTF-8。`EndpointClosed` 表示本端端点关闭或丢弃，`TransportError` 保留端点接收任务退出的 I/O 错误种类，`ActorStopped` 是连接任务意外停止的兜底。
 - **主动关闭**：需要确认数据已送达时，先 `conn.flush().await?`，再 `conn.close(error_code, reason).await?`。关闭帧本身不等 ACK；`Local` 不保证对端已经收到。`reason` 最多 `MAX_CLOSE_REASON_LEN`（`9195` 字节），超限返回 `InvalidInput`，发送失败返回 `io::Error`，两者均不会发布 `Local`。合法的重复关闭幂等，不覆盖首次原因。
 
-升级时，使用 `..EndpointConfig::default()` 构造配置无需改动；手写全字段字面量需补齐 `keep_alive_interval: None` 与 `fec_mode: FecMode::Off`，穷举解构需补新字段或 `..`。注意 `v0.4.x` 已升级[线协议](protocol.md)（`Frame::Ack`、`Frame::PmtuProbe`、`Frame::FecParity`），不与 `v0.3.x` 互通，详见 [docs/update/v0.4.2026122706.md](update/v0.4.2026122706.md#1-升级与兼容性) 与 [docs/update/v0.4.2026122716.md](update/v0.4.2026122716.md#1-升级与兼容性)。
+构造配置推荐使用 `EndpointConfig { ..., ..EndpointConfig::default() }` 以便兼容后续新增配置字段。注意 `v0.4.x` 线协议（`Frame::Ack`、`Frame::PmtuProbe`、`Frame::FecParity`）不与 `v0.3.x` 互通，升级时请双端同步更新，详见 [docs/protocol.md](protocol.md) 与 [docs/update/v0.4.2026122706.md](update/v0.4.2026122706.md#1-升级与兼容性)。
 
 ## 3. 实时遥测
 
@@ -120,9 +119,9 @@ match conn.closed().await {
 
 畸形报文、未知 CID 的纯 ACK、已有路由投递失败或因 `accept` 接收端关闭而丢弃的报文不计为容量拒绝。若 `connections_rejected` 持续增长，先看 `accept_backlog` 是否接近上限、应用能否及时取走连接，再看 `active_connections` 是否已满。拒绝增量不是去重后的客户端数。`endpoint.close().await` 可停止端点解复用循环。
 
-### 下游迁移（Rust 源码不兼容）
+### 快照类型稳定性（`#[non_exhaustive]`）
 
-两个快照均标记 `#[non_exhaustive]`，`v0.4.x` 新增了 `ConnectionStats::{fec_parity_sent, fec_recovered, spurious_retransmissions}` 与 `EndpointConfig::fec_mode` 并升级了线协议（见 [docs/update/v0.4.2026122706.md](update/v0.4.2026122706.md#1-升级与兼容性) 与 [docs/update/v0.4.2026122716.md](update/v0.4.2026122716.md#1-升级与兼容性)）。直接读取字段的代码无需修改；外部 crate 不能再用结构体字面量构造快照（包括 `..Default::default()`）。实际数据用 `stats()` 获取，测试占位值用 `ConnectionStats::default()` 或 `EndpointStats::default()` 创建，解构时保留 `..`，例如 `let ConnectionStats { active_streams, .. } = conn.stats();`。
+`ConnectionStats` 与 `EndpointStats` 均标记 `#[non_exhaustive]`。直接读取字段不受影响；外部 crate 不能用结构体字面量构造快照（包括 `..Default::default()`）。实际数据用 `stats()` 获取，测试占位值用 `ConnectionStats::default()` 或 `EndpointStats::default()` 创建，解构时保留 `..`，例如 `let ConnectionStats { active_streams, .. } = conn.stats();`。历史版本迁移说明见 [docs/update/v0.4.2026122706.md](update/v0.4.2026122706.md#1-升级与兼容性)。
 
 > **`Connection::flush()` 语义**：等待全部已入队流数据、FIN 以及当前在途的可靠控制帧（包括保活）被对端 ACK，不是仅把数据写入本机 UDP 套接字。连续发送多条消息时应先全部写入，再统一调用一次 `flush()`；逐条 `write + flush` 会退化为逐条等待 RTT。
 

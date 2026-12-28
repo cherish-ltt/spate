@@ -226,6 +226,7 @@ impl BbrState {
         self.pacing_rate_bps
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(super) fn loss_rate(&self) -> f64 {
         self.loss_rate_ewma

@@ -14,9 +14,9 @@ use tokio::time;
 
 use self::send::PendingTx;
 use super::auto_tune::AutoTuneWindow;
-use super::fec::{FecDecoder, FecEncoder};
 use super::handle::{
     CloseInfo, ConnCmd, Connection, ConnectionIngress, ConnectionInner, ConnectionMetrics,
+    QuicRoleInit,
 };
 use super::pacer::{BytePacer, PacingParams};
 use super::pmtu::PmtuState;
@@ -26,9 +26,13 @@ use crate::budget::{
     INITIAL_PEER_STREAM_WINDOW, SEND_CONN_FLOOR,
 };
 use crate::endpoint::{BatchPool, EndpointConfig, PktBatch, recv_datagram_into_slab};
-use crate::protocol::Frame;
+use crate::protocol::{Frame, MAX_DATAGRAM_SIZE};
+use crate::quic::crypto_space::QuicCryptoEngine;
+use crate::quic::packet::ConnectionId;
+use crate::quic::transport_params::TransportParameters;
 use crate::stream::{
-    ConnFlowShared, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd, stream_send_limit,
+    ConnFlowShared, RecvStream, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd,
+    stream_send_limit,
 };
 use crate::udp_batch::RxSlab;
 
@@ -160,6 +164,8 @@ type BuiltActor = (
     watch::Receiver<SocketAddr>,
     mpsc::Sender<ConnCmd>,
     mpsc::UnboundedReceiver<Stream>,
+    mpsc::UnboundedReceiver<RecvStream>,
+    Arc<OnceLock<Vec<u8>>>,
     Arc<ConnectionMetrics>,
 );
 
@@ -169,22 +175,43 @@ pub(crate) fn spawn_connection(
     config: EndpointConfig,
     flags: (bool, bool),
     budget: Arc<BudgetPool>,
-) -> Connection {
-    let (actor, peer_addr_rx, cmd_tx, rx, metrics) =
-        ConnectionActor::build(addr, ingress, config, flags, budget);
+) -> io::Result<Connection> {
+    let (actor, peer_addr_rx, cmd_tx, rx, uni_rx, negotiated_alpn, metrics) =
+        ConnectionActor::build(addr, ingress, config, flags, budget)?;
     let inner = ConnectionInner {
         cid: addr.0,
         peer_addr_rx,
         cmd_tx,
         accept_stream_rx: tokio::sync::Mutex::new(rx),
+        accept_uni_rx: tokio::sync::Mutex::new(uni_rx),
+        negotiated_alpn,
         metrics,
         actor_handle: tokio::spawn(actor.run()),
     };
-    Connection { inner: Arc::new(inner) }
+    Ok(Connection { inner: Arc::new(inner) })
 }
 
 struct ConnectionActor {
     cid: u64,
+    quic: QuicCryptoEngine,
+    handshake_tx: Option<oneshot::Sender<io::Result<()>>>,
+    negotiated_alpn: Arc<OnceLock<Vec<u8>>>,
+    local_ack_delay_exp: u8,
+    local_initial_stream_data: u64,
+    peer_ack_delay_exp: u8,
+    peer_initial_stream_data_bidi_local: u64,
+    peer_initial_stream_data_bidi_remote: u64,
+    peer_initial_stream_data_uni: u64,
+    peer_max_streams_bidi: u64,
+    peer_max_streams_uni: u64,
+    local_max_streams_bidi: u64,
+    local_max_streams_uni: u64,
+    pending_max_streams_bidi: bool,
+    pending_max_streams_uni: bool,
+    next_local_bidi_id: u64,
+    next_local_uni_id: u64,
+    pending_path_responses: Vec<[u8; 8]>,
+    pending_path_challenge: Option<[u8; 8]>,
     socket: Arc<UdpSocket>,
     listen_sockets: [Option<Arc<UdpSocket>>; 2],
     cur_socket_idx: u8,
@@ -200,11 +227,13 @@ struct ConnectionActor {
     write_tx: mpsc::Sender<StreamWriteCmd>,
     write_rx: mpsc::Receiver<StreamWriteCmd>,
     accept_stream_tx: mpsc::UnboundedSender<Stream>,
+    accept_uni_tx: mpsc::UnboundedSender<RecvStream>,
     reliability: ReliabilityState,
     streams: FxHashMap<u64, StreamState>,
     // 已退役 ID → 已归还连接信用的末偏移。已见 FIN 时无需再结算迟到数据。
     closed_streams: FxHashMap<u64, u64>,
-    send_buf: BytesMut,
+    wire_scratch: Vec<u8>,
+    tx_slab: Vec<u8>,
     merge_slab: BytesMut,
     tx_batch: Vec<PendingTx>,
     eof_scratch: Vec<u64>,
@@ -249,8 +278,6 @@ struct ConnectionActor {
     stream_send_limit: usize,
     retired_recv_credits: FxHashMap<u64, (Arc<StreamShared>, usize)>,
     pacer: BytePacer,
-    fec_encoder: FecEncoder,
-    fec_decoder: FecDecoder,
     config: EndpointConfig,
     is_server: bool,
     is_connected: bool,
@@ -271,7 +298,7 @@ impl ConnectionActor {
         config: EndpointConfig,
         (is_server, is_connected): (bool, bool),
         budget_pool: Arc<BudgetPool>,
-    ) -> BuiltActor {
+    ) -> io::Result<BuiltActor> {
         let ConnectionIngress {
             socket,
             listen_sockets,
@@ -280,17 +307,75 @@ impl ConnectionActor {
             recv_error,
             recv_error_notify,
             batch_pool,
+            quic_role,
         } = ingress;
         let (peer_addr_tx, peer_addr_rx) = watch::channel(peer_addr);
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (write_tx, write_rx) = mpsc::channel(WRITE_CHANNEL_CAPACITY);
         let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
+        let (accept_uni_tx, accept_uni_rx) = mpsc::unbounded_channel();
+        let negotiated_alpn = Arc::new(OnceLock::new());
         let metrics = Arc::new(ConnectionMetrics::default());
         let now = Instant::now();
         let initial_send_limit =
             config.max_send_buffer_bytes.map_or(SEND_CONN_FLOOR, |c| SEND_CONN_FLOOR.min(c)).max(1);
         let initial_recv_window =
             flow::initial_recv_window(budget_pool.snapshot(), config.max_conn_recv_bytes) as u64;
+        let local_cid = ConnectionId::from_u64(cid);
+        let local_ack_delay_exp = 3u8;
+        let local_max_streams = config.max_concurrent_streams as u64;
+        let (quic, handshake_tx) = match quic_role {
+            QuicRoleInit::Client { server_name, tls_config, initial_dcid, handshake_tx } => {
+                let tp = TransportParameters {
+                    original_destination_connection_id: None,
+                    initial_source_connection_id: Some(local_cid),
+                    max_idle_timeout_ms: config.idle_timeout.map_or(0, |d| d.as_millis() as u64),
+                    max_udp_payload_size: MAX_DATAGRAM_SIZE as u64,
+                    initial_max_data: initial_recv_window,
+                    initial_max_stream_data_bidi_local: initial_recv_window,
+                    initial_max_stream_data_bidi_remote: initial_recv_window,
+                    initial_max_stream_data_uni: initial_recv_window,
+                    initial_max_streams_bidi: local_max_streams,
+                    initial_max_streams_uni: local_max_streams,
+                    ack_delay_exponent: local_ack_delay_exp,
+                    max_ack_delay_ms: config.ack_delay.as_millis().max(1) as u64,
+                    active_connection_id_limit: 4,
+                };
+                let eng = QuicCryptoEngine::new_client(
+                    local_cid,
+                    initial_dcid,
+                    &server_name,
+                    tls_config,
+                    &tp,
+                )?;
+                (eng, Some(handshake_tx))
+            },
+            QuicRoleInit::Server { client_scid, original_dcid, tls_config, handshake_tx } => {
+                let tp = TransportParameters {
+                    original_destination_connection_id: Some(original_dcid),
+                    initial_source_connection_id: Some(local_cid),
+                    max_idle_timeout_ms: config.idle_timeout.map_or(0, |d| d.as_millis() as u64),
+                    max_udp_payload_size: MAX_DATAGRAM_SIZE as u64,
+                    initial_max_data: initial_recv_window,
+                    initial_max_stream_data_bidi_local: initial_recv_window,
+                    initial_max_stream_data_bidi_remote: initial_recv_window,
+                    initial_max_stream_data_uni: initial_recv_window,
+                    initial_max_streams_bidi: local_max_streams,
+                    initial_max_streams_uni: local_max_streams,
+                    ack_delay_exponent: local_ack_delay_exp,
+                    max_ack_delay_ms: config.ack_delay.as_millis().max(1) as u64,
+                    active_connection_id_limit: 4,
+                };
+                let eng = QuicCryptoEngine::new_server(
+                    local_cid,
+                    client_scid,
+                    original_dcid,
+                    tls_config,
+                    &tp,
+                )?;
+                (eng, Some(handshake_tx))
+            },
+        };
         let initial_max_cwnd = config.max_inflight_bytes.unwrap_or(AUTO_TUNE_BASE_BYTES);
         let reliability = ReliabilityState::new(
             config.initial_cwnd_bytes,
@@ -304,6 +389,25 @@ impl ConnectionActor {
         let budget_rx = budget_pool.subscribe();
         let actor = Self {
             cid,
+            quic,
+            handshake_tx,
+            negotiated_alpn: negotiated_alpn.clone(),
+            local_ack_delay_exp,
+            local_initial_stream_data: initial_recv_window,
+            peer_ack_delay_exp: 3,
+            peer_initial_stream_data_bidi_local: INITIAL_PEER_STREAM_WINDOW,
+            peer_initial_stream_data_bidi_remote: INITIAL_PEER_STREAM_WINDOW,
+            peer_initial_stream_data_uni: INITIAL_PEER_STREAM_WINDOW,
+            peer_max_streams_bidi: local_max_streams,
+            peer_max_streams_uni: local_max_streams,
+            local_max_streams_bidi: local_max_streams,
+            local_max_streams_uni: local_max_streams,
+            pending_max_streams_bidi: false,
+            pending_max_streams_uni: false,
+            next_local_bidi_id: u64::from(is_server),
+            next_local_uni_id: if is_server { 3 } else { 2 },
+            pending_path_responses: Vec::new(),
+            pending_path_challenge: None,
             socket,
             listen_sockets,
             cur_socket_idx,
@@ -319,10 +423,12 @@ impl ConnectionActor {
             write_tx,
             write_rx,
             accept_stream_tx,
+            accept_uni_tx,
             reliability,
             streams: FxHashMap::default(),
             closed_streams: FxHashMap::default(),
-            send_buf: BytesMut::new(),
+            wire_scratch: Vec::with_capacity(2048),
+            tx_slab: Vec::with_capacity(32 * 1024),
             merge_slab: BytesMut::new(),
             tx_batch: Vec::new(),
             eof_scratch: Vec::new(),
@@ -337,8 +443,8 @@ impl ConnectionActor {
             pending_max_stream_data: BTreeSet::new(),
             pending_stop_sending: BTreeSet::new(),
             early_peer_stops: BTreeSet::new(),
-            pending_max_data: true,
-            sent_max_data: 0,
+            pending_max_data: false,
+            sent_max_data: initial_recv_window,
             conn_adv_read: 0,
             conn_bytes_recvd: 0,
             conn_bytes_read: 0,
@@ -367,13 +473,78 @@ impl ConnectionActor {
             stream_send_limit: stream_send_limit(initial_send_limit, 0),
             retired_recv_credits: FxHashMap::default(),
             pacer: BytePacer::new(now),
-            fec_encoder: FecEncoder::default(),
-            fec_decoder: FecDecoder::default(),
             config,
             is_server,
             is_connected,
         };
-        (actor, peer_addr_rx, cmd_tx, accept_stream_rx, metrics)
+        Ok((actor, peer_addr_rx, cmd_tx, accept_stream_rx, accept_uni_rx, negotiated_alpn, metrics))
+    }
+
+    pub(super) fn fail_handshake(&mut self, err: io::Error) {
+        if let Some(tx) = self.handshake_tx.take() {
+            let _ = tx.send(Err(err));
+        }
+    }
+
+    pub(super) async fn maybe_complete_handshake(&mut self, now: Instant) {
+        if !self.quic.handshake_complete {
+            return;
+        }
+        if let Some(alpn) = self.quic.alpn.as_ref() {
+            let _ = self.negotiated_alpn.set(alpn.clone());
+        }
+        if let Some(tx) = self.handshake_tx.take() {
+            if let Some(tp) = self.quic.peer_params.as_ref() {
+                if tp.initial_max_data > 0 {
+                    self.peer_max_data = tp.initial_max_data;
+                }
+                self.peer_initial_stream_data_bidi_local = tp.initial_max_stream_data_bidi_local;
+                self.peer_initial_stream_data_bidi_remote = tp.initial_max_stream_data_bidi_remote;
+                self.peer_initial_stream_data_uni = tp.initial_max_stream_data_uni;
+                self.peer_ack_delay_exp = tp.ack_delay_exponent;
+                if tp.initial_max_streams_bidi > 0 {
+                    self.peer_max_streams_bidi = tp.initial_max_streams_bidi;
+                }
+                if tp.initial_max_streams_uni > 0 {
+                    self.peer_max_streams_uni = tp.initial_max_streams_uni;
+                }
+                // Update any streams opened before handshake completed.
+                for (&sid, st) in &mut self.streams {
+                    let peer_init = Self::peer_initial_stream_limit(
+                        sid,
+                        self.is_server,
+                        self.peer_initial_stream_data_bidi_local,
+                        self.peer_initial_stream_data_bidi_remote,
+                        self.peer_initial_stream_data_uni,
+                    );
+                    if peer_init > 0 {
+                        st.peer_max_stream_data = peer_init;
+                    }
+                }
+            }
+            if self.quic.handshake_done_to_send {
+                self.flush_pending_acks(now).await;
+            }
+            let _ = tx.send(Ok(()));
+        }
+    }
+
+    #[inline]
+    fn peer_initial_stream_limit(
+        stream_id: u64,
+        is_server: bool,
+        bidi_local: u64,
+        bidi_remote: u64,
+        uni: u64,
+    ) -> u64 {
+        let is_uni = (stream_id & 0x02) != 0;
+        if is_uni {
+            return uni;
+        }
+        let locally_initiated = ((stream_id & 0x01) == 1) == is_server;
+        // RFC 9000 §18.2: peer's `bidi_remote` limits streams WE initiate;
+        // peer's `bidi_local` limits streams PEER initiated.
+        if locally_initiated { bidi_remote } else { bidi_local }
     }
 
     #[inline]
@@ -415,12 +586,21 @@ impl ConnectionActor {
     }
 
     async fn handle_loss_timer(&mut self, now: Instant) -> bool {
+        if let Some(hs_pto) = self.quic.handshake_pto_deadline(self.reliability.srtt())
+            && now >= hs_pto
+        {
+            let dgs = self.quic.on_handshake_pto(now);
+            for dg in dgs {
+                self.send_slice_raw(&dg, now, false).await;
+            }
+        }
         if let Some(deadline) = self.flow_probe_at
             && now >= deadline
         {
             self.send_flow_probe(now).await;
         }
-        if let Some(timeout) = self.config.idle_timeout
+        if self.quic.handshake_complete
+            && let Some(timeout) = self.config.idle_timeout
             && now.saturating_duration_since(self.last_activity) >= timeout
         {
             self.terminate_actor(CloseInfo::IdleTimeout);
@@ -517,6 +697,10 @@ impl ConnectionActor {
     }
 
     async fn run(mut self) {
+        // Client initiates the TLS 1.3 QUIC handshake immediately on spawn.
+        if !self.is_server {
+            self.flush_handshake_datagrams(Instant::now()).await;
+        }
         let ack_delay = self.config.ack_delay;
         let ack_timer = time::sleep(ack_delay);
         tokio::pin!(ack_timer);
@@ -607,10 +791,17 @@ impl ConnectionActor {
             };
             let next_deadline = pacing_deadline
                 .into_iter()
+                .chain(self.quic.handshake_pto_deadline(self.reliability.srtt()))
                 .chain(loss_time_deadline)
                 .chain(pto_deadline)
                 .chain(tlp_deadline)
-                .chain(self.config.idle_timeout.and_then(|t| self.last_activity.checked_add(t)))
+                .chain(
+                    self.quic
+                        .handshake_complete
+                        .then_some(self.config.idle_timeout)
+                        .flatten()
+                        .and_then(|t| self.last_activity.checked_add(t)),
+                )
                 .chain(self.keep_alive_deadline())
                 .chain(self.flow_probe_at)
                 .chain(self.send_idle_at)
@@ -618,15 +809,23 @@ impl ConnectionActor {
                 .chain(self.send_auto_tune.next_decay_at())
                 .chain(self.recv_auto_tune.next_decay_at())
                 .min();
-            if let Some(d) = next_deadline
-                && armed_loss_deadline
-                    .is_none_or(|a| a.saturating_duration_since(d) > Duration::from_micros(100))
-            {
-                loss_timer
-                    .as_mut()
-                    .reset(time::Instant::from_std(now + d.saturating_duration_since(now)));
+            if let Some(d) = next_deadline {
+                let rearm = match armed_loss_deadline {
+                    None => true,
+                    Some(a) => {
+                        let diff = if a >= d { a - d } else { d - a };
+                        diff > Duration::from_micros(100)
+                    },
+                };
+                if rearm {
+                    loss_timer
+                        .as_mut()
+                        .reset(time::Instant::from_std(now + d.saturating_duration_since(now)));
+                    armed_loss_deadline = Some(d);
+                }
+            } else {
+                armed_loss_deadline = None;
             }
-            armed_loss_deadline = next_deadline;
 
             let notified = conn_flow.credit_notify.notified();
             tokio::pin!(notified);
@@ -696,7 +895,16 @@ impl ConnectionActor {
     async fn handle_cmd(&mut self, cmd: ConnCmd) -> bool {
         match cmd {
             ConnCmd::OpenStream { stream_id, reply } => {
-                let res = if self.streams.contains_key(&stream_id)
+                let initiator_matches = ((stream_id & 1) == 1) == self.is_server;
+                let res = if !initiator_matches {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "stream_id {stream_id} violates RFC 9000 §2.1 initiator parity for {}",
+                            if self.is_server { "server" } else { "client" }
+                        ),
+                    ))
+                } else if self.streams.contains_key(&stream_id)
                     || self.closed_streams.contains_key(&stream_id)
                 {
                     Err(io::Error::new(io::ErrorKind::AlreadyExists, "stream already exists"))
@@ -707,11 +915,54 @@ impl ConnectionActor {
                 };
                 let _ = reply.send(res);
             },
+            ConnCmd::OpenBi { reply } => {
+                while self.streams.contains_key(&self.next_local_bidi_id)
+                    || self.closed_streams.contains_key(&self.next_local_bidi_id)
+                {
+                    self.next_local_bidi_id = self.next_local_bidi_id.saturating_add(4);
+                }
+                let res = if self.streams.len() >= self.config.max_concurrent_streams {
+                    Err(io::Error::other("max concurrent streams exceeded"))
+                } else {
+                    let sid = self.next_local_bidi_id;
+                    self.next_local_bidi_id = self.next_local_bidi_id.saturating_add(4);
+                    Ok(self.add_stream(sid))
+                };
+                let _ = reply.send(res);
+            },
+            ConnCmd::OpenUni { reply } => {
+                while self.streams.contains_key(&self.next_local_uni_id)
+                    || self.closed_streams.contains_key(&self.next_local_uni_id)
+                {
+                    self.next_local_uni_id = self.next_local_uni_id.saturating_add(4);
+                }
+                let res = if self.streams.len() >= self.config.max_concurrent_streams {
+                    Err(io::Error::other("max concurrent streams exceeded"))
+                } else {
+                    let sid = self.next_local_uni_id;
+                    self.next_local_uni_id = self.next_local_uni_id.saturating_add(4);
+                    let stream = self.add_stream(sid);
+                    if let Some(st) = self.streams.get_mut(&sid) {
+                        st.recv_stopped = true;
+                        st.peer_fin_seen = true;
+                        st.app_tx = None;
+                    }
+                    let (_recv, send) = stream.into_split();
+                    Ok(send)
+                };
+                let _ = reply.send(res);
+            },
             ConnCmd::MigrateSocket { new_socket, reply } => {
                 self.is_connected = new_socket.connect(self.peer_addr).await.is_ok();
                 self.own_socket = true;
                 self.socket = new_socket;
                 self.reset_pmtu();
+                let token = (self.cid
+                    ^ self.reliability.largest_acked_pn_opt().unwrap_or(1)
+                    ^ (Instant::now().elapsed().as_nanos() as u64))
+                    .to_be_bytes();
+                self.pending_path_challenge = Some(token);
+                self.send_path_challenge(token, Instant::now()).await;
                 let _ = reply.send(Ok(()));
             },
             ConnCmd::Flush { reply } => {
@@ -744,9 +995,31 @@ impl ConnectionActor {
         let (app_tx, app_rx) = mpsc::unbounded_channel();
         self.update_stream_limits();
         let shared = StreamShared::new(stream_id, self.stream_send_limit, self.conn_flow.clone());
-        self.streams.insert(stream_id, StreamState::new(app_tx, shared.clone()));
+        let mut st = StreamState::new(app_tx, shared.clone());
+        // Per RFC 9000 §4.1, every newly opened stream starts with the peer's initial_max_stream_data
+        // advertised during the handshake (`local_initial_stream_data`), NOT the current dynamic
+        // `recv_conn_window`! If `recv_conn_window` has grown above `local_initial_stream_data`,
+        // mark `pending_max_stream_data` so the peer receives a MAX_STREAM_DATA upgrade immediately.
+        if self.sent_max_data > 0 {
+            st.sent_max_stream_data = self.local_initial_stream_data;
+            if self.recv_conn_window > self.local_initial_stream_data {
+                self.pending_max_stream_data.insert(stream_id);
+            }
+        } else {
+            self.pending_max_stream_data.insert(stream_id);
+        }
+        let peer_init = Self::peer_initial_stream_limit(
+            stream_id,
+            self.is_server,
+            self.peer_initial_stream_data_bidi_local,
+            self.peer_initial_stream_data_bidi_remote,
+            self.peer_initial_stream_data_uni,
+        );
+        if peer_init > 0 {
+            st.peer_max_stream_data = peer_init;
+        }
+        self.streams.insert(stream_id, st);
         self.metrics.active_streams.store(self.streams.len(), Ordering::Relaxed);
-        self.pending_max_stream_data.insert(stream_id);
         if self.early_peer_stops.remove(&stream_id) {
             self.handle_stop_sending(stream_id);
         }
@@ -774,6 +1047,16 @@ impl ConnectionActor {
         let credited =
             if state.recv_stopped && !state.peer_fin_seen { state.bytes_read } else { u64::MAX };
         self.closed_streams.insert(stream_id, credited);
+        let peer_initiated = ((stream_id & 1) == 1) != self.is_server;
+        if peer_initiated {
+            if (stream_id & 2) != 0 {
+                self.local_max_streams_uni = self.local_max_streams_uni.saturating_add(1);
+                self.pending_max_streams_uni = true;
+            } else {
+                self.local_max_streams_bidi = self.local_max_streams_bidi.saturating_add(1);
+                self.pending_max_streams_bidi = true;
+            }
+        }
         self.ready_send_streams.retain(|&id| id != stream_id);
         self.blocked_send_streams.remove(&stream_id);
         self.pending_max_stream_data.remove(&stream_id);
@@ -832,6 +1115,7 @@ impl ConnectionActor {
         if self.metrics.close_reason.set(info).is_err() {
             return;
         }
+        self.fail_handshake(io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed"));
         for waiter in self.flush_waiters.drain(..) {
             let _ = waiter
                 .send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed")));

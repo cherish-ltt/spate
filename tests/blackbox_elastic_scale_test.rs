@@ -119,7 +119,7 @@ async fn elastic_budget_scales_1_to_128_to_1_bounded_and_recovers() {
     let bulk_payload = common::make_payload(0x5A01, 10 * 1024 * 1024);
     let (phase_a_cwnd, phase_a_send) = timeout(
         Duration::from_secs(20),
-        run_bulk_transfer_and_peak_cwnd(&anchor_conn, 1, &bulk_payload),
+        run_bulk_transfer_and_peak_cwnd(&anchor_conn, 0, &bulk_payload),
     )
     .await
     .expect("phase A timeout");
@@ -172,7 +172,7 @@ async fn elastic_budget_scales_1_to_128_to_1_bounded_and_recovers() {
     for (idx, conn) in all_client_conns.iter().cloned().enumerate() {
         let data = burst_payload.clone();
         let done_cnt = done_cnt.clone();
-        let stream_id = if idx == 0 { 2 } else { 1 };
+        let stream_id = if idx == 0 { 4 } else { 0 };
         handles.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis((idx % 16) as u64)).await;
             let mut stream = conn.open_stream(stream_id).await.expect("open burst stream");
@@ -251,7 +251,7 @@ async fn elastic_budget_scales_1_to_128_to_1_bounded_and_recovers() {
 
     let (phase_c_cwnd, phase_c_send) = timeout(
         Duration::from_secs(20),
-        run_bulk_transfer_and_peak_cwnd(&anchor_conn, 3, &bulk_payload),
+        run_bulk_transfer_and_peak_cwnd(&anchor_conn, 8, &bulk_payload),
     )
     .await
     .expect("phase C timeout");
@@ -348,13 +348,13 @@ async fn elastic_mixed_heavy_bulk_plus_light_burst_and_slow_reader_fairness() {
     let heavy_handle = tokio::spawn({
         let conn = heavy_conn.clone();
         let data = Arc::clone(&bulk_payload);
-        async move { run_bulk_transfer_and_peak_cwnd(&conn, 1, &data).await }
+        async move { run_bulk_transfer_and_peak_cwnd(&conn, 0, &data).await }
     });
     let slow_handle = tokio::spawn({
         let conn = slow_conn.clone();
         let data = Arc::clone(&slow_payload);
         async move {
-            let mut s = conn.open_stream(1).await.expect("open slow");
+            let mut s = conn.open_stream(0).await.expect("open slow");
             s.write_all(&data).await.expect("write slow");
             s.finish().await.expect("finish slow");
             let mut ack = [0u8; 8];
@@ -367,7 +367,7 @@ async fn elastic_mixed_heavy_bulk_plus_light_burst_and_slow_reader_fairness() {
         let data = Arc::clone(&light_payload);
         light_handles.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis((idx % 8) as u64 * 5)).await;
-            let mut s = conn.open_stream(1).await.expect("open light");
+            let mut s = conn.open_stream(0).await.expect("open light");
             for chunk in data.chunks(256) {
                 s.write_all(chunk).await.expect("write light");
             }
@@ -479,13 +479,13 @@ async fn run_small_packets_scenario(
         }
     });
 
-    let mut s1 = conn.open_stream(1).await.expect("open s1");
+    let mut s1 = conn.open_stream(0).await.expect("open s1");
     if warm_bytes > 0 {
         s1.write_all(&warm_data).await.expect("write warm");
         conn.flush().await.expect("flush warm");
     }
     let mut s_small =
-        if warm_bytes > 0 && new_stream { conn.open_stream(2).await.expect("open s2") } else { s1 };
+        if warm_bytes > 0 && new_stream { conn.open_stream(4).await.expect("open s2") } else { s1 };
 
     let start = Instant::now();
     for chunk in small_data.chunks(256) {

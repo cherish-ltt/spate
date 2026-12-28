@@ -7,14 +7,21 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use rustc_hash::FxHashMap;
+use rustls::{ClientConfig, ServerConfig};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::budget::{BudgetPool, RECV_CONN_FLOOR, SEND_CONN_FLOOR, broken_pipe, pool_split};
-use crate::connection::{Connection, ConnectionIngress, FecMode, spawn_connection};
-use crate::protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet};
+use crate::connection::{Connection, ConnectionIngress, FecMode, QuicRoleInit, spawn_connection};
+use crate::protocol::{MAX_DATAGRAM_SIZE, Packet};
+use crate::quic::packet::{
+    self as qpkt, ConnectionId, LOCAL_CID_LEN, MIN_INITIAL_DATAGRAM_LEN, PacketType,
+};
+use crate::quic::tls::{
+    DEFAULT_ALPN_H3, DEFAULT_ALPN_SPATE, default_client_tls_with_alpn, default_server_tls_with_alpn,
+};
 use crate::udp_batch::{RxSlab, try_recv_batch};
 
 const DEMUX_CONN_CHANNEL_CAP: usize = 128;
@@ -181,6 +188,19 @@ pub struct EndpointConfig {
     pub fec_mode: FecMode,
     pub log_migrations: bool,
     pub outbound_filter: Option<OutboundFilter>,
+    /// Optional custom TLS 1.3 [`ServerConfig`] for inbound QUIC connections.
+    /// When `None`, uses Spate's built-in process-wide self-signed development certificate.
+    pub server_tls: Option<Arc<ServerConfig>>,
+    /// Optional custom TLS 1.3 [`ClientConfig`] for outbound QUIC connections.
+    /// When `None`, trusts Spate's built-in process-wide self-signed development certificate.
+    pub client_tls: Option<Arc<ClientConfig>>,
+    /// ALPN protocols advertised when using the default built-in TLS configs (defaults to
+    /// `["spate", "h3"]`). Ignored when custom `server_tls` / `client_tls` is supplied.
+    pub alpn_protocols: Vec<Vec<u8>>,
+    /// Default TLS SNI server name used by [`Endpoint::connect`] (defaults to `"localhost"`).
+    pub server_name: String,
+    /// Timeout for completing the QUIC TLS 1.3 handshake in [`Endpoint::connect`].
+    pub handshake_timeout: Duration,
 }
 
 impl fmt::Debug for EndpointConfig {
@@ -188,6 +208,7 @@ impl fmt::Debug for EndpointConfig {
         f.debug_struct("EndpointConfig")
             .field("max_chunk_size", &self.max_chunk_size)
             .field("has_outbound_filter", &self.outbound_filter.is_some())
+            .field("server_name", &self.server_name)
             .finish_non_exhaustive()
     }
 }
@@ -216,6 +237,11 @@ impl Default for EndpointConfig {
             fec_mode: FecMode::Off,
             log_migrations: false,
             outbound_filter: None,
+            server_tls: None,
+            client_tls: None,
+            alpn_protocols: vec![DEFAULT_ALPN_SPATE.to_vec(), DEFAULT_ALPN_H3.to_vec()],
+            server_name: "localhost".to_owned(),
+            handshake_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -273,7 +299,8 @@ enum DemuxCmd {
     RegisterClient {
         cid: u64,
         peer_addr: SocketAddr,
-        reply: oneshot::Sender<io::Result<Connection>>,
+        server_name: String,
+        reply: oneshot::Sender<io::Result<(Connection, oneshot::Receiver<io::Result<()>>)>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -312,12 +339,15 @@ impl EndpointMetrics {
 }
 
 /// UDP endpoint owning one IPv4 and/or one IPv6 listen socket and multiplexing
-/// connections by `CID`.
+/// QUIC v1 connections by local `CID`.
 pub struct Endpoint {
     sockets: StdMutex<Vec<(Arc<UdpSocket>, bool)>>,
     cmd_tx: mpsc::Sender<DemuxCmd>,
     accept_rx: Mutex<mpsc::Receiver<Connection>>,
     metrics: Arc<EndpointMetrics>,
+    default_server_name: String,
+    handshake_timeout: Duration,
+    next_auto_cid: AtomicU64,
     demux_handle: JoinHandle<()>,
 }
 
@@ -358,13 +388,18 @@ impl Endpoint {
         let (accept_tx, accept_rx) = mpsc::channel(config.max_accept_backlog);
         let metrics = Arc::new(EndpointMetrics::default());
         let budget = BudgetPool::new(&config);
-        let router = DemuxRouter::new(slots.clone(), accept_tx, config, metrics.clone(), budget);
+        let default_server_name = config.server_name.clone();
+        let handshake_timeout = config.handshake_timeout;
+        let router = DemuxRouter::new(slots.clone(), accept_tx, config, metrics.clone(), budget)?;
         let demux_handle = tokio::spawn(run_demux(router, cmd_rx, metrics.clone()));
         Ok(Self {
             sockets: StdMutex::new(slots),
             cmd_tx,
             accept_rx: Mutex::new(accept_rx),
             metrics,
+            default_server_name,
+            handshake_timeout,
+            next_auto_cid: AtomicU64::new(0x5A17_0000_0000_0001),
             demux_handle,
         })
     }
@@ -380,14 +415,51 @@ impl Endpoint {
         self.lock_sockets().iter().map(|(sock, _)| sock.local_addr()).collect()
     }
 
-    /// Creates an outbound [`Connection`] associated with `cid` targeting `addr`.
+    /// Creates an outbound QUIC v1 [`Connection`] associated with `cid` targeting `addr` and
+    /// awaits completion of the TLS 1.3 handshake.
     pub async fn connect(&self, addr: SocketAddr, cid: u64) -> io::Result<Connection> {
+        let server_name = self.default_server_name.clone();
+        self.connect_inner(addr, cid, server_name).await
+    }
+
+    /// Creates an outbound QUIC v1 [`Connection`] targeting `addr` with an explicit TLS SNI
+    /// `server_name` and an automatically assigned local CID, awaiting TLS 1.3 handshake completion.
+    pub async fn connect_with_server_name(
+        &self,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> io::Result<Connection> {
+        let cid = self.next_auto_cid.fetch_add(1, Ordering::Relaxed);
+        self.connect_inner(addr, cid, server_name.to_owned()).await
+    }
+
+    async fn connect_inner(
+        &self,
+        addr: SocketAddr,
+        cid: u64,
+        server_name: String,
+    ) -> io::Result<Connection> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(DemuxCmd::RegisterClient { cid, peer_addr: addr, reply })
+            .send(DemuxCmd::RegisterClient { cid, peer_addr: addr, server_name, reply })
             .await
             .map_err(|_| broken_pipe("endpoint closed"))?;
-        rx.await.map_err(|_| broken_pipe("demux task stopped"))?
+        let (conn, hs_rx) = rx.await.map_err(|_| broken_pipe("demux task stopped"))??;
+        match tokio::time::timeout(self.handshake_timeout, hs_rx).await {
+            Ok(Ok(Ok(()))) => Ok(conn),
+            Ok(Ok(Err(e))) => {
+                drop(conn);
+                Err(e)
+            },
+            Ok(Err(_)) => {
+                drop(conn);
+                Err(io::Error::new(io::ErrorKind::ConnectionAborted, "handshake aborted"))
+            },
+            Err(_) => {
+                drop(conn);
+                Err(io::Error::new(io::ErrorKind::TimedOut, "QUIC TLS handshake timed out"))
+            },
+        }
     }
 
     /// Accepts the next inbound [`Connection`] discovered by the demultiplexer.
@@ -566,7 +638,11 @@ struct DemuxRouter {
     has_accepted_inbound: [bool; 2],
     accept_tx: mpsc::Sender<Connection>,
     config: EndpointConfig,
+    server_tls: Arc<ServerConfig>,
+    client_tls: Arc<ClientConfig>,
     routes: FxHashMap<u64, mpsc::Sender<PktBatch>>,
+    initial_routes: FxHashMap<ConnectionId, u64>,
+    next_server_cid: u64,
     recv_error: Arc<OnceLock<io::ErrorKind>>,
     recv_error_notify: Arc<Notify>,
     pending_batches: FxHashMap<u64, (mpsc::Sender<PktBatch>, PktBatch)>,
@@ -582,21 +658,33 @@ impl DemuxRouter {
         config: EndpointConfig,
         metrics: Arc<EndpointMetrics>,
         budget: Arc<BudgetPool>,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        let server_tls = match config.server_tls.clone() {
+            Some(cfg) => cfg,
+            None => default_server_tls_with_alpn(config.alpn_protocols.clone())?,
+        };
+        let client_tls = match config.client_tls.clone() {
+            Some(cfg) => cfg,
+            None => default_client_tls_with_alpn(config.alpn_protocols.clone())?,
+        };
+        Ok(Self {
             sockets,
             connected_peers: [None, None],
             has_accepted_inbound: [false, false],
             accept_tx,
             config,
+            server_tls,
+            client_tls,
             routes: FxHashMap::default(),
+            initial_routes: FxHashMap::default(),
+            next_server_cid: 0x9000_0000_0000_0001,
             recv_error: Arc::default(),
             recv_error_notify: Arc::new(Notify::new()),
             pending_batches: FxHashMap::default(),
             batch_pool: new_batch_pool(),
             metrics,
             budget,
-        }
+        })
     }
 
     fn listen_pair(&self) -> [Option<Arc<UdpSocket>>; 2] {
@@ -648,13 +736,15 @@ impl DemuxRouter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_route(
         &mut self,
         cid: u64,
         peer_addr: SocketAddr,
         socket_idx: usize,
         role: (bool, bool),
-    ) -> (mpsc::Sender<PktBatch>, Connection) {
+        quic_role: QuicRoleInit,
+    ) -> io::Result<(mpsc::Sender<PktBatch>, Connection)> {
         let (pkt_tx, pkt_rx) = mpsc::channel(DEMUX_CONN_CHANNEL_CAP);
         let ingress = ConnectionIngress {
             socket: self.sockets[socket_idx].0.clone(),
@@ -664,6 +754,7 @@ impl DemuxRouter {
             recv_error: self.recv_error.clone(),
             recv_error_notify: self.recv_error_notify.clone(),
             batch_pool: self.batch_pool.clone(),
+            quic_role,
         };
         let conn = spawn_connection(
             (cid, peer_addr),
@@ -671,72 +762,116 @@ impl DemuxRouter {
             self.config.clone(),
             role,
             self.budget.clone(),
-        );
+        )?;
         self.routes.insert(cid, pkt_tx.clone());
         self.sync_active_connections();
-        (pkt_tx, conn)
+        Ok((pkt_tx, conn))
+    }
+
+    /// Generates a process-wide unique 8-byte Initial DCID for client handshakes so concurrent
+    /// endpoints or reconnects with the same local `cid` never collide on the server's
+    /// `initial_routes` map (RFC 9000 §7.2).
+    fn next_initial_dcid(&mut self, local_cid: u64) -> ConnectionId {
+        static GLOBAL_DCID_SEQ: AtomicU64 = AtomicU64::new(0x243F_6A88_85A3_08D3);
+        let seq = GLOBAL_DCID_SEQ.fetch_add(1, Ordering::Relaxed);
+        // SplitMix64 finalizer guarantees collision-free, well-distributed 64-bit DCIDs.
+        let mut z = seq.wrapping_add(local_cid.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ConnectionId::from_u64(z.max(1))
+    }
+
+    fn alloc_server_cid(&mut self, preferred: Option<u64>) -> u64 {
+        if let Some(p) = preferred
+            && !self.routes.contains_key(&p)
+        {
+            return p;
+        }
+        loop {
+            let cid = self.next_server_cid;
+            self.next_server_cid = self.next_server_cid.wrapping_add(1).max(1);
+            if !self.routes.contains_key(&cid) {
+                return cid;
+            }
+        }
     }
 
     fn dispatch(&mut self, socket_idx: usize, src_addr: SocketAddr, datagram: Bytes) -> bool {
-        if datagram.len() < PACKET_HEADER_LEN {
+        let Some((dcid, is_initial)) = qpkt::peek_demux_header(&datagram) else {
             return false;
-        }
-        let cid = u64::from_be_bytes(datagram[0..8].try_into().expect("8-byte header prefix"));
-        if self.pending_batches.contains_key(&cid) {
-            let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
-            let mut closed = false;
-            if let Some((tx, batch)) = self.pending_batches.get_mut(&cid) {
-                batch.push(entry);
-                if batch.len() >= RECV_BATCH_SLICE_CAP {
-                    let full_batch = std::mem::replace(batch, take_pkt_batch(&self.batch_pool));
-                    if let Err(err) = tx.try_send(full_batch) {
-                        match err {
-                            mpsc::error::TrySendError::Closed(b) => {
-                                closed = true;
-                                recycle_pkt_batch(&self.batch_pool, b);
-                            },
-                            mpsc::error::TrySendError::Full(b) => {
-                                recycle_pkt_batch(&self.batch_pool, b);
-                            },
+        };
+        // Resolve local 8-byte route key either directly from 8B DCID or via initial_routes map.
+        let resolved_cid = dcid
+            .as_u64()
+            .filter(|k| self.routes.contains_key(k))
+            .or_else(|| self.initial_routes.get(&dcid).copied());
+
+        if let Some(cid) = resolved_cid {
+            if self.pending_batches.contains_key(&cid) {
+                let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
+                let mut closed = false;
+                if let Some((tx, batch)) = self.pending_batches.get_mut(&cid) {
+                    batch.push(entry);
+                    if batch.len() >= RECV_BATCH_SLICE_CAP {
+                        let full_batch = std::mem::replace(batch, take_pkt_batch(&self.batch_pool));
+                        if let Err(err) = tx.try_send(full_batch) {
+                            match err {
+                                mpsc::error::TrySendError::Closed(b) => {
+                                    closed = true;
+                                    recycle_pkt_batch(&self.batch_pool, b);
+                                },
+                                mpsc::error::TrySendError::Full(b) => {
+                                    recycle_pkt_batch(&self.batch_pool, b);
+                                },
+                            }
                         }
                     }
                 }
-            }
-            if closed {
-                self.pending_batches.remove(&cid);
-                self.routes.remove(&cid);
-                self.sync_active_connections();
-            }
-            return false;
-        }
-        if let Some(tx) = self.routes.get(&cid) {
-            if !tx.is_closed() {
-                let tx = tx.clone();
-                let mut batch = take_pkt_batch(&self.batch_pool);
-                batch.push(self.inbound_datagram(socket_idx, src_addr, datagram));
-                self.pending_batches.insert(cid, (tx, batch));
+                if closed {
+                    self.pending_batches.remove(&cid);
+                    self.routes.remove(&cid);
+                    self.initial_routes.retain(|_, &mut v| v != cid);
+                    self.sync_active_connections();
+                }
                 return false;
             }
-            self.routes.remove(&cid);
-            self.sync_active_connections();
+            if let Some(tx) = self.routes.get(&cid) {
+                if !tx.is_closed() {
+                    let tx = tx.clone();
+                    let mut batch = take_pkt_batch(&self.batch_pool);
+                    batch.push(self.inbound_datagram(socket_idx, src_addr, datagram));
+                    self.pending_batches.insert(cid, (tx, batch));
+                    return false;
+                }
+                self.routes.remove(&cid);
+                self.initial_routes.retain(|_, &mut v| v != cid);
+                self.sync_active_connections();
+            }
         }
-        // 已作为纯客户端 connect(peer_addr) 的 socket 不再为未知或已关闭的 CID 创建入站路由，
-        // 避免连接 drop 后对端迟到/PTO 重传的控制帧被误 accept 成幽灵入站连接阻塞同 CID 复用。
+
+        // Only valid QUIC v1 Client Initial datagrams >= 1200B may create new server connections.
+        if !is_initial || datagram.len() < MIN_INITIAL_DATAGRAM_LEN {
+            return false;
+        }
         if self.connected_peers[socket_idx].is_some() {
             return false;
         }
-        let Ok(false) = Packet::validate_scan(&datagram) else {
+        let Some(hdr) = qpkt::parse_packet_header(&datagram, LOCAL_CID_LEN) else {
             return false;
         };
+        if hdr.pkt_type != PacketType::Initial {
+            return false;
+        }
         if self.routes.len() >= self.config.max_connections {
             self.routes.retain(|_, tx| !tx.is_closed());
+            self.initial_routes.retain(|_, v| self.routes.contains_key(v));
             self.sync_active_connections();
             if self.routes.len() >= self.config.max_connections {
                 self.metrics.connections_rejected.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
         }
-        // 仅在新 CID 通过校验后预留队列位置，确保在唤醒 accept() 前即可提交计数，无需回滚。
         let permit = match self.accept_tx.clone().try_reserve_owned() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -745,19 +880,51 @@ impl DemuxRouter {
             },
             Err(mpsc::error::TrySendError::Closed(_)) => return false,
         };
+
+        let local_cid = self.alloc_server_cid(hdr.dcid.as_u64());
+        let (hs_tx, hs_rx) = oneshot::channel();
+        let quic_role = QuicRoleInit::Server {
+            client_scid: hdr.scid,
+            original_dcid: hdr.dcid,
+            tls_config: self.server_tls.clone(),
+            handshake_tx: hs_tx,
+        };
         let connected = self.connected_peers[socket_idx] == Some(src_addr);
-        let (pkt_tx, conn) = self.open_route(cid, src_addr, socket_idx, (true, connected));
+        let Ok((pkt_tx, conn)) =
+            self.open_route(local_cid, src_addr, socket_idx, (true, connected), quic_role)
+        else {
+            return false;
+        };
+        if hdr.dcid.as_u64() != Some(local_cid) {
+            self.initial_routes.insert(hdr.dcid, local_cid);
+        }
         let mut batch = take_pkt_batch(&self.batch_pool);
         batch.push(self.inbound_datagram(socket_idx, src_addr, datagram));
         let _ = pkt_tx.try_send(batch);
-        self.metrics.connections_accepted.fetch_add(1, Ordering::Relaxed);
-        self.metrics.accept_backlog.fetch_add(1, Ordering::Relaxed);
-        permit.send(conn);
+        let metrics = self.metrics.clone();
+        let hs_timeout = self.config.handshake_timeout;
+        tokio::spawn(async move {
+            match tokio::time::timeout(hs_timeout, hs_rx).await {
+                Ok(Ok(Ok(()))) => {
+                    metrics.connections_accepted.fetch_add(1, Ordering::Relaxed);
+                    metrics.accept_backlog.fetch_add(1, Ordering::Relaxed);
+                    permit.send(conn);
+                },
+                _ => {
+                    drop(conn);
+                },
+            }
+        });
         self.has_accepted_inbound[socket_idx] = true;
         true
     }
 
-    async fn register_client(&mut self, cid: u64, peer_addr: SocketAddr) -> io::Result<Connection> {
+    async fn register_client(
+        &mut self,
+        cid: u64,
+        peer_addr: SocketAddr,
+        server_name: String,
+    ) -> io::Result<(Connection, oneshot::Receiver<io::Result<()>>)> {
         if self.routes.get(&cid).is_some_and(|tx| !tx.is_closed()) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -780,8 +947,17 @@ impl DemuxRouter {
             self.connected_peers[socket_idx] = Some(peer_addr);
         }
         let is_connected = self.connected_peers[socket_idx] == Some(peer_addr);
-        let (_, conn) = self.open_route(cid, peer_addr, socket_idx, (false, is_connected));
-        Ok(conn)
+        let (hs_tx, hs_rx) = oneshot::channel();
+        let initial_dcid = self.next_initial_dcid(cid);
+        let quic_role = QuicRoleInit::Client {
+            server_name,
+            tls_config: self.client_tls.clone(),
+            initial_dcid,
+            handshake_tx: hs_tx,
+        };
+        let (_, conn) =
+            self.open_route(cid, peer_addr, socket_idx, (false, is_connected), quic_role)?;
+        Ok((conn, hs_rx))
     }
 
     fn drain_slot(&mut self, idx: usize, sock: &UdpSocket, rx: &mut RxSlab, src: SocketAddr) {
@@ -898,9 +1074,9 @@ async fn run_demux(
             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
                 None => break Ok(None),
                 Some(DemuxCmd::Shutdown { reply }) => break Ok(Some(reply)),
-                Some(DemuxCmd::RegisterClient { cid, peer_addr, reply }) => {
+                Some(DemuxCmd::RegisterClient { cid, peer_addr, server_name, reply }) => {
                     router.flush();
-                    let res = router.register_client(cid, peer_addr).await;
+                    let res = router.register_client(cid, peer_addr, server_name).await;
                     let _ = reply.send(res);
                 }
             }
@@ -956,10 +1132,10 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
 
-        let mut s1_tx = conn1.open_stream(1).await.unwrap();
+        let mut s1_tx = conn1.open_stream(0).await.unwrap();
         // Opening duplicate stream ID returns AlreadyExists
-        assert_eq!(conn1.open_stream(1).await.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        let mut s2_tx = conn2.open_stream(1).await.unwrap();
+        assert_eq!(conn1.open_stream(0).await.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let mut s2_tx = conn2.open_stream(0).await.unwrap();
 
         s1_tx.write_all(b"msg-for-1001").await.unwrap();
         s1_tx.finish().await.unwrap();
@@ -969,18 +1145,18 @@ mod tests {
         let srv_c1 = server.accept().await.unwrap();
         let srv_c2 = server.accept().await.unwrap();
 
-        let mut received = FxHashMap::default();
+        let mut received = Vec::new();
         let mut srv_conns = Vec::new();
         for srv_conn in [srv_c1, srv_c2] {
             let mut st = srv_conn.accept_stream().await.unwrap();
             let mut buf = Vec::new();
             st.read_to_end(&mut buf).await.unwrap();
-            received.insert(srv_conn.cid(), buf);
+            received.push(buf);
             srv_conns.push(srv_conn);
         }
-
-        assert_eq!(received.get(&1001).unwrap(), b"msg-for-1001");
-        assert_eq!(received.get(&1002).unwrap(), b"msg-for-1002");
+        received.sort();
+        assert_eq!(received, vec![b"msg-for-1001".to_vec(), b"msg-for-1002".to_vec()]);
+        assert_ne!(srv_conns[0].cid(), srv_conns[1].cid());
 
         conn1.flush().await.unwrap();
         conn2.flush().await.unwrap();
@@ -997,7 +1173,7 @@ mod tests {
         let old_client_addr = client.local_addr().unwrap();
 
         let conn = client.connect(server_addr, 777).await.unwrap();
-        let mut s = conn.open_stream(1).await.unwrap();
+        let mut s = conn.open_stream(0).await.unwrap();
         s.write_all(b"before-migrate").await.unwrap();
         conn.flush().await.unwrap();
 
@@ -1077,18 +1253,24 @@ mod tests {
         .await
         .unwrap();
         let server_addr = server.local_addr().unwrap();
-        let client = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        let client = Endpoint::bind_with_config(
+            "127.0.0.1:0",
+            EndpointConfig {
+                handshake_timeout: Duration::from_millis(200),
+                ..EndpointConfig::default()
+            },
+        )
+        .await
+        .unwrap();
 
         let c1 = client.connect(server_addr, 1).await.unwrap();
-        let mut s1 = c1.open_stream(1).await.unwrap();
+        let mut s1 = c1.open_stream(0).await.unwrap();
         s1.write_all(b"ok").await.unwrap();
         c1.flush().await.unwrap();
         let _srv1 = server.accept().await.unwrap();
 
-        // Second CID exceeds max_connections=1 and is dropped by demux
-        let c2 = client.connect(server_addr, 2).await.unwrap();
-        let mut s2 = c2.open_stream(1).await.unwrap();
-        s2.write_all(b"rejected").await.unwrap();
+        // Second CID exceeds max_connections=1 and is dropped by demux, so handshake times out.
+        assert!(client.connect(server_addr, 2).await.is_err());
         assert!(tokio::time::timeout(Duration::from_millis(120), server.accept()).await.is_err());
     }
 
@@ -1123,10 +1305,26 @@ mod tests {
         assert!(Endpoint::bind_with_config("127.0.0.1:0", bad_cwnd).await.is_err());
     }
 
+    fn fake_initial_datagram(dcid: u64, scid: u64, len: usize) -> bytes::Bytes {
+        let mut buf = Vec::with_capacity(len.max(1200));
+        // Long Header Initial (type=0x00), fixed bit=1, pn_len=2 => 0xc1
+        buf.push(0xc1);
+        buf.extend_from_slice(&crate::quic::packet::QUIC_VERSION_1.to_be_bytes());
+        buf.push(8);
+        buf.extend_from_slice(&dcid.to_be_bytes());
+        buf.push(8);
+        buf.extend_from_slice(&scid.to_be_bytes());
+        buf.push(0); // token len = 0
+        let payload_len = len.saturating_sub(buf.len() + 2).max(20);
+        crate::quic::varint::encode_vec(payload_len as u64, &mut buf);
+        buf.resize(buf.len() + payload_len, 0);
+        bytes::Bytes::from(buf)
+    }
+
     #[tokio::test]
     async fn dispatch_datagram_routes_and_limits() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let (accept_tx, mut accept_rx) = mpsc::channel(4);
+        let (accept_tx, _accept_rx) = mpsc::channel(4);
         let config = EndpointConfig { max_connections: 1, ..EndpointConfig::default() };
         let metrics = Arc::new(EndpointMetrics::default());
         let mut router = DemuxRouter::new(
@@ -1135,26 +1333,22 @@ mod tests {
             config.clone(),
             metrics,
             BudgetPool::new(&config),
-        );
+        )
+        .unwrap();
         let src: SocketAddr = "127.0.0.1:40000".parse().unwrap();
 
         assert!(!router.dispatch(0, src, bytes::Bytes::from_static(b"bad")));
+        // Short Initial (< 1200B) is rejected per RFC 9000 §14.1.
+        assert!(!router.dispatch(0, src, fake_initial_datagram(42, 100, 200)));
 
-        let mut buf = BytesMut::new();
-        Packet { header: crate::protocol::PacketHeader { cid: 42, pn: 1 }, frames: vec![] }
-            .encode(&mut buf)
-            .unwrap();
-        let datagram = bytes::Bytes::from(buf.to_vec());
-        let mut bad_frame = buf.clone();
-        bad_frame.extend_from_slice(&[0x99]);
-        assert!(!router.dispatch(0, src, bad_frame.freeze()));
+        let datagram = fake_initial_datagram(42, 100, 1200);
 
-        // Closed route is removed and a new connection is created.
+        // Closed route is removed and a new connection route is created.
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
         router.routes.insert(42, tx);
         assert!(router.dispatch(0, src, datagram.clone()));
-        assert!(accept_rx.try_recv().is_ok());
+        assert!(router.routes.contains_key(&42));
 
         // Open route with free capacity consumes the datagram without accepting a new connection.
         let (tx, mut rx) = mpsc::channel(1);
@@ -1188,13 +1382,7 @@ mod tests {
         // max_connections reached while an open route remains.
         let (tx2, _rx2) = mpsc::channel(1);
         router.routes.insert(43, tx2);
-        let mut buf99 = BytesMut::new();
-        Packet { header: crate::protocol::PacketHeader { cid: 99, pn: 1 }, frames: vec![] }
-            .encode(&mut buf99)
-            .unwrap();
-        let dg99 = buf99.freeze();
-        // 畸形包、已有路由上的数据及路由通道满都不是接入拒绝。
-        assert_eq!(router.metrics.snapshot().connections_accepted, 1);
+        let dg99 = fake_initial_datagram(99, 101, 1200);
         assert_eq!(router.metrics.snapshot().connections_rejected, 0);
         assert!(!router.dispatch(0, src, dg99.clone()));
         assert_eq!(router.metrics.snapshot().connections_rejected, 1);
@@ -1205,48 +1393,39 @@ mod tests {
         drop(rx3);
         router.routes.insert(43, tx3);
         assert!(router.dispatch(0, src, dg99));
-        assert!(accept_rx.try_recv().is_ok());
+        assert!(router.routes.contains_key(&99));
     }
 
     #[tokio::test]
     async fn connected_client_socket_rejects_late_control_packet_inbound_route_and_allows_cid_reuse()
      {
-        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let peer_addr = peer_sock.local_addr().unwrap();
+        let server_ep = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = server_ep.local_addr().unwrap();
         let client_ep = Endpoint::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client_ep.local_addr().unwrap();
 
         let cid = 0xE103u64;
         let conn = client_ep.connect(peer_addr, cid).await.unwrap();
+        let server_conn = server_ep.accept().await.unwrap();
         drop(conn);
         // 等待 ConnectionActor 退出并关闭对应路由通道。
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        // 模拟对端在客户端 drop 后迟到/PTO 重传的 MaxStreamData 与 MaxData 控制包。
-        for (pn, frame) in [
-            (
-                10u64,
-                crate::protocol::Frame::MaxStreamData { stream_id: 1, max_offset: 2 * 1024 * 1024 },
-            ),
-            (11u64, crate::protocol::Frame::MaxData { max_offset: 4 * 1024 * 1024 }),
-        ] {
-            let mut buf = BytesMut::new();
-            Packet { header: crate::protocol::PacketHeader { cid, pn }, frames: vec![frame] }
-                .encode(&mut buf)
-                .unwrap();
-            peer_sock.send_to(&buf, client_addr).await.unwrap();
-        }
-        // 等待 demux 消化完上述控制包并将旧路由清理为 0。
+        // 服务端（connected_peer）发来迟到控制包，应触发清理已关闭路由且不被误 accept。
+        let _ = server_conn.close(0, b"late".as_slice()).await;
+        // 同时向纯客户端 socket 发送未知来源的 Initial 包，不能被误 accept 成入站路由。
+        let stray = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        stray.send_to(&fake_initial_datagram(cid, 0xABCD, 1200), client_addr).await.unwrap();
+
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         while client_ep.metrics.snapshot().active_connections != 0 {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "closed client route should be purged without accepting late control packets"
+                "closed client route should be purged without accepting late packets"
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        // 纯客户端已 connect 的 socket 不应把上述控制包误 accept 成新的入站路由。
         let snap = client_ep.metrics.snapshot();
         assert_eq!(snap.connections_accepted, 0);
         assert_eq!(snap.active_connections, 0);
@@ -1255,10 +1434,11 @@ mod tests {
         let reused = client_ep
             .connect(peer_addr, cid)
             .await
-            .expect("same CID must be reusable after late control packets on connected client");
+            .expect("same CID must be reusable after late packets on connected client");
         assert_eq!(reused.cid(), cid);
         drop(reused);
         client_ep.close().await;
+        server_ep.close().await;
     }
 
     async fn try_recv_ready(
@@ -1323,19 +1503,21 @@ mod tests {
         ep.close().await;
         assert_eq!(ep.connect(ep_addr, 1).await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 
-        // Exercise batched datagram draining in run_demux.
+        // Exercise batched datagram draining in run_demux with a real QUIC v1 connection.
         let server = Endpoint::bind("127.0.0.1:0").await.unwrap();
         let server_addr = server.local_addr().unwrap();
-        let raw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = BytesMut::new();
-        Packet { header: crate::protocol::PacketHeader { cid: 900, pn: 1 }, frames: vec![] }
-            .encode(&mut buf)
-            .unwrap();
-        for _ in 0..3 {
-            raw.send_to(&buf, server_addr).await.unwrap();
-        }
+        let client = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        let c = client.connect(server_addr, 900).await.unwrap();
+        let mut tx = c.open_bi().await.unwrap();
+        tx.write_all(b"batch-hello").await.unwrap();
+        tx.finish().await.unwrap();
         let conn = server.accept().await.unwrap();
-        assert_eq!(conn.cid(), 900);
+        let mut rx = conn.accept_stream().await.unwrap();
+        let mut got = Vec::new();
+        rx.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"batch-hello");
+        c.flush().await.unwrap();
+        client.close().await;
         server.close().await;
     }
 
@@ -1616,30 +1798,20 @@ mod tests {
             config.clone(),
             metrics.clone(),
             BudgetPool::new(&config),
-        );
+        )
+        .unwrap();
         let src: SocketAddr = "127.0.0.1:40001".parse().unwrap();
-        let datagram = |cid: u64| {
-            let mut buf = BytesMut::new();
-            Packet { header: crate::protocol::PacketHeader { cid, pn: 1 }, frames: vec![] }
-                .encode(&mut buf)
-                .unwrap();
-            bytes::Bytes::from(buf.to_vec())
-        };
+        let datagram = |cid: u64| fake_initial_datagram(cid, cid + 1000, 1200);
 
         assert!(router.dispatch(0, src, datagram(42)));
         assert_eq!(router.routes.len(), 1);
         assert_eq!(metrics.snapshot().active_connections, 1);
-        assert_eq!(metrics.snapshot().accept_backlog, 1);
 
-        // 队列已满时，未知 CID 的纯 ACK 不计入拒绝；同一 CID 的每次接入重试单独计数。
-        let mut ack = BytesMut::new();
-        Packet {
-            header: crate::protocol::PacketHeader { cid: 43, pn: 1 },
-            frames: vec![crate::protocol::Frame::ack_from_pns(1, 0, &[])],
-        }
-        .encode(&mut ack)
-        .unwrap();
-        assert!(!router.dispatch(0, src, ack.freeze()));
+        // 队列已满时，非 Initial（如 1-RTT Short Header）未知 CID 不计入拒绝；Initial 重试单独计数。
+        let mut short_pkt = vec![0x41u8];
+        short_pkt.extend_from_slice(&43u64.to_be_bytes());
+        short_pkt.resize(32, 0);
+        assert!(!router.dispatch(0, src, bytes::Bytes::from(short_pkt)));
         assert_eq!(metrics.snapshot().connections_rejected, 0);
         for attempts in 1..=2 {
             assert!(!router.dispatch(0, src, datagram(43)));
@@ -1648,20 +1820,10 @@ mod tests {
         assert_eq!(router.routes.len(), 1);
         assert!(!router.routes.contains_key(&43));
         assert_eq!(metrics.snapshot().active_connections, 1);
-        assert_eq!(metrics.snapshot().accept_backlog, 1);
-        assert_eq!(metrics.snapshot().connections_accepted, 1);
 
-        let _first = accept_rx.try_recv().unwrap();
-        metrics.accept_backlog.fetch_sub(1, Ordering::Relaxed);
-        assert!(router.dispatch(0, src, datagram(43)));
-        assert_eq!(router.routes.len(), 2);
-        assert_eq!(metrics.snapshot().active_connections, 2);
-        assert_eq!(metrics.snapshot().accept_backlog, 1);
-        assert_eq!(metrics.snapshot().connections_accepted, 2);
-
+        // 关闭 accept_rx 后不应接受新连接。
         accept_rx.close();
         assert!(!router.dispatch(0, src, datagram(44)));
         assert_eq!(metrics.snapshot().connections_rejected, 2);
-        assert_eq!(metrics.snapshot().connections_accepted, 2);
     }
 }

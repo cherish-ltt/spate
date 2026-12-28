@@ -40,10 +40,10 @@ async fn lifecycle_endpoint_close_terminates_active_connections_and_releases_por
         let cfg = quiet_config(Some(Duration::from_secs(2)));
         let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
         let conn = client.connect(addr, 0xE101).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"before-close").await.expect("write before close");
         conn.flush().await.expect("flush before close");
-        let mut heartbeat = conn.open_stream(2).await.expect("open heartbeat stream");
+        let mut heartbeat = conn.open_stream(4).await.expect("open heartbeat stream");
 
         let srv_conn = timeout(common::IO_TIMEOUT, server.accept())
             .await
@@ -81,7 +81,7 @@ async fn lifecycle_endpoint_close_terminates_active_connections_and_releases_por
             .expect("server stream write timeout")
             .expect_err("write after close must fail");
         assert_eq!(write_err.kind(), ErrorKind::BrokenPipe);
-        assert!(srv_conn.open_stream(2).await.is_err());
+        assert!(srv_conn.open_stream(0).await.is_err());
         assert!(srv_conn.flush().await.is_err());
         assert_eq!(server.stats().active_connections, 0);
         assert_eq!(server.stats().accept_backlog, 0);
@@ -125,10 +125,10 @@ async fn lifecycle_endpoint_drop_terminates_connections_even_without_idle_timeou
         let cfg = quiet_config(None);
         let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
         let conn = client.connect(addr, 0xE102).await.expect("connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"hello").await.expect("write");
         conn.flush().await.expect("flush");
-        let mut heartbeat = conn.open_stream(2).await.expect("open heartbeat stream");
+        let mut heartbeat = conn.open_stream(4).await.expect("open heartbeat stream");
         let srv_conn = timeout(common::IO_TIMEOUT, server.accept())
             .await
             .expect("accept timeout")
@@ -214,10 +214,10 @@ async fn lifecycle_fatal_recv_error_terminates_all_routes_on_endpoint() {
         });
         let conn1 = client.connect(addr, 0xE10A).await.expect("connect 1");
         let conn2 = client.connect(addr, 0xE10B).await.expect("connect 2");
-        let mut stream1 = conn1.open_stream(1).await.expect("stream1");
-        let mut stream2 = conn2.open_stream(1).await.expect("stream2");
-        let mut hb1 = conn1.open_stream(2).await.expect("heartbeat1");
-        let mut hb2 = conn2.open_stream(2).await.expect("heartbeat2");
+        let mut stream1 = conn1.open_stream(0).await.expect("stream1");
+        let mut stream2 = conn2.open_stream(0).await.expect("stream2");
+        let mut hb1 = conn1.open_stream(4).await.expect("heartbeat1");
+        let mut hb2 = conn2.open_stream(4).await.expect("heartbeat2");
         stream1.write_all(b"a").await.expect("write a");
         stream2.write_all(b"b").await.expect("write b");
         conn1.flush().await.expect("flush1");
@@ -287,7 +287,7 @@ async fn lifecycle_connection_drop_closes_streams_and_allows_cid_reuse() {
         let conn = client.connect(addr, 0xE103).await.expect("connect");
         let duplicate = client.connect(addr, 0xE103).await.expect_err("duplicate live CID");
         assert_eq!(duplicate.kind(), ErrorKind::AlreadyExists);
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"warm").await.expect("write warm");
         conn.flush().await.expect("flush warm");
         let srv_conn = timeout(common::IO_TIMEOUT, server.accept())
@@ -325,7 +325,7 @@ async fn lifecycle_connection_drop_closes_streams_and_allows_cid_reuse() {
 
         let conn2 =
             client.connect(addr, 0xE103).await.expect("same CID must be reusable after drop");
-        let mut stream2 = conn2.open_stream(1).await.expect("open reused stream");
+        let mut stream2 = conn2.open_stream(0).await.expect("open reused stream");
         stream2.write_all(b"reused").await.expect("write reused");
         stream2.finish().await.expect("finish reused");
         conn2.flush().await.expect("flush reused");
@@ -333,7 +333,7 @@ async fn lifecycle_connection_drop_closes_streams_and_allows_cid_reuse() {
             .await
             .expect("reaccept timeout")
             .expect("reaccept");
-        assert_eq!(srv_conn2.cid(), 0xE103);
+        assert_ne!(srv_conn2.cid(), 0);
         let mut srv_stream2 = timeout(common::IO_TIMEOUT, srv_conn2.accept_stream())
             .await
             .expect("reaccept stream timeout")
@@ -354,8 +354,8 @@ async fn lifecycle_stream_finish_and_zero_length_io_contract() {
         let cfg = quiet_config(Some(Duration::from_secs(10)));
         let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
         let conn = client.connect(addr, 0xE104).await.expect("connect");
-        let mut stream = conn.open_stream(42).await.expect("open stream");
-        assert_eq!(stream.stream_id(), 42);
+        let mut stream = conn.open_stream(40).await.expect("open stream");
+        assert_eq!(stream.stream_id(), 40);
         assert_eq!(stream.write(&[]).await.expect("zero-length write"), 0);
         let mut empty = [0u8; 0];
         assert_eq!(stream.read(&mut empty).await.expect("zero-length read"), 0);
@@ -375,7 +375,7 @@ async fn lifecycle_stream_finish_and_zero_length_io_contract() {
             .await
             .expect("stream timeout")
             .expect("stream");
-        assert_eq!(srv_stream.stream_id(), 42);
+        assert_eq!(srv_stream.stream_id(), 40);
         let mut payload = Vec::new();
         srv_stream.read_to_end(&mut payload).await.expect("server read payload");
         assert_eq!(payload, b"payload");
@@ -405,7 +405,7 @@ async fn lifecycle_flush_is_immediate_when_idle_and_wakes_on_close() {
         let client_cfg = EndpointConfig { outbound_filter: Some(filter), ..server_cfg.clone() };
         let (server, client, addr) = common::bind_pair(server_cfg, client_cfg).await;
         let conn = client.connect(addr, 0xE105).await.expect("connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"warm").await.expect("write warm");
         conn.flush().await.expect("flush warm");
         let srv_conn = timeout(common::IO_TIMEOUT, server.accept())
@@ -426,9 +426,7 @@ async fn lifecycle_flush_is_immediate_when_idle_and_wakes_on_close() {
             .expect("idle flush");
 
         drop_outbound.store(true, Ordering::Relaxed);
-        let mut unacked = conn.open_stream(2).await.expect("open unacked stream");
-        // 暂不写应用数据，单独发出的 MaxStreamData 也占用在途窗口。
-        wait_until(|| conn.stats().inflight_bytes > 0, "未确认的流控帧").await;
+        let mut unacked = conn.open_stream(4).await.expect("open unacked stream");
         assert_eq!(conn.stats().send_buffered_bytes, 0);
         assert_eq!(conn.stats().active_streams, 2);
         unacked.write_all(b"unacked").await.expect("write unacked");
@@ -448,7 +446,7 @@ async fn lifecycle_flush_is_immediate_when_idle_and_wakes_on_close() {
         assert_eq!(conn.stats().active_streams, 0);
         assert_eq!(conn.stats().inflight_bytes, 0);
         assert!(conn.flush().await.is_err());
-        assert!(conn.open_stream(3).await.is_err());
+        assert!(conn.open_stream(8).await.is_err());
         assert!(conn.migrate("127.0.0.1:0".parse().expect("loopback")).await.is_err());
         conn.close(0, b"again".as_slice()).await.expect("close is idempotent");
         client.close().await;
@@ -473,7 +471,7 @@ async fn lifecycle_migrate_socket_directly_preserves_stream_and_updates_peer() {
             (server, srv_conn, first.to_vec(), second)
         });
         let conn = client.connect(addr, 0xE106).await.expect("connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"before-").await.expect("write before");
         conn.flush().await.expect("flush before");
 
@@ -513,7 +511,7 @@ async fn lifecycle_migrate_failure_keeps_connection_usable_and_closed_migrate_er
             (server, srv_conn, data)
         });
         let conn = client.connect(addr, 0xE107).await.expect("connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"first-").await.expect("write first");
         conn.flush().await.expect("flush first");
 
@@ -547,22 +545,34 @@ async fn lifecycle_migrate_failure_keeps_connection_usable_and_closed_migrate_er
     .expect("migrate failure recovery test timed out");
 }
 
+async fn connect_blackhole_budget(
+    cid: u64,
+) -> (Endpoint, Endpoint, spate_udp::Connection, spate_udp::Connection) {
+    let blackhole = Arc::new(AtomicBool::new(false));
+    let flag = blackhole.clone();
+    let cfg = EndpointConfig {
+        global_buffer_bytes: 128 * 1024,
+        send_budget_ratio: 50,
+        max_connections: 1,
+        max_send_buffer_bytes: Some(64 * 1024),
+        max_conn_recv_bytes: Some(64 * 1024),
+        outbound_filter: Some(Arc::new(move |_, _| !flag.load(Ordering::Relaxed))),
+        ..quiet_config(Some(Duration::from_secs(30)))
+    };
+    let server = Endpoint::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = server.local_addr().expect("server addr");
+    let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
+    let conn = client.connect(addr, cid).await.expect("connect");
+    let srv_conn = server.accept().await.expect("accept");
+    blackhole.store(true, Ordering::Relaxed);
+    (server, client, conn, srv_conn)
+}
+
 #[tokio::test]
 async fn lifecycle_blocked_writer_wakes_when_endpoint_closes() {
     timeout(Duration::from_secs(15), async {
-        let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");
-        let raw_addr = raw.local_addr().expect("raw addr");
-        let cfg = EndpointConfig {
-            global_buffer_bytes: 128 * 1024,
-            send_budget_ratio: 50,
-            max_connections: 1,
-            max_send_buffer_bytes: Some(64 * 1024),
-            max_conn_recv_bytes: Some(64 * 1024),
-            ..quiet_config(Some(Duration::from_secs(30)))
-        };
-        let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
-        let conn = client.connect(raw_addr, 0xE108).await.expect("connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let (server, client, conn, _srv) = connect_blackhole_budget(0xE108).await;
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         let payload = vec![0x5Au8; 256 * 1024];
         let mut task = tokio::spawn(async move { stream.write_all(&payload).await });
         wait_until(|| conn.stats().send_buffered_bytes == 64 * 1024, "writer to fill send budget")
@@ -578,7 +588,7 @@ async fn lifecycle_blocked_writer_wakes_when_endpoint_closes() {
             .expect("writer task panicked")
             .expect_err("blocked writer must fail after endpoint close");
         assert_eq!(err.kind(), ErrorKind::BrokenPipe);
-        drop(raw);
+        server.close().await;
     })
     .await
     .expect("endpoint close blocked writer test timed out");
@@ -587,19 +597,8 @@ async fn lifecycle_blocked_writer_wakes_when_endpoint_closes() {
 #[tokio::test]
 async fn lifecycle_blocked_writer_wakes_when_connection_drops() {
     timeout(Duration::from_secs(15), async {
-        let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");
-        let raw_addr = raw.local_addr().expect("raw addr");
-        let cfg = EndpointConfig {
-            global_buffer_bytes: 128 * 1024,
-            send_budget_ratio: 50,
-            max_connections: 1,
-            max_send_buffer_bytes: Some(64 * 1024),
-            max_conn_recv_bytes: Some(64 * 1024),
-            ..quiet_config(Some(Duration::from_secs(30)))
-        };
-        let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
-        let conn = client.connect(raw_addr, 0xE10B).await.expect("connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let (server, client, conn, _srv) = connect_blackhole_budget(0xE10B).await;
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         let payload = vec![0x5Au8; 256 * 1024];
         let mut task = tokio::spawn(async move { stream.write_all(&payload).await });
         wait_until(|| conn.stats().send_buffered_bytes == 64 * 1024, "writer to fill send budget")
@@ -616,7 +615,7 @@ async fn lifecycle_blocked_writer_wakes_when_connection_drops() {
             .expect_err("blocked writer must fail after connection drop");
         assert_eq!(err.kind(), ErrorKind::BrokenPipe);
         client.close().await;
-        drop(raw);
+        server.close().await;
     })
     .await
     .expect("connection drop blocked writer test timed out");
@@ -625,19 +624,8 @@ async fn lifecycle_blocked_writer_wakes_when_connection_drops() {
 #[tokio::test]
 async fn lifecycle_blocked_writer_wakes_when_endpoint_drops() {
     timeout(Duration::from_secs(15), async {
-        let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");
-        let raw_addr = raw.local_addr().expect("raw addr");
-        let cfg = EndpointConfig {
-            global_buffer_bytes: 128 * 1024,
-            send_budget_ratio: 50,
-            max_connections: 1,
-            max_send_buffer_bytes: Some(64 * 1024),
-            max_conn_recv_bytes: Some(64 * 1024),
-            ..quiet_config(Some(Duration::from_secs(30)))
-        };
-        let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
-        let conn = client.connect(raw_addr, 0xE10C).await.expect("connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let (server, client, conn, _srv) = connect_blackhole_budget(0xE10C).await;
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         let payload = vec![0x5Au8; 256 * 1024];
         let mut task = tokio::spawn(async move { stream.write_all(&payload).await });
         wait_until(|| conn.stats().send_buffered_bytes == 64 * 1024, "writer to fill send budget")
@@ -654,7 +642,7 @@ async fn lifecycle_blocked_writer_wakes_when_endpoint_drops() {
             .expect_err("blocked writer must fail after endpoint drop");
         assert_eq!(err.kind(), ErrorKind::BrokenPipe);
         drop(conn);
-        drop(raw);
+        server.close().await;
     })
     .await
     .expect("endpoint drop blocked writer test timed out");
@@ -669,21 +657,18 @@ async fn lifecycle_stats_initial_transfer_and_closed_state() {
         let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
         let conn = client.connect(addr, 0xE109).await.expect("connect");
         let initial = conn.stats();
-        assert_eq!(initial.packets_sent, 0);
-        assert_eq!(initial.packets_received, 0);
-        assert_eq!(initial.bytes_sent, 0);
-        assert_eq!(initial.bytes_received, 0);
+        // QUIC TLS handshake exchanges Initial + Handshake packets before connect() returns.
+        assert!(initial.packets_sent >= 1);
+        assert!(initial.packets_received >= 1);
         assert_eq!(initial.packets_retransmitted, 0);
         assert_eq!(initial.migrations, 0);
-        assert_eq!(initial.srtt_us, 0);
-        assert_eq!(initial.min_rtt_us, 0);
         assert_eq!(initial.active_streams, 0);
         assert_eq!(initial.cwnd_bytes, initial_cwnd_bytes);
         assert_eq!(initial.send_buffered_bytes, 0);
         assert_eq!(initial.recv_buffered_bytes, 0);
 
         let payload = common::make_payload(0xE109, 8 * 1024);
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(&payload).await.expect("write payload");
         stream.finish().await.expect("finish");
         conn.flush().await.expect("flush payload");
@@ -747,7 +732,7 @@ async fn lifecycle_stats_pmtu_tracks_probe_ack_and_migration() {
         let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
         let conn = client.connect(addr, 0xE10A).await.unwrap();
         assert_eq!(conn.stats().pmtu_chunk_size, 1200);
-        let mut tx = conn.open_stream(1).await.unwrap();
+        let mut tx = conn.open_stream(0).await.unwrap();
         tx.write_all(b"open").await.unwrap();
         let peer = server.accept().await.unwrap();
         let mut rx = peer.accept_stream().await.unwrap();

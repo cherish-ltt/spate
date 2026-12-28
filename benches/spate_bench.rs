@@ -74,7 +74,7 @@ async fn transfer_stream(payload: Arc<Vec<u8>>, loss_rate: f64, seed: u64) -> us
     });
 
     let client_conn = client.connect(server_addr, 0x50_0000).await.unwrap();
-    let mut client_stream = client_conn.open_stream(1).await.unwrap();
+    let mut client_stream = client_conn.open_stream(0).await.unwrap();
     client_stream.write_all(&payload).await.unwrap();
     client_stream.finish().await.unwrap();
     client_conn.flush().await.unwrap();
@@ -161,7 +161,7 @@ async fn rtt_echo_once(rtt: Duration) -> usize {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
     let conn = client.connect(proxy.addr, 0x5254_5403).await.unwrap();
-    let mut stream = conn.open_stream(1).await.unwrap();
+    let mut stream = conn.open_stream(0).await.unwrap();
     for chunk in payload.chunks(1024) {
         stream.write_all(chunk).await.unwrap();
     }
@@ -196,7 +196,7 @@ async fn rtt_bulk_once(rtt: Duration) -> usize {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
     let conn = client.connect(proxy.addr, 0x5254_5404).await.unwrap();
-    let mut stream = conn.open_stream(1).await.unwrap();
+    let mut stream = conn.open_stream(0).await.unwrap();
     stream.write_all(&payload).await.unwrap();
     stream.finish().await.unwrap();
     conn.flush().await.unwrap();
@@ -234,7 +234,7 @@ async fn rtt_internet_mtu_bulk_once(rtt: Duration, total_bytes: usize) -> usize 
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
     let conn = client.connect(proxy.addr, 0x5254_5405).await.unwrap();
-    let mut stream = conn.open_stream(1).await.unwrap();
+    let mut stream = conn.open_stream(0).await.unwrap();
     stream.write_all(&payload).await.unwrap();
     stream.finish().await.unwrap();
     conn.flush().await.unwrap();

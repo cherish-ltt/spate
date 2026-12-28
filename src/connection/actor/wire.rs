@@ -1,22 +1,35 @@
-use std::io::{self, IoSlice};
+use std::io;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use bytes::{Bytes, BytesMut};
-use socket2::SockRef;
-use tokio::io::Interest;
+use bytes::Bytes;
 
 use super::ConnectionActor;
 use crate::connection::handle::validate_close_reason;
 use crate::connection::pmtu::PmtuState;
-use crate::protocol::{
-    FRAME_TYPE_PMTU_PROBE, FRAME_TYPE_STREAM, Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet,
-    PacketHeader,
-};
+use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN, Packet, PacketHeader};
+use crate::quic::frame as qframe;
+use crate::quic::packet as qpkt;
 use crate::udp_batch::{BatchSendItem, UDP_TX_BATCH_MAX, try_send_batch};
 
-/// Maximum single ACK frame wire size (header + up to 64 varint ranges + 128-bit bitmap).
+/// Maximum single ACK frame wire size.
 pub(super) const MAX_ACK_WIRE_LEN: usize = 1200;
+
+/// Conservative 1-RTT overhead (Short Header 11B + Stream Frame header ~8B + 16B AEAD Tag = 35B).
+pub(super) const QUIC_1RTT_OVERHEAD: usize = 35;
+
+/// Worst-case QUIC 1-RTT Short Header (1B flags + 8B DCID + 4B PN) + 16B AEAD tag = 29B.
+pub(super) const QUIC_1RTT_HDR_AND_TAG_MAX: usize = 1 + 8 + 4 + 16;
+
+/// Returns the maximum QUIC 1-RTT plaintext frame budget that fits within the current PMTU
+/// (`chunk_size + QUIC_1RTT_OVERHEAD`, capped at `MAX_DATAGRAM_SIZE`) after adding Short Header
+/// and 16B AEAD tag.
+#[inline]
+pub(super) fn max_1rtt_frames_budget(chunk_size: usize) -> usize {
+    (chunk_size + QUIC_1RTT_OVERHEAD)
+        .min(MAX_DATAGRAM_SIZE)
+        .saturating_sub(QUIC_1RTT_HDR_AND_TAG_MAX)
+}
 
 #[cfg(unix)]
 #[inline]
@@ -30,32 +43,43 @@ fn is_emsgsize(_err: &io::Error) -> bool {
     false
 }
 
-#[inline]
-pub(super) fn stream_wire_header(
-    pkt: PacketHeader,
-    stream_id: u64,
-    offset: u64,
-    len: u16,
-) -> [u8; 35] {
-    let mut hdr = [0u8; 35];
-    hdr[0..8].copy_from_slice(&pkt.cid.to_be_bytes());
-    hdr[8..16].copy_from_slice(&pkt.pn.to_be_bytes());
-    hdr[16] = FRAME_TYPE_STREAM;
-    hdr[17..25].copy_from_slice(&stream_id.to_be_bytes());
-    hdr[25..33].copy_from_slice(&offset.to_be_bytes());
-    hdr[33..35].copy_from_slice(&len.to_be_bytes());
-    hdr
+/// Encodes an internal Spate [`Frame`] into standard RFC 9000 QUIC v1 wire bytes in `out`.
+pub(super) fn encode_frame_quic(frame: &Frame, include_stream_len: bool, out: &mut Vec<u8>) {
+    match frame {
+        Frame::Stream { stream_id, offset, data } => {
+            let fin = data.is_empty();
+            qframe::encode_stream(out, *stream_id, *offset, data, fin, include_stream_len);
+        },
+        Frame::MaxData { max_offset } => qframe::encode_max_data(out, *max_offset),
+        Frame::MaxStreamData { stream_id, max_offset } => {
+            qframe::encode_max_stream_data(out, *stream_id, *max_offset);
+        },
+        Frame::StopSending { stream_id } => qframe::encode_stop_sending(out, *stream_id, 0),
+        Frame::WindowProbe { stream_id } => {
+            // Stream 0 is a valid RFC 9000 §2.1 client-initiated bidirectional stream ID; always
+            // emit STREAM_DATA_BLOCKED so stream 0 receives MAX_STREAM_DATA as well as MAX_DATA.
+            qframe::encode_stream_data_blocked(out, *stream_id, 0);
+        },
+        Frame::ConnectionClose { error_code, reason } => {
+            qframe::encode_connection_close_app(out, u64::from(*error_code), reason);
+        },
+        Frame::PmtuProbe { padding } => {
+            qframe::encode_ping(out);
+            let pad = (*padding as usize).min(MAX_DATAGRAM_SIZE.saturating_sub(out.len() + 32));
+            out.resize(out.len() + pad, 0);
+        },
+        Frame::Ack { largest_acked, ack_delay_us, first_range, ranges, .. } => {
+            qframe::encode_ack(out, *largest_acked, *ack_delay_us, *first_range, ranges);
+        },
+        Frame::FecParity { .. } => {
+            // Non-standard FEC frames are never emitted on standard QUIC v1 wire.
+        },
+    }
 }
 
 impl ConnectionActor {
     #[inline]
-    fn record_transport_send_error(&mut self, err: &io::Error) {
-        // On Linux, sending on a connected UDP socket consumes the kernel's queued ICMP
-        // `ECONNREFUSED` (`SO_ERROR`), which would otherwise prevent `run_demux`'s `recv`
-        // from observing the fatal error. Propagate it only after the peer has previously
-        // communicated (`pkts_recv > 0`) or during active transport recovery, so initial
-        // pre-handshake writes (e.g., to an unreachable port before any peer response)
-        // preserve existing non-fatal behavior until `run_demux` or caller timeout handles it.
+    pub(super) fn record_transport_send_error(&mut self, err: &io::Error) {
         if self.is_connected
             && matches!(err.kind(), io::ErrorKind::ConnectionRefused)
             && self.metrics.pkts_recv.load(Ordering::Relaxed) > 0
@@ -69,17 +93,110 @@ impl ConnectionActor {
         }
     }
 
-    pub(super) async fn emit_control_batch(&mut self, frames: Vec<Frame>, now: Instant) {
+    /// Sends all pending Initial / Handshake QUIC datagrams produced by `self.quic`.
+    pub(super) async fn flush_handshake_datagrams(&mut self, now: Instant) {
+        let datagrams = self.quic.build_handshake_datagrams(now);
+        for dg in datagrams {
+            self.send_slice_raw(&dg, now, true).await;
+        }
+    }
+
+    /// Sends a single 1-RTT packet carrying `PATH_CHALLENGE` (used right after client migration).
+    pub(super) async fn send_path_challenge(&mut self, token: [u8; 8], now: Instant) {
+        if !self.quic.has_app_keys() {
+            return;
+        }
         let pn = self.reliability.alloc_pn();
-        if self.filter_allows_pkt(pn, &frames, &[]) {
-            let mut wire = [0u8; MAX_DATAGRAM_SIZE];
-            wire[..8].copy_from_slice(&self.cid.to_be_bytes());
-            wire[8..16].copy_from_slice(&pn.to_be_bytes());
-            let mut pos = 16usize;
+        let mut wire = std::mem::take(&mut self.wire_scratch);
+        wire.clear();
+        let (start, pn_off, pn_len) = qpkt::begin_short_packet(
+            &mut wire,
+            self.quic.peer_cid,
+            pn,
+            self.reliability.largest_acked_pn_opt(),
+            self.quic.key_phase,
+        );
+        qframe::encode_path_challenge(&mut wire, token);
+        if let Some(keys) = self.quic.app_keys.as_ref() {
+            qpkt::seal_short_packet_in_place(
+                &mut wire,
+                start,
+                pn_off,
+                pn_len,
+                pn,
+                keys.local.packet.as_ref(),
+                keys.local.header.as_ref(),
+            );
+            self.send_slice_raw(&wire, now, true).await;
+        }
+        self.wire_scratch = wire;
+    }
+
+    /// Sends one or more `MAX_STREAMS` (0x12 / 0x13) frames in a single 1-RTT packet.
+    pub(super) async fn send_max_streams_frames(&mut self, updates: &[(bool, u64)], now: Instant) {
+        if !self.quic.has_app_keys() || updates.is_empty() {
+            return;
+        }
+        let pn = self.reliability.alloc_pn();
+        let mut wire = std::mem::take(&mut self.wire_scratch);
+        wire.clear();
+        let (start, pn_off, pn_len) = qpkt::begin_short_packet(
+            &mut wire,
+            self.quic.peer_cid,
+            pn,
+            self.reliability.largest_acked_pn_opt(),
+            self.quic.key_phase,
+        );
+        for &(bidi, limit) in updates {
+            qframe::encode_max_streams(&mut wire, bidi, limit);
+        }
+        if let Some(keys) = self.quic.app_keys.as_ref() {
+            qpkt::seal_short_packet_in_place(
+                &mut wire,
+                start,
+                pn_off,
+                pn_len,
+                pn,
+                keys.local.packet.as_ref(),
+                keys.local.header.as_ref(),
+            );
+            self.send_slice_raw(&wire, now, true).await;
+        }
+        self.wire_scratch = wire;
+    }
+
+    pub(super) async fn emit_control_batch(&mut self, frames: Vec<Frame>, now: Instant) {
+        if !self.quic.has_app_keys() {
+            self.reliability.recycle_frame_vec(frames);
+            return;
+        }
+        let pn = self.reliability.alloc_pn();
+        if self.filter_allows_pkt(pn, &frames) {
+            let mut wire = std::mem::take(&mut self.wire_scratch);
+            wire.clear();
+            let (start, pn_off, pn_len) = qpkt::begin_short_packet(
+                &mut wire,
+                self.quic.peer_cid,
+                pn,
+                self.reliability.largest_acked_pn_opt(),
+                self.quic.key_phase,
+            );
             for ctrl in &frames {
-                pos += ctrl.put_control_wire(&mut wire[pos..]);
+                encode_frame_quic(ctrl, true, &mut wire);
             }
-            self.send_slice_raw(&wire[..pos], now, true).await;
+            if let Some(keys) = self.quic.app_keys.as_ref() {
+                qpkt::seal_short_packet_in_place(
+                    &mut wire,
+                    start,
+                    pn_off,
+                    pn_len,
+                    pn,
+                    keys.local.packet.as_ref(),
+                    keys.local.header.as_ref(),
+                );
+                self.send_slice_raw(&wire, now, true).await;
+            }
+            self.wire_scratch = wire;
         }
         self.reliability.on_packet_sent(pn, now, frames);
     }
@@ -99,7 +216,7 @@ impl ConnectionActor {
                 Ok(n) if n > 0 => {
                     for item in &items[idx..idx + n] {
                         pkts_sent += 1;
-                        bytes_sent += (35 + item.payload.len()) as u64;
+                        bytes_sent += item.0.len() as u64;
                     }
                     idx += n;
                 },
@@ -119,6 +236,9 @@ impl ConnectionActor {
     }
 
     pub(super) async fn emit_single_frame(&mut self, frame: Frame, now: Instant, count_retx: bool) {
+        if !self.quic.has_app_keys() {
+            return;
+        }
         if count_retx {
             self.metrics.retx.fetch_add(1, Ordering::Relaxed);
         }
@@ -142,49 +262,117 @@ impl ConnectionActor {
         let pn = self.reliability.alloc_pn();
         let pkt = Packet {
             header: PacketHeader { cid: self.cid, pn },
-            frames: vec![Frame::ConnectionClose { error_code, reason }],
+            frames: vec![Frame::ConnectionClose { error_code, reason: reason.clone() }],
         };
         if self.config.outbound_filter.as_ref().is_some_and(|f| !f(&pkt, self.peer_addr)) {
             return Ok(());
         }
-        self.send_buf.clear();
-        pkt.encode(&mut self.send_buf).expect("validated close packet encodes");
         drop(pkt);
+        let Some(wire) = self.quic.build_close_packet(
+            true,
+            u64::from(error_code),
+            &reason,
+            pn,
+            self.reliability.largest_acked_pn_opt(),
+        ) else {
+            return Ok(());
+        };
         if self.is_connected {
-            self.socket.send(&self.send_buf).await?;
+            self.socket.send(&wire).await?;
         } else {
-            self.socket.send_to(&self.send_buf, self.peer_addr).await?;
+            self.socket.send_to(&wire, self.peer_addr).await?;
         }
-        self.record_wire_sent(self.send_buf.len(), now, true);
+        self.record_wire_sent(wire.len(), now, true);
         Ok(())
     }
 
+    /// Sends a transport-level `CONNECTION_CLOSE (0x1c)` (used for TLS / protocol errors).
+    #[cold]
+    pub(super) async fn send_transport_close(
+        &mut self,
+        error_code: u64,
+        reason: &[u8],
+        now: Instant,
+    ) {
+        let pn = self.reliability.alloc_pn();
+        if let Some(wire) = self.quic.build_close_packet(
+            false,
+            error_code,
+            reason,
+            pn,
+            self.reliability.largest_acked_pn_opt(),
+        ) {
+            self.send_slice_raw(&wire, now, false).await;
+        }
+    }
+
     pub(super) async fn flush_pending_acks(&mut self, now: Instant) {
-        let max_payload = (self.pmtu.chunk_size + 19).min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN);
-        let max_ack = max_payload.min(MAX_ACK_WIRE_LEN);
-        let mut wire = [0u8; MAX_DATAGRAM_SIZE];
-        let Some(ack_len) = self.reliability.encode_ack_wire(now, max_ack, &mut wire[16..]) else {
+        if !self.quic.has_app_keys() {
             return;
-        };
-        let mut pos = 16 + ack_len;
-        let max_total = PACKET_HEADER_LEN + max_payload;
+        }
+        let has_extra_quic =
+            self.quic.handshake_done_to_send || !self.pending_path_responses.is_empty();
+        if !self.reliability.has_pending_acks() && !has_extra_quic {
+            return;
+        }
+        let max_udp = (self.pmtu.chunk_size + QUIC_1RTT_OVERHEAD)
+            .clamp(qpkt::MIN_INITIAL_DATAGRAM_LEN, MAX_DATAGRAM_SIZE);
+        let max_payload = max_udp.saturating_sub(QUIC_1RTT_HDR_AND_TAG_MAX);
+        let max_ack = max_payload.min(MAX_ACK_WIRE_LEN);
+        let mut wire = std::mem::take(&mut self.wire_scratch);
+        wire.clear();
+        let pn = self.reliability.alloc_pn();
+        let (start, pn_off, pn_len) = qpkt::begin_short_packet(
+            &mut wire,
+            self.quic.peer_cid,
+            pn,
+            self.reliability.largest_acked_pn_opt(),
+            self.quic.key_phase,
+        );
+        let wrote_ack =
+            self.reliability.encode_quic_ack(now, max_ack, self.local_ack_delay_exp, &mut wire);
+        let mut ack_eliciting = false;
+        if self.quic.handshake_done_to_send {
+            qframe::encode_handshake_done(&mut wire);
+            self.quic.handshake_done_to_send = false;
+            ack_eliciting = true;
+        }
+        while let Some(token) = self.pending_path_responses.pop() {
+            qframe::encode_path_response(&mut wire, token);
+            ack_eliciting = true;
+        }
         let mut reliable_ctrl = self.reliability.frame_vec();
-        while max_total.saturating_sub(pos) >= 17
+        let max_pt_end = max_udp.saturating_sub(16);
+        while max_pt_end.saturating_sub(wire.len()) >= 20
             && let Some(ctrl) = self.pop_pending_control_frame()
         {
-            pos += ctrl.put_control_wire(&mut wire[pos..]);
+            encode_frame_quic(&ctrl, true, &mut wire);
             if ctrl.is_ack_eliciting() {
                 reliable_ctrl.push(ctrl);
+                ack_eliciting = true;
             }
         }
-        let pn = self.reliability.alloc_pn();
-        wire[..8].copy_from_slice(&self.cid.to_be_bytes());
-        wire[8..16].copy_from_slice(&pn.to_be_bytes());
-        let has_reliable = !reliable_ctrl.is_empty();
-        if self.filter_allows_pkt(pn, &[], &wire[16..pos]) {
-            self.send_slice_raw(&wire[..pos], now, has_reliable).await;
+        if !wrote_ack && !ack_eliciting {
+            self.wire_scratch = wire;
+            self.reliability.recycle_frame_vec(reliable_ctrl);
+            return;
         }
-        if has_reliable {
+        if self.filter_allows_pkt(pn, &reliable_ctrl)
+            && let Some(keys) = self.quic.app_keys.as_ref()
+        {
+            qpkt::seal_short_packet_in_place(
+                &mut wire,
+                start,
+                pn_off,
+                pn_len,
+                pn,
+                keys.local.packet.as_ref(),
+                keys.local.header.as_ref(),
+            );
+            self.send_slice_raw(&wire, now, ack_eliciting).await;
+        }
+        self.wire_scratch = wire;
+        if !reliable_ctrl.is_empty() {
             self.reliability.on_packet_sent(pn, now, reliable_ctrl);
             self.sync_inflight_bytes();
         } else {
@@ -192,10 +380,11 @@ impl ConnectionActor {
         }
     }
 
-    /// Emits an isolated non-business `Frame::PmtuProbe` packet if PMTU probing is eligible.
-    /// Never enters `inflight_packets`, never triggers retransmission, and immediately stops
-    /// probing if the OS rejects the datagram with `EMSGSIZE` (DF bit set).
+    /// Emits an isolated standard QUIC DPLPMTUD probe (`PING + PADDING`) if eligible.
     pub(super) async fn maybe_send_pmtu_probe(&mut self, now: Instant) {
+        if !self.quic.has_app_keys() {
+            return;
+        }
         let Some(target) =
             self.pmtu.next_target(self.reliability.loss_ewma, self.reliability.is_congested())
         else {
@@ -205,48 +394,70 @@ impl ConnectionActor {
             return;
         }
         let padding = PmtuState::probe_padding_for(target);
-        let total = PACKET_HEADER_LEN + 3 + padding as usize;
         let pn = self.reliability.alloc_pn();
         let frame = Frame::PmtuProbe { padding };
-        if !self.filter_allows_pkt(pn, std::slice::from_ref(&frame), &[]) {
+        if !self.filter_allows_pkt(pn, std::slice::from_ref(&frame)) {
             self.pmtu.record_probe_sent(pn, target, now);
             return;
         }
-        let mut wire = [0u8; MAX_DATAGRAM_SIZE];
-        wire[..8].copy_from_slice(&self.cid.to_be_bytes());
-        wire[8..16].copy_from_slice(&pn.to_be_bytes());
-        wire[16] = FRAME_TYPE_PMTU_PROBE;
-        wire[17..19].copy_from_slice(&padding.to_be_bytes());
-        let res = if self.is_connected {
-            self.socket.try_send(&wire[..total])
-        } else {
-            self.socket.try_send_to(&wire[..total], self.peer_addr)
-        };
-        match res {
-            Ok(_) => {
-                self.record_wire_sent(total, now, false);
-                self.pmtu.record_probe_sent(pn, target, now);
-            },
-            Err(ref e) if is_emsgsize(e) => {
-                self.pmtu.on_emsgsize(target);
-            },
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let res2 = if self.is_connected {
-                    self.socket.send(&wire[..total]).await
-                } else {
-                    self.socket.send_to(&wire[..total], self.peer_addr).await
-                };
-                match res2 {
-                    Ok(_) => {
-                        self.record_wire_sent(total, now, false);
-                        self.pmtu.record_probe_sent(pn, target, now);
-                    },
-                    Err(ref e2) if is_emsgsize(e2) => self.pmtu.on_emsgsize(target),
-                    Err(e2) => self.record_transport_send_error(&e2),
-                }
-            },
-            Err(e) => self.record_transport_send_error(&e),
+        let target_total = (PACKET_HEADER_LEN + 3 + padding as usize).min(MAX_DATAGRAM_SIZE);
+        let mut wire = std::mem::take(&mut self.wire_scratch);
+        wire.clear();
+        let (start, pn_off, pn_len) = qpkt::begin_short_packet(
+            &mut wire,
+            self.quic.peer_cid,
+            pn,
+            self.reliability.largest_acked_pn_opt(),
+            self.quic.key_phase,
+        );
+        qframe::encode_ping(&mut wire);
+        let pad_target = target_total.saturating_sub(16);
+        if wire.len() < pad_target {
+            wire.resize(pad_target, 0);
         }
+        if let Some(keys) = self.quic.app_keys.as_ref() {
+            qpkt::seal_short_packet_in_place(
+                &mut wire,
+                start,
+                pn_off,
+                pn_len,
+                pn,
+                keys.local.packet.as_ref(),
+                keys.local.header.as_ref(),
+            );
+            let total = wire.len();
+            let res = if self.is_connected {
+                self.socket.try_send(&wire)
+            } else {
+                self.socket.try_send_to(&wire, self.peer_addr)
+            };
+            match res {
+                Ok(_) => {
+                    self.record_wire_sent(total, now, false);
+                    self.pmtu.record_probe_sent(pn, target, now);
+                },
+                Err(ref e) if is_emsgsize(e) => {
+                    self.pmtu.on_emsgsize(target);
+                },
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let res2 = if self.is_connected {
+                        self.socket.send(&wire).await
+                    } else {
+                        self.socket.send_to(&wire, self.peer_addr).await
+                    };
+                    match res2 {
+                        Ok(_) => {
+                            self.record_wire_sent(total, now, false);
+                            self.pmtu.record_probe_sent(pn, target, now);
+                        },
+                        Err(ref e2) if is_emsgsize(e2) => self.pmtu.on_emsgsize(target),
+                        Err(e2) => self.record_transport_send_error(&e2),
+                    }
+                },
+                Err(e) => self.record_transport_send_error(&e),
+            }
+        }
+        self.wire_scratch = wire;
     }
 
     pub(super) async fn send_raw_packet_with_activity(
@@ -255,23 +466,39 @@ impl ConnectionActor {
         now: Instant,
         refresh_activity: bool,
     ) {
+        if !self.quic.has_app_keys() {
+            return;
+        }
         if self.config.outbound_filter.as_ref().is_some_and(|f| !f(pkt, self.peer_addr)) {
             return;
         }
-        if let [Frame::Stream { stream_id, offset, data }] = pkt.frames.as_slice()
-            && data.len() <= u16::MAX as usize
-        {
-            let hdr = stream_wire_header(pkt.header, *stream_id, *offset, data.len() as u16);
-            let iov = [IoSlice::new(&hdr), IoSlice::new(data)];
-            self.send_iov_wire(&iov, (35 + data.len(), refresh_activity), now).await;
-            return;
+        let pn = pkt.header.pn;
+        let mut wire = std::mem::take(&mut self.wire_scratch);
+        wire.clear();
+        let (start, pn_off, pn_len) = qpkt::begin_short_packet(
+            &mut wire,
+            self.quic.peer_cid,
+            pn,
+            self.reliability.largest_acked_pn_opt(),
+            self.quic.key_phase,
+        );
+        let last_idx = pkt.frames.len().saturating_sub(1);
+        for (idx, f) in pkt.frames.iter().enumerate() {
+            encode_frame_quic(f, idx != last_idx, &mut wire);
         }
-        let mut buf = std::mem::take(&mut self.send_buf);
-        buf.clear();
-        if pkt.encode(&mut buf).is_ok() {
-            self.send_slice_raw(&buf, now, refresh_activity).await;
+        if let Some(keys) = self.quic.app_keys.as_ref() {
+            qpkt::seal_short_packet_in_place(
+                &mut wire,
+                start,
+                pn_off,
+                pn_len,
+                pn,
+                keys.local.packet.as_ref(),
+                keys.local.header.as_ref(),
+            );
+            self.send_slice_raw(&wire, now, refresh_activity).await;
         }
-        self.send_buf = buf;
+        self.wire_scratch = wire;
     }
 
     fn record_wire_sent(&mut self, wire_len: usize, now: Instant, refresh_activity: bool) {
@@ -284,48 +511,16 @@ impl ConnectionActor {
         self.metrics.bytes_sent.fetch_add(wire_len as u64, Ordering::Relaxed);
     }
 
-    pub(super) fn filter_allows_pkt(&mut self, pn: u64, head: &[Frame], trailer: &[u8]) -> bool {
+    pub(super) fn filter_allows_pkt(&mut self, pn: u64, head: &[Frame]) -> bool {
         if self.config.outbound_filter.is_none() {
             return true;
         }
         let mut frames = self.reliability.frame_vec();
         frames.extend_from_slice(head);
-        if !trailer.is_empty() {
-            let mut tmp = BytesMut::with_capacity(16 + trailer.len());
-            tmp.extend_from_slice(&[0u8; 16]);
-            tmp.extend_from_slice(trailer);
-            if let Ok(t) = Packet::decode_bytes(tmp.freeze()) {
-                frames.extend(t.frames);
-            }
-        }
         let pkt = Packet { header: PacketHeader { cid: self.cid, pn }, frames };
         let ok = self.config.outbound_filter.as_ref().is_none_or(|f| f(&pkt, self.peer_addr));
         self.reliability.recycle_frame_vec(pkt.frames);
         ok
-    }
-
-    pub(super) async fn send_iov_wire(
-        &mut self,
-        iov: &[IoSlice<'_>],
-        (wire_len, refresh_activity): (usize, bool),
-        now: Instant,
-    ) {
-        let (is_conn, peer_sa, socket) = (self.is_connected, &self.peer_sockaddr, &self.socket);
-        let send_op = || {
-            let sr = SockRef::from(socket);
-            if is_conn { sr.send_vectored(iov) } else { sr.send_to_vectored(iov, peer_sa) }
-        };
-        let send_res = match socket.try_io(Interest::WRITABLE, send_op) {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                socket.async_io(Interest::WRITABLE, send_op).await.map(|_| ())
-            },
-            Err(e) => Err(e),
-        };
-        match send_res {
-            Ok(()) => self.record_wire_sent(wire_len, now, refresh_activity),
-            Err(e) => self.record_transport_send_error(&e),
-        }
     }
 
     pub(super) async fn send_slice_raw(

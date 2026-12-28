@@ -16,14 +16,14 @@ async fn smoke_basic_stream_roundtrip_and_graceful_close() {
     let server_task = tokio::spawn(async move {
         let srv_conn = server.accept().await.expect("server accept");
         let mut stream = srv_conn.accept_stream().await.expect("server accept stream");
-        assert_eq!(stream.stream_id(), 7);
+        assert_eq!(stream.stream_id(), 8);
         let mut received = Vec::new();
         stream.read_to_end(&mut received).await.expect("server read");
         (server, srv_conn, received)
     });
 
     let conn = client.connect(server_addr, 0x5A17).await.expect("client connect");
-    let mut stream = conn.open_stream(7).await.expect("open stream");
+    let mut stream = conn.open_stream(8).await.expect("open stream");
     stream.write_all(b"smoke payload").await.expect("write payload");
     stream.finish().await.expect("finish stream");
     conn.flush().await.expect("flush");
@@ -86,7 +86,7 @@ async fn smoke_rejects_invalid_config_and_survives_malformed_datagram() {
     });
 
     let conn = client.connect(server_addr, 0x5A18).await.expect("connect after garbage");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
     stream.write_all(b"valid after garbage").await.expect("write");
     stream.finish().await.expect("finish");
     conn.flush().await.expect("flush");

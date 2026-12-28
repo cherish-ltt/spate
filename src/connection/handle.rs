@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
+use rustls::{ClientConfig, ServerConfig};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -11,7 +12,8 @@ use tokio::task::JoinHandle;
 use crate::budget::broken_pipe;
 use crate::endpoint::{BatchPool, PktBatch};
 use crate::protocol::MAX_CLOSE_REASON_LEN;
-use crate::stream::Stream;
+use crate::quic::packet::ConnectionId;
+use crate::stream::{RecvStream, SendStream, Stream};
 
 pub(super) fn validate_close_reason(reason: &[u8]) -> io::Result<()> {
     (reason.len() <= MAX_CLOSE_REASON_LEN).then_some(()).ok_or_else(|| {
@@ -130,6 +132,8 @@ impl ConnectionMetrics {
 
 pub(super) enum ConnCmd {
     OpenStream { stream_id: u64, reply: oneshot::Sender<io::Result<Stream>> },
+    OpenBi { reply: oneshot::Sender<io::Result<Stream>> },
+    OpenUni { reply: oneshot::Sender<io::Result<SendStream>> },
     MigrateSocket { new_socket: Arc<UdpSocket>, reply: oneshot::Sender<io::Result<()>> },
     Flush { reply: oneshot::Sender<io::Result<()>> },
     Close { error_code: u16, reason: Bytes, reply: oneshot::Sender<io::Result<()>> },
@@ -140,6 +144,8 @@ pub(super) struct ConnectionInner {
     pub(super) peer_addr_rx: watch::Receiver<SocketAddr>,
     pub(super) cmd_tx: mpsc::Sender<ConnCmd>,
     pub(super) accept_stream_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Stream>>,
+    pub(super) accept_uni_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<RecvStream>>,
+    pub(super) negotiated_alpn: Arc<OnceLock<Vec<u8>>>,
     pub(super) metrics: Arc<ConnectionMetrics>,
     pub(super) actor_handle: JoinHandle<()>,
 }
@@ -182,7 +188,7 @@ impl Connection {
         rx.await.map_err(|_| broken_pipe("connection actor stopped"))?
     }
 
-    /// Opens a new bidirectional stream with the given `stream_id`.
+    /// Opens a new bidirectional stream with the given RFC 9000 `stream_id`.
     ///
     /// Reads are a raw byte stream without application message boundaries; see [`Stream`] for
     /// framing, backpressure, and downstream queue caveats.
@@ -190,12 +196,38 @@ impl Connection {
         self.request(|reply| ConnCmd::OpenStream { stream_id, reply }).await
     }
 
-    /// Accepts the next incoming peer-initiated stream, or returns `None` when the connection closes.
-    ///
-    /// Reads are a raw byte stream without application message boundaries; see [`Stream`] for
-    /// framing, backpressure, and downstream queue caveats.
+    /// Opens the next locally-initiated bidirectional QUIC stream (`0, 4, 8...` for clients,
+    /// `1, 5, 9...` for servers).
+    pub async fn open_bi(&self) -> io::Result<Stream> {
+        self.request(|reply| ConnCmd::OpenBi { reply }).await
+    }
+
+    /// Opens the next locally-initiated unidirectional QUIC stream (`2, 6, 10...` for clients,
+    /// `3, 7, 11...` for servers).
+    pub async fn open_uni(&self) -> io::Result<SendStream> {
+        self.request(|reply| ConnCmd::OpenUni { reply }).await
+    }
+
+    /// Accepts the next incoming peer-initiated bidirectional stream, or returns `None` when the
+    /// connection closes.
     pub async fn accept_stream(&self) -> Option<Stream> {
         self.inner.accept_stream_rx.lock().await.recv().await
+    }
+
+    /// Alias for [`Self::accept_stream`]: accepts the next peer-initiated bidirectional stream.
+    pub async fn accept_bi(&self) -> Option<Stream> {
+        self.accept_stream().await
+    }
+
+    /// Accepts the next incoming peer-initiated unidirectional stream, or returns `None` when the
+    /// connection closes.
+    pub async fn accept_uni(&self) -> Option<RecvStream> {
+        self.inner.accept_uni_rx.lock().await.recv().await
+    }
+
+    /// Returns the TLS 1.3 ALPN protocol negotiated during the QUIC handshake, if any.
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        self.inner.negotiated_alpn.get().cloned()
     }
 
     /// Switches the client's local UDP socket to `new_socket` while keeping the same `CID`.
@@ -266,6 +298,21 @@ impl Connection {
     }
 }
 
+pub(crate) enum QuicRoleInit {
+    Client {
+        server_name: String,
+        tls_config: Arc<ClientConfig>,
+        initial_dcid: ConnectionId,
+        handshake_tx: oneshot::Sender<io::Result<()>>,
+    },
+    Server {
+        client_scid: ConnectionId,
+        original_dcid: ConnectionId,
+        tls_config: Arc<ServerConfig>,
+        handshake_tx: oneshot::Sender<io::Result<()>>,
+    },
+}
+
 pub(crate) struct ConnectionIngress {
     pub(crate) socket: Arc<UdpSocket>,
     pub(crate) listen_sockets: [Option<Arc<UdpSocket>>; 2],
@@ -274,6 +321,7 @@ pub(crate) struct ConnectionIngress {
     pub(crate) recv_error: Arc<OnceLock<io::ErrorKind>>,
     pub(crate) recv_error_notify: Arc<Notify>,
     pub(crate) batch_pool: BatchPool,
+    pub(crate) quic_role: QuicRoleInit,
 }
 
 #[cfg(test)]
@@ -293,7 +341,7 @@ mod tests {
         let client = Endpoint::bind("127.0.0.1:0").await.unwrap();
 
         let conn = client.connect(server_addr, 9001).await.unwrap();
-        let mut s = conn.open_stream(1).await.unwrap();
+        let mut s = conn.open_stream(0).await.unwrap();
         s.write_all(b"hello stats").await.unwrap();
         conn.flush().await.unwrap();
 
@@ -351,9 +399,9 @@ mod tests {
         .unwrap();
 
         let conn = client.connect(server_addr, 9002).await.unwrap();
-        let _s1 = conn.open_stream(1).await.unwrap();
-        let _s2 = conn.open_stream(2).await.unwrap();
-        assert!(conn.open_stream(3).await.is_err());
+        let _s1 = conn.open_stream(0).await.unwrap();
+        let _s2 = conn.open_stream(4).await.unwrap();
+        assert!(conn.open_stream(8).await.is_err());
 
         let closed = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await.unwrap();
         assert_eq!(closed, CloseInfo::IdleTimeout);

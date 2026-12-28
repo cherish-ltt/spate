@@ -44,7 +44,7 @@ async fn split_full_duplex_across_tasks_exceeds_both_windows() {
     timeout(common::IO_TIMEOUT, async {
         let (server, client, addr) = common::bind_pair(config(), config()).await;
         let conn = client.connect(addr, 41).await.unwrap();
-        let stream = conn.open_stream(1).await.unwrap();
+        let stream = conn.open_stream(0).await.unwrap();
         let request = common::make_payload(1, 4 * WINDOW + 7);
         let response = common::make_payload(2, 3 * WINDOW + 3);
         let (reply, (peer, received)) = tokio::join!(exchange(stream, request.clone()), async {
@@ -68,7 +68,7 @@ async fn dropping_recv_unblocks_peer_writer_and_allows_reply() {
     timeout(common::IO_TIMEOUT, async {
         let (server, client, addr) = common::bind_pair(config(), config()).await;
         let conn = client.connect(addr, 42).await.unwrap();
-        let (mut recv, mut send) = conn.open_stream(1).await.unwrap().into_split();
+        let (mut recv, mut send) = conn.open_stream(0).await.unwrap().into_split();
         // 第一窗填满对端，第二窗占满本端发送预算，下一次写入必须等待。
         send.write_all(&vec![1; 2 * WINDOW]).await.unwrap();
         let peer = server.accept().await.unwrap();
@@ -93,14 +93,14 @@ async fn dropping_recv_unblocks_peer_writer_and_allows_reply() {
         assert_eq!(send.finish().await.unwrap_err().kind(), BrokenPipe);
         assert_eq!(peer.stats().recv_buffered_bytes, 0);
         assert_eq!(conn.stats().send_buffered_bytes, 0);
-        assert!(peer.open_stream(2).await.is_err());
+        assert!(peer.open_stream(1).await.is_err());
         peer_send.write_all(b"reply").await.unwrap();
         peer_send.finish().await.unwrap();
         let mut reply = Vec::new();
         recv.read_to_end(&mut reply).await.unwrap();
         assert_eq!(reply, b"reply");
         peer.flush().await.unwrap();
-        let _next = peer.open_stream(2).await.expect("单流配额应已归还");
+        let _next = peer.open_stream(1).await.expect("单流配额应已归还");
     })
     .await
     .expect("读半部丢弃后，对端写入未唤醒或反向传输未完成");
@@ -111,7 +111,7 @@ async fn dropping_send_delivers_fin_and_preserves_unread_reply() {
     timeout(common::IO_TIMEOUT, async {
         let (server, client, addr) = common::bind_pair(config(), config()).await;
         let conn = client.connect(addr, 43).await.unwrap();
-        let (mut recv, mut send) = conn.open_stream(1).await.unwrap().into_split();
+        let (mut recv, mut send) = conn.open_stream(0).await.unwrap().into_split();
         send.write_all(b"request").await.unwrap();
         drop(send);
         conn.flush().await.unwrap();
@@ -120,12 +120,12 @@ async fn dropping_send_delivers_fin_and_preserves_unread_reply() {
         let mut request = Vec::new();
         stream.read_to_end(&mut request).await.unwrap();
         assert_eq!(request, b"request");
-        assert!(conn.open_stream(2).await.is_err());
+        assert!(conn.open_stream(4).await.is_err());
 
         stream.write_all(b"response").await.unwrap();
         stream.finish().await.unwrap();
         peer.flush().await.unwrap();
-        let _next = conn.open_stream(2).await.expect("双向 FIN 已释放槽位");
+        let _next = conn.open_stream(4).await.expect("双向 FIN 已释放槽位");
         assert_eq!(conn.stats().recv_buffered_bytes, 8);
         let mut reply = vec![0];
         recv.read_exact(&mut reply).await.unwrap();
@@ -148,7 +148,7 @@ async fn dropping_recv_before_first_write_stops_only_the_peer_sender() {
     timeout(common::IO_TIMEOUT, async {
         let (server, client, addr) = common::bind_pair(config(), config()).await;
         let conn = client.connect(addr, 44).await.unwrap();
-        let (recv, mut send) = conn.open_stream(1).await.unwrap().into_split();
+        let (recv, mut send) = conn.open_stream(0).await.unwrap().into_split();
         drop(recv);
         // 先让 StopSending 单独到达，不能依赖它与首个数据帧合包。
         conn.flush().await.unwrap();
@@ -161,7 +161,7 @@ async fn dropping_recv_before_first_write_stops_only_the_peer_sender() {
         let mut data = Vec::new();
         stream.read_to_end(&mut data).await.unwrap();
         assert_eq!(data, b"one-way");
-        let mut next = conn.open_stream(2).await.unwrap();
+        let mut next = conn.open_stream(4).await.unwrap();
         next.write_all(b"next").await.unwrap();
         next.finish().await.unwrap();
         conn.flush().await.unwrap();
@@ -186,7 +186,7 @@ async fn late_data_after_recv_drop_does_not_exhaust_next_stream_window() {
             let (sent, hold) = (sent.clone(), hold.clone());
             move |pkt, _| {
                 for frame in &pkt.frames {
-                    if let Frame::Stream { stream_id: 1, offset, data } = frame
+                    if let Frame::Stream { stream_id: 0, offset, data } = frame
                         && hold.load(Ordering::Acquire)
                     {
                         if *offset as usize + data.len() == WINDOW {
@@ -200,7 +200,7 @@ async fn late_data_after_recv_drop_does_not_exhaust_next_stream_window() {
         }));
         let (server, client, addr) = common::bind_pair(cfg, config()).await;
         let conn = client.connect(addr, 45).await.unwrap();
-        let (recv, mut send) = conn.open_stream(1).await.unwrap().into_split();
+        let (recv, mut send) = conn.open_stream(0).await.unwrap().into_split();
         send.write_all(b"request").await.unwrap();
         drop(send);
         conn.flush().await.unwrap();
@@ -215,7 +215,7 @@ async fn late_data_after_recv_drop_does_not_exhaust_next_stream_window() {
         peer.flush().await.unwrap();
         assert_eq!(conn.stats().recv_buffered_bytes, 0);
 
-        let mut next = peer.open_stream(2).await.unwrap();
+        let mut next = peer.open_stream(1).await.unwrap();
         next.write_all(b"still writable").await.unwrap();
         next.finish().await.unwrap();
         let flushed = timeout(std::time::Duration::from_secs(2), peer.flush()).await;

@@ -416,6 +416,7 @@ impl ReliabilityState {
     }
     /// Observed non-congestive loss rate (0.0..=1.0), returning 0.0 while bottleneck queuing
     /// is detected so adaptive FEC never amplifies congestive loss.
+    #[allow(dead_code)]
     #[inline]
     pub(super) fn non_congested_loss_rate(&self) -> f64 {
         if self.fast_loss_threshold.is_some() {
@@ -563,7 +564,7 @@ impl ReliabilityState {
     #[inline]
     pub fn on_ack_eliciting_received_at(&mut self, pn: u64, now: Instant) -> bool {
         let ooo =
-            if self.largest_received_pn == 0 { pn > 1 } else { pn != self.largest_received_pn + 1 };
+            if !self.recv_window.has_any { pn > 1 } else { pn != self.largest_received_pn + 1 };
         if self.recv_window.insert(pn) {
             self.largest_received_pn = pn;
             self.largest_received_at = Some(now);
@@ -571,6 +572,35 @@ impl ReliabilityState {
         self.ack_needed = true;
         self.ack_eliciting_since_ack = self.ack_eliciting_since_ack.saturating_add(1);
         ooo
+    }
+
+    /// Records receipt of a non-ack-eliciting packet (e.g. ACK-only 1-RTT packet) into the
+    /// receive window so `largest_received_pn` stays monotonic for PN reconstruction and the
+    /// peer's ACK ranges remain gap-free (RFC 9000 §12.3), WITHOUT setting `ack_needed = true`.
+    #[inline]
+    pub(crate) fn on_non_ack_eliciting_received_at(&mut self, pn: u64, now: Instant) {
+        if self.recv_window.insert(pn) {
+            self.largest_received_pn = pn;
+            self.largest_received_at = Some(now);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn largest_acked_pn_opt(&self) -> Option<u64> {
+        (self.largest_acked_pn > 0).then_some(self.largest_acked_pn)
+    }
+
+    #[inline]
+    pub(crate) fn largest_received_pn_opt(&self) -> Option<u64> {
+        self.recv_window.has_any.then_some(self.largest_received_pn)
+    }
+
+    /// Seeds initial SRTT / min_rtt from the QUIC handshake RTT sample so 1-RTT packets start
+    /// with an accurate RTO/PTO estimate instead of firing premature initial PTO probes.
+    pub(crate) fn seed_handshake_rtt(&mut self, rtt: Duration) {
+        if rtt > Duration::ZERO {
+            self.update_rtt(rtt, Duration::ZERO);
+        }
     }
 
     /// Records receipt of an ack-eliciting packet number using `Instant::now()`.
@@ -608,6 +638,7 @@ impl ReliabilityState {
 
     /// Encodes a non-destructive ACK frame snapshot directly into `out` without heap allocation,
     /// returning the number of bytes written. Resets `ack_needed` without clearing `recv_window`.
+    #[allow(dead_code)]
     pub(crate) fn encode_ack_wire(
         &mut self,
         now: Instant,
@@ -652,6 +683,41 @@ impl ReliabilityState {
             pos += 16;
         }
         Some(pos)
+    }
+
+    /// Encodes a standard RFC 9000 §19.3 `ACK (0x02)` frame directly into `out` from the 4096-bit
+    /// receive window without heap allocation. Returns `true` if an ACK frame was written.
+    pub(crate) fn encode_quic_ack(
+        &mut self,
+        now: Instant,
+        max_bytes: usize,
+        ack_delay_exponent: u8,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        if !self.ack_needed || max_bytes < 8 {
+            return false;
+        }
+        let ack_delay_us = self.largest_received_at.map_or(0, |t| {
+            now.saturating_duration_since(t).as_micros().min(u32::MAX as u128) as u64
+        });
+        let ack_delay_encoded = ack_delay_us >> ack_delay_exponent.min(20);
+        let mut ranges = [AckRange { gap: 0, len: 0 }; MAX_ACK_RANGES];
+        let Some(AckSnapshot { largest, first_range, range_cnt, .. }) = self
+            .recv_window
+            .build_snapshot(MAX_ACK_RANGES, max_bytes, ack_delay_encoded, &mut ranges)
+        else {
+            return false;
+        };
+        self.ack_needed = false;
+        self.ack_eliciting_since_ack = 0;
+        crate::quic::frame::encode_ack(
+            out,
+            largest,
+            ack_delay_encoded,
+            first_range,
+            &ranges[..range_cnt],
+        );
+        true
     }
 
     /// Produces a non-destructive [`Frame::Ack`] snapshot covering up to `max_ranges` ranges

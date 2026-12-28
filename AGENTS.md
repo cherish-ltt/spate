@@ -260,10 +260,18 @@ channel = "1.101.0"
 
 ### 11.1 README 及附加文档内容更新规则
 
-- 保持 README 简洁干净，其他扩展内容以链接的形式放在 README 中( md 文件放入 docs 文件夹下)
-- 一般情况下不大修大概 README 的内容
--  docs 下的 md 文档应尽量详细，以补充 README 中缺少的章节
-- README 中的版本更新日志链接必须使用 `<details><summary>版本更新日志</summary> ... </details>` 折叠展示，避免占用过多版面
+- **现状优先、原地替换（Current-State Only）**：
+  - `README.md`（及未来可能新增的 `README*.md`）与常驻技术/基准文档（`docs/benchmarks.md`、`docs/protocol.md`、`docs/architecture.md`、`docs/production-guide.md`、`docs/blackbox-testing.md`）**只描述当前版本的能力、架构与最新实测数据**。
+  - 每次优化或版本更新时，必须**原地替换**原有旧数据与旧结论；**严禁**以 `> **最新 xxx 优化（较 vX.Y / main@xxxx 复测）**`、`Stage 1–N`、`§2.12 (commit1 → commit2)` 等形式不断追加阶段性战报引用块、历史版本对比列或按提交堆砌的流水账小节。
+- **README 精简原则**：
+  - `README.md` 保持精简、清晰、结构稳定，一般情况下不大修整体框架，只包含：项目定位、精简的核心特性列表、构建与运行、快速上手、精简的当前态核心性能摘要表（带 RTT 主表 + `<details>` 折叠的 0 RTT 参考表）、补充文档索引（含 `<details><summary>版本更新日志</summary> ... </details>` 折叠列表）、贡献指南与许可证。
+  - **禁止**在 `README.md` 堆砌冗长的内部实现参数流水账、内部 Stage 编号、commit hash 对比、临时调优叙事或“较上一版提升 +xx%”引用块；详细机制与完整数据统一以链接引导至 `docs/` 专项文档。
+- **职责分层清晰**：
+  - `README.md`：项目门面与当前态精简总览；
+  - `docs/benchmarks.md`、`docs/blackbox-testing.md`、`docs/protocol.md`、`docs/architecture.md`、`docs/production-guide.md`：当前版本的完整技术说明、完整基准数据、测试环境与复现命令，按稳定主题维度组织，**禁止**按 Stage / commit 不断往后追加历史流水账；
+  - `docs/update/unreleased.md` 与 `docs/update/v<版本号>.md`：唯一承接“相较于上一版本做了什么改动、对应 commit hash 及历史版本演进对比”的载体。
+- **强约束审查项**：
+  - 后续所有 PR 审查（含 `pr-review-merge`）若发现往 `README*` 或 `docs/` 常驻文档追加“较 xxx 提升了 xxx / main@xxx 战报 / Stage N 演进块”或历史版本对比列，**一律打回整改**。
 
 ### 11.2 crates.io 发布工作流规范
 
@@ -316,7 +324,7 @@ channel = "1.101.0"
 ### 11.9 RTT 优先的性能验收与内存取舍原则
 
 - 性能优化与验收以带 RTT 的链路场景（`10ms`、`50ms`、`100ms`、`200ms`、`300ms` RTT，单向延迟按 `RTT / 2` 注入）为主要依据；0 RTT 本地回环吞吐仅作记录，不作为主要验收红线。
-- 禁止以追求 0 RTT 回环吞吐为由牺牲每连接内存占用或 RTT 场景延迟/吞吐；涉及内存占用、发送缓冲、排队调度、写块粒度或默认参数的改动，必须在 `docs/benchmarks.md` 给出 10–300ms RTT 实测对比（含 `blackbox_rtt_test` 与 `spate_rtt_latency`/`spate_rtt_throughput`/`spate_rtt_large_throughput`）。
+- 禁止以追求 0 RTT 回环吞吐为由牺牲每连接内存占用或 RTT 场景延迟/吞吐；涉及内存占用、发送缓冲、排队调度、写块粒度或默认参数的改动，必须在 `docs/benchmarks.md` 原地更新 10–300ms RTT 最新实测数据（含 `blackbox_rtt_test` 与 `spate_rtt_latency`/`spate_rtt_throughput`/`spate_rtt_large_throughput`），版本间变化对比统一记入 `docs/update/unreleased.md` 与 PR 描述。
 - 带 RTT 黑盒测试的延迟上限、完整性、重传阈值不得放宽；RTT 基准中位耗时/吞吐波动应控制在 5% 以内，超出需回退或给出实测依据并经维护者确认。
 - 高并发/多连接场景默认配置应优先控制每连接内存，使默认 `max_connections` 下的总内存可估算、可承受；高带宽高延迟大文件场景通过显式调大发送缓冲/在途预算实现。
 - `README.md` 的性能概览以带 RTT 的实测结果为主表并作为后续更新重点；0 RTT 本地回环吞吐表保留但折叠展示（`<details>`），不作为主要验收与宣传指标。

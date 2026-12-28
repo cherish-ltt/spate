@@ -8,8 +8,9 @@ mod common;
 use std::io::ErrorKind;
 use std::time::Duration;
 
+use bytes::Bytes;
 use spate_udp::protocol::MAX_CLOSE_REASON_LEN;
-use spate_udp::{Connection, Endpoint, EndpointConfig};
+use spate_udp::{CloseInfo, Connection, Endpoint, EndpointConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
@@ -72,10 +73,48 @@ async fn close_with_empty_and_max_reason_delivers_to_peer() {
                 .expect("peer accept_stream should return promptly after close");
             assert!(accepted.is_none(), "peer must observe ConnectionClose for len={reason_len}");
             assert!(srv_conn.is_closed(), "peer is_closed must be true for len={reason_len}");
+            let reason = Bytes::from(vec![b'x'; reason_len]);
+            assert_eq!(srv_conn.closed().await, CloseInfo::Peer { error_code: 1, reason });
         }
     })
     .await
     .expect("empty/max reason close test timed out");
+}
+
+#[tokio::test]
+async fn closed_wakes_all_waiters_and_preserves_first_binary_reason() {
+    timeout(common::IO_TIMEOUT, async {
+        let (_server, _client, conn, peer) = connected_pair(0xDE16).await;
+        let (local_clone, peer_clone) = (conn.clone(), peer.clone());
+        assert_eq!(conn.close_reason(), None);
+        assert_eq!(peer.close_reason(), None);
+        let reason = Bytes::from_static(b"\xff\0bye");
+        let error_code = 0x1234;
+
+        // 先轮询所有等待者再发起关闭，避免只测到关闭后的立即返回路径。
+        let (local1, local2, remote1, remote2, sent) = tokio::join!(
+            biased;
+            conn.closed(),
+            local_clone.closed(),
+            peer.closed(),
+            peer_clone.closed(),
+            conn.close(error_code, reason.clone()),
+        );
+        sent.expect("发送关闭帧");
+        assert_eq!(local1, CloseInfo::Local { error_code, reason: reason.clone() });
+        assert_eq!(remote1, CloseInfo::Peer { error_code, reason });
+        assert_eq!(local1, local2);
+        assert_eq!(remote1, remote2);
+
+        for (handle, first) in [(conn, local1), (peer, remote1)] {
+            assert!(handle.is_closed());
+            handle.close(0, Bytes::new()).await.expect("重复关闭");
+            assert_eq!(handle.closed().await, first);
+            assert_eq!(handle.close_reason(), Some(first));
+        }
+    })
+    .await
+    .expect("关闭未唤醒全部等待者");
 }
 
 #[tokio::test]
@@ -94,6 +133,7 @@ async fn close_rejects_oversized_reasons_and_keeps_connection_usable() {
                 "reason_len={reason_len} should return InvalidInput"
             );
             assert!(!conn.is_closed(), "rejected close must leave local connection open");
+            assert_eq!(conn.close_reason(), None);
             assert!(!srv_conn.is_closed(), "rejected close must leave peer connection open");
         }
 

@@ -260,18 +260,22 @@ channel = "1.101.0"
 
 ### 11.1 README 及附加文档内容更新规则
 
-- **现状优先、原地替换（Current-State Only）**：
-  - `README.md`（及未来可能新增的 `README*.md`）与常驻技术/基准文档（`docs/benchmarks.md`、`docs/protocol.md`、`docs/architecture.md`、`docs/production-guide.md`、`docs/blackbox-testing.md`）**只描述当前版本的能力、架构与最新实测数据**。
-  - 每次优化或版本更新时，必须**原地替换**原有旧数据与旧结论；**严禁**以 `> **最新 xxx 优化（较 vX.Y / main@xxxx 复测）**`、`Stage 1–N`、`§2.12 (commit1 → commit2)` 等形式不断追加阶段性战报引用块、历史版本对比列或按提交堆砌的流水账小节。
+- **文档数据留存分层规则**：
+  - **`README.md`（及若存在的 `README*.md`，当前无 `README_zh.md` 不凭空新建）**：严格 Current-State Only，**仅保留最新 1 次核心基准结果**（带 RTT 真实弱网主表 + `<details>` 折叠的 0ms 极限参考表），每次更新必须原地替换；**严禁**出现历史版本对比列、涨跌幅引用块或 Stage 战报。
+  - **`docs/benchmarks.md`（唯一允许 2 版滚动对照的常驻基准文档）**：实行 **“上一次（Previous）+ 最新（Latest）”2 版滚动对照窗口**：
+    - 顶部放置双版本元信息栏（`Previous` vs `Latest`：Git SHA、时间、内核、Rust 版本、硬件环境）；
+    - 正文展示本次 **Latest** 完整四层正交矩阵 + 0ms 极限矩阵 + Criterion + 内存探针 + 测试套件表，核心列（Goodput / 延迟 / 重传率）内联显示 `vs Previous` 的 `Δ`；
+    - 文末通过 `<details><summary>上一次完整基准快照（Previous: ...）</summary>` 保留上一版完整快照；
+    - 再次更新时自动淘汰更早历史，**严禁**堆积第 3 版或按 Stage / commit 不断往后追加流水账；
+    - 跨拓扑、跨环境或口径不一致项**严禁**强算 `Δ%`，必须显式标注 `新增` 或 `口径变更`；
+    - 结构化基准双槽位瘦身 JSON 统一落库于 `docs/bench_results/{previous,latest}.json`（仅保留 `meta + aggregate + summary`，剥离逐轮 `rounds` 原始数组，单文件 `< 30 KB`），仅在 `--profile standard` 全量 SHA-256 校验通过后由 `--rotate docs/bench_results` 自动轮转（`quick` 或失败严禁轮转）。
+  - **其余常驻技术文档（`docs/protocol.md`、`docs/architecture.md`、`docs/production-guide.md`、`docs/blackbox-testing.md`）**：严格 Current-State Only，只描述当前版本的能力与架构，每次更新原地替换。
+  - **演进归档（`docs/update/unreleased.md` 与 `docs/update/v<版本号>.md`）**：唯一承接长周期版本演进记录、逐条改动摘要与对应 commit hash 的载体。
 - **README 精简原则**：
-  - `README.md` 保持精简、清晰、结构稳定，一般情况下不大修整体框架，只包含：项目定位、精简的核心特性列表、构建与运行、快速上手、精简的当前态核心性能摘要表（带 RTT 主表 + `<details>` 折叠的 0 RTT 参考表）、补充文档索引（含 `<details><summary>版本更新日志</summary> ... </details>` 折叠列表）、贡献指南与许可证。
+  - `README.md` 保持精简、清晰、结构稳定，一般情况下不大修整体框架，只包含：项目定位、精简的核心特性列表、构建与运行、快速上手、精简的当前态核心性能摘要表（带 RTT 主表 + `<details>` 折叠的 0ms 极限参考表）、补充文档索引（含 `<details><summary>版本更新日志</summary> ... </details>` 折叠列表）、贡献指南与许可证。
   - **禁止**在 `README.md` 堆砌冗长的内部实现参数流水账、内部 Stage 编号、commit hash 对比、临时调优叙事或“较上一版提升 +xx%”引用块；详细机制与完整数据统一以链接引导至 `docs/` 专项文档。
-- **职责分层清晰**：
-  - `README.md`：项目门面与当前态精简总览；
-  - `docs/benchmarks.md`、`docs/blackbox-testing.md`、`docs/protocol.md`、`docs/architecture.md`、`docs/production-guide.md`：当前版本的完整技术说明、完整基准数据、测试环境与复现命令，按稳定主题维度组织，**禁止**按 Stage / commit 不断往后追加历史流水账；
-  - `docs/update/unreleased.md` 与 `docs/update/v<版本号>.md`：唯一承接“相较于上一版本做了什么改动、对应 commit hash 及历史版本演进对比”的载体。
 - **强约束审查项**：
-  - 后续所有 PR 审查（含 `pr-review-merge`）若发现往 `README*` 或 `docs/` 常驻文档追加“较 xxx 提升了 xxx / main@xxx 战报 / Stage N 演进块”或历史版本对比列，**一律打回整改**。
+  - 后续所有 PR 审查（含 `pr-review-merge`）若发现往 `README*` 或非 `docs/benchmarks.md` 的常驻文档追加历史版本对比列/战报，或在 `docs/benchmarks.md` 堆积第 3 版历史/按 Stage 追加流水账/对异构口径强算 `Δ%`，**一律打回整改**。
 
 ### 11.2 crates.io 发布工作流规范
 
@@ -282,7 +286,7 @@ channel = "1.101.0"
 
 - **禁止**在异步网络/I/O 测试中使用固定时长 `tokio::time::sleep(...)` 等待事件就绪（在高负载或 CI 调度抖动下易出现竞态失败）；必须改用事件驱动等待机制（如先清空就绪状态后调用 `socket.readable().await` + `timeout`、channel 信号或显式通知）。
 - 连接生命周期回归通过有超时保护的 `Connection::closed()` 或实际收发事件等待状态变化。保活既要验证正常对端跨过空闲时限仍可传输，也要验证对端静默时探测和重传不会阻止本端回收。
-- 每次增删基准测试场景（`benches/`）或新增端到端/回归测试（`tests/`）时，必须同步更新 `docs/benchmarks.md` 等对应文档的场景枚举、测试计数与回归说明，确保文档与实际代码完全一致。
+- 每次增删基准测试场景（`benches/`、`scripts/orb_wan_bench.sh`、`examples/wan_netem_bench.rs`）或新增端到端/回归测试（`tests/`）时，必须同步更新 `docs/benchmarks.md`、`AGENTS.md` 等对应文档的场景枚举、测试计数与复现命令，确保文档与实际代码完全一致。
 
 ### 11.4 版本更新记录规范
 
@@ -311,7 +315,7 @@ channel = "1.101.0"
 - **禁止**仅以本地回环 0 RTT 测试作为性能/延迟验收依据；任何涉及发送调度、ACK、PTO/RTO、拥塞窗口、PMTU、乱序重组或重传路径的改动，必须通过带 RTT 的黑盒测试或基准测试。
 - 带 RTT 测试必须至少覆盖 `10ms`、`50ms`、`100ms`、`200ms`、`300ms` RTT（单向延迟按 `RTT / 2` 注入，使用本地 UDP 延迟代理），并校验数据完整性、延迟上限、吞吐/窗口行为与异常重传。
 - 延迟代理自身使用 `tokio::time::sleep` 模拟链路延迟不属于“等待事件就绪”；测试等待数据/事件仍必须使用 `tokio::time::timeout` 或事件驱动机制，禁止用固定 `sleep` 等待连接或数据就绪。
-- 默认测试套件必须包含带 RTT 黑盒测试（`tests/blackbox_rtt_test.rs`）；`benches/spate_bench.rs` 的 RTT 基准组（`spate_rtt_latency`、`spate_rtt_throughput`、`spate_rtt_large_throughput`）必须保持可运行。
+- 默认测试套件必须包含带 RTT 黑盒测试（`tests/blackbox_rtt_test.rs`）；`benches/spate_bench.rs` 的 RTT 基准组（`spate_rtt_latency`、`spate_rtt_throughput`、`spate_rtt_internet_mtu_throughput`、`spate_rtt_large_throughput`，共 17 项）及统一 `16 MiB` 的 0ms 回环基准组（`spate_throughput` + `spate_loss_throughput` 6 档 `0% / 0.1% / 1% / 5% / 10% / 20%`）必须保持可运行。
 - 不得通过放宽断言阈值、删除 RTT 场景或改为 `#[ignore]` 来掩盖高 RTT 性能退化；确需调整阈值时，必须在 PR/提交说明与 `docs/benchmarks.md` 中给出实测依据。
 
 ### 11.8 性能优先与流量取舍原则（广域网修订）
@@ -323,13 +327,37 @@ channel = "1.101.0"
 
 ### 11.9 RTT 优先的性能验收与内存取舍原则
 
-- 性能优化与验收以带 RTT 的链路场景（`10ms`、`50ms`、`100ms`、`200ms`、`300ms` RTT，单向延迟按 `RTT / 2` 注入）为主要依据；0 RTT 本地回环吞吐仅作记录，不作为主要验收红线。
-- 禁止以追求 0 RTT 回环吞吐为由牺牲每连接内存占用或 RTT 场景延迟/吞吐；涉及内存占用、发送缓冲、排队调度、写块粒度或默认参数的改动，必须在 `docs/benchmarks.md` 原地更新 10–300ms RTT 最新实测数据（含 `blackbox_rtt_test` 与 `spate_rtt_latency`/`spate_rtt_throughput`/`spate_rtt_large_throughput`），版本间变化对比统一记入 `docs/update/unreleased.md` 与 PR 描述。
+- 性能优化与验收以**标准真实弱网四层正交矩阵**（OrbStack Debian 13 `ip netns` + veth `MTU 1500B` + `tc netem`，覆盖 `10/50/100/200/300ms` RTT、`0–20%` 丢包、`1KB–64M` 载荷、抖动/乱序/突发、浅队列与多连接公平性）与本地带 RTT 延迟代理测试为主要依据；**0ms RTT / 0 抖动极限矩阵**（`--mode loopback-limit` 与 Criterion `16 MiB` 6 档）作为非主要验收记录，不作为主要验收红线。
+- 禁止以追求 0ms 极限吞吐为由牺牲每连接内存占用或真实弱网延迟/吞吐；涉及内存占用、发送缓冲、排队调度、写块粒度或默认参数的改动，必须按 `§11.1` 双版本滚动窗口规则更新 `docs/bench_results/{previous,latest}.json` 与 `docs/benchmarks.md`（Latest 主表内联 `Δ` + 折叠 Previous 快照），并在 `README.md` 仅原地替换最新 1 次精简摘要，长周期演进记录同步至 `docs/update/unreleased.md`。
 - 带 RTT 黑盒测试的延迟上限、完整性、重传阈值不得放宽；RTT 基准中位耗时/吞吐波动应控制在 5% 以内，超出需回退或给出实测依据并经维护者确认。
-- 高并发/多连接场景默认配置应优先控制每连接内存，使默认 `max_connections` 下的总内存可估算、可承受；高带宽高延迟大文件场景通过显式调大发送缓冲/在途预算实现。
-- `README.md` 的性能概览以带 RTT 的实测结果为主表并作为后续更新重点；0 RTT 本地回环吞吐表保留但折叠展示（`<details>`），不作为主要验收与宣传指标。
+- 高并发/多连接场景默认配置应优先控制每连接内存，使默认 `max_connections` 下的总内存可估算、可承受（配合 `examples/inflight_mem_probe.rs` 64 连接 RSS 护栏）；高带宽高延迟大文件场景通过显式调大发送缓冲/在途预算实现。
+- `README.md` 的性能概览以带 RTT 真实弱网实测结果为主表并作为后续更新重点；0ms 极限表保留但折叠展示（`<details>`），不作为主要验收与宣传指标。
 
-### 11.10 公网 MTU / 网络条件模拟环境测试规范
+### 11.10 标准真实弱网 + 0ms 极限 Bench 矩阵与隔离环境测试规范
 
-- 涉及公网 MTU（如 1500B / UDP 载荷 ≤ 1472B）吞吐、重传率、发包节奏（Pacing）或内核 UDP 缓冲交互的实测验证，**优先在隔离的模拟环境（如本地虚拟机 / 容器 / OrbStack Linux 环境等）中执行**，避免依赖本机回环巨帧或污染宿主机网络状态。
-- 若当前环境确实找不到可用的隔离模拟环境，**必须先向用户询问**是否同意直接在当前环境进行模拟测试；经用户同意后方可执行，且**测试结束后必须将当前环境完整恢复至测试前原样**（不残留临时网络规则、sysctl 参数、临时目录或构建产物）。
+- **测试环境要求**：
+  - 涉及公网 MTU（`1500B` / UDP 载荷 ≤ `1472B`）、弱网吞吐、重传率、发包节奏（Pacing）、抖动/乱序、浅队列或内核 UDP 缓冲交互的实测验证，**必须在隔离的 Linux 模拟环境（标准为 OrbStack Debian 13，`ip netns` + veth `MTU 1500B` + `tc clsact` 丢弃 IPv4 `MF=1` 分片 + 双向 `tc netem` + 全量 SHA-256 校验）中执行**，避免依赖本机回环巨帧或污染宿主机网络状态。
+  - 若当前环境确实找不到可用的隔离模拟环境，**必须先向用户询问**是否同意直接在当前环境进行模拟测试；经用户同意后方可执行，且**测试结束后必须将当前环境完整恢复至测试前原样**（不残留临时网络规则、sysctl 参数、临时目录或构建产物）。
+- **标准四层正交矩阵 + 0ms 极限矩阵（统一入口：`scripts/orb_wan_bench.sh` + `examples/wan_netem_bench.rs`）**：
+  - **Layer A（核心 WAN 稳态矩阵，26 档，`100 Mbps`、MTU `1500B`、`limit=10000`、0 抖动、单连接）**：
+    - `data`（22 档）：`100ms` & `200ms` 全 6 档丢包（`0 / 0.1 / 1 / 5 / 10 / 20%`，`duration=5s`）= 12 档；`10 / 50ms` 关键 3 档（`0 / 1 / 10%`，`duration=3s`）+ `300ms` 4 档（`0 / 1 / 10 / 20%`，`duration=5s`）= 10 档；
+    - `bidir`（4 档，`duration=5s`）：`100ms/5%`、`100ms/20%`、`200ms/5%`、`200ms/10%`；
+    - 汇总指标同时输出 `full_geomean_goodput_mib_s` 与向后兼容原 12 档的 `legacy_12_geomean_goodput_mib_s`。
+  - **Layer B（载荷梯度矩阵，覆盖 `1KB / 4KB / 64KB / 1M / 16M / 64M`）**：
+    - **B1 短流冷热延迟**：`1KB / 4KB / 64KB` 在 `100ms & 200ms × 0% / 5%`（`100 Mbps`），单进程连续迭代 `--msg-iters 20`，分别测 `cold` / `warm_same` / `warm_new`，主看 `P50 / P95 / Max (ms)`、重传率与 RSS；
+    - **B2 窗口爬升与大文件**：`1 MiB` & `16 MiB` 在 `100 Mbps / 100ms × 0% / 1% / 5% / 10%`（8 档 × 3 轮）；`64 MiB` 专用于 `500 Mbps / 100ms & 200ms × 0% / 5%`（`limit=50000`，4 档 × 3 轮）。
+  - **Layer C（真实弱网关键专项）**：
+    - **C1 抖动 / 乱序 / 突发**（`100 Mbps`，启用抖动/乱序时采用 `tbf latency 20ms + child netem` 避免双层深缓冲污染，抖动显式使用 `distribution normal`，并含同拓扑零扰动对照 `100ms/0%`）：`50ms ±5ms (0%)`、`100ms ±10ms (0% & 1%)`、`200ms ±20ms (0%)`、纯乱序 `100ms/0% reorder 5% & 15%`、突发相关丢包 `100ms/5% loss 25%`；
+    - **C2 浅队列 / BDP 瓶颈**（`100ms/0%`）：`100Mbps lim=850 (~1×BDP)`、`100Mbps lim=250 (~0.3×BDP)`、`100Mbps lim=150`、`500Mbps lim=2000 (~0.48×BDP)`；
+    - **C3 多连接并发与公平性**：`500Mbps / 100ms / 1% / data` 下 `1 / 4 / 8 conns`，报聚合 Goodput、Jain's Fairness Index、最慢流吞吐、两端 CPU 与峰值 RSS（并配合 `examples/inflight_mem_probe.rs` 验证 64 连接 RSS 上限）。
+  - **Layer D（非主要验收：0ms RTT / 0 抖动极限矩阵，双轨对齐）**：
+    - **主载体（`--mode loopback-limit`）**：隔离 `ip netns` veth、`MTU 1500B`、跳过 `delay` 参数、0 jitter、`--rate-mbps 0`、`duration=3s × 3`、`64 KiB/写`，单连接 6 档丢包（`0 / 0.1 / 1 / 5 / 10 / 20%`）+ 4 连接 2 档（`0% / 5%`）= 8 档；
+    - **辅助微基准（`benches/spate_bench.rs`）**：`spate_throughput` 与 `spate_loss_throughput` 统一 `16 MiB` 载荷、覆盖 `0% / 0.1% / 1% / 5% / 10% / 20%` 6 档。
+- **标准入口命令与验收指标口径**：
+  - 日常 PR 快速回归（~2–3 分钟，1 轮，禁止 `--rotate`）：`./scripts/orb_wan_bench.sh --profile quick`
+  - 全量标准矩阵实测并轮转双槽位 JSON（3 轮中位数，全量 SHA-256）：`./scripts/orb_wan_bench.sh --profile standard --rotate docs/bench_results`
+  - 独立 0ms 极限矩阵：`./scripts/orb_wan_bench.sh --mode loopback-limit`
+  - 离线渲染双版本对照 Markdown：`./scripts/orb_wan_bench.sh --render-md docs/bench_results/previous.json docs/bench_results/latest.json`
+  - Criterion 微基准：`cargo bench --bench spate_bench -- "spate_rtt" --sample-size 10`、`cargo bench --bench spate_bench -- "spate_throughput|spate_loss_throughput" --sample-size 10`
+  - 64 连接内存探针：`cargo run --release --example inflight_mem_probe`
+  - 核心验收指标：唯一场景键 `scenario_id`（含 `suite / topology / rate / queue_limit / rtt / loss / dir / jitter / reorder / payload / conns`）、Goodput（`MiB/s` & `Mbps`）、短流 `P50 / P95 / Max (ms)`、`retx/sent` 与丢包倍数（`0%` 记 `N/A`）、单/双向 `wire/app`、基于实际 `pmtu_chunk_size` 的 `pkt_amplification`、双向 `kpps`、两端 CPU% 与 `cpu_ms_per_mib`、`ΔRTT = srtt_ms - rtt_ms`、多连接 Jain's Fairness Index 与最慢流吞吐、峰值 RSS（`VmHWM`）与同刻总缓冲峰值、`spurious_retransmissions`、按 CID 逐连接独立校验的 SHA-256。

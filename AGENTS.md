@@ -361,3 +361,39 @@ channel = "1.101.0"
   - Criterion 微基准：`cargo bench --bench spate_bench -- "spate_rtt" --sample-size 10`、`cargo bench --bench spate_bench -- "spate_throughput|spate_loss_throughput" --sample-size 10`
   - 64 连接内存探针：`cargo run --release --example inflight_mem_probe`
   - 核心验收指标：唯一场景键 `scenario_id`（含 `suite / topology / rate / queue_limit / rtt / loss / dir / jitter / reorder / payload / conns`）、Goodput（`MiB/s` & `Mbps`）、短流 `P50 / P95 / Max (ms)`、`retx/sent` 与丢包倍数（`0%` 记 `N/A`）、单/双向 `wire/app`、基于实际 `pmtu_chunk_size` 的 `pkt_amplification`、双向 `kpps`、两端 CPU% 与 `cpu_ms_per_mib`、`ΔRTT = srtt_ms - rtt_ms`、多连接 Jain's Fairness Index 与最慢流吞吐、峰值 RSS（`VmHWM`）与同刻总缓冲峰值、`spurious_retransmissions`、按 CID 逐连接独立校验的 SHA-256。
+
+### 11.11 标准 QUIC（RFC 9000 / RFC 9001）兼容、`quinn` 真实互通与性能不退化红线
+
+- **1. 标准 QUIC v1 唯一默认主路径（零旁路 / 零伪装）**：
+  - Spate 线协议必须 100% 兼容标准 QUIC v1（RFC 9000 / RFC 9001 / RFC 9002）。默认通信主路径即直接运行标准 QUIC v1 Long/Short Header、TLS 1.3 加密握手与密钥调度（`Initial` / `Handshake` / `1-RTT` 包号空间）、Header Protection、标准 VarInt 与标准帧格式（含 `PADDING`、`PING`、`ACK`、`CRYPTO`、`STREAM`、`MAX_DATA`、`MAX_STREAM_DATA`、`MAX_STREAMS`、`PATH_CHALLENGE`、`PATH_RESPONSE`、`CONNECTION_CLOSE`、`HANDSHAKE_DONE` 等）以及标准 Transport Parameters。
+  - 支持配置标准 ALPN（如 `"h3"` 或自定义应用协议）以具备标准 QUIC 线特征；同时须严格区分传输层兼容与 HTTP/3 应用协议——仅配置自有 ALPN 不等同于实现 HTTP/3，若对外宣称支持 `h3` 须另行通过 RFC 9114 控制流、`SETTINGS` 与真实请求/响应验证，且不得虚构或承诺运营商 QoS 绕过效果。
+  - **严禁双轨旁路或伪装外壳**：禁止保留“Spate 自互通走明文/私有协议、仅遇到 `quinn` 时才切换 QUIC”的双轨作弊路径，禁止通过 feature flag 或隐藏开关绕过标准 QUIC 跑基准测试；基准测试、默认连接与跨库互通必须使用同一套标准 QUIC v1 正式协议栈。
+- **2. `quinn` 双向真实互通强制自动化测试（纳入默认 `cargo test`，严禁 `#[ignore]`）**：
+  - 默认测试套件必须包含 `tests/quic_quinn_interop_test.rs`，在 `[dev-dependencies]` 中引入**未修改的标准 `quinn` 库**（禁止对 `quinn` 打本地补丁迁就非标准行为），纳入 `cargo test --workspace --all-features` 默认执行，**严禁**标记 `#[ignore]` 或在 CI 中跳过。
+  - 必须双向覆盖 **`Spate Client ↔ quinn Server`** 与 **`quinn Client ↔ Spate Server`** 两个方向，并至少自动化验证以下场景：
+    - **TLS 1.3 握手与负向校验**：正常证书链校验通过、错误证书 / 不信任 CA 必须拒连；ALPN 匹配通过、ALPN 不匹配必须拒连；
+    - **多流并发读写与完整性校验**：并发多条双向/单向流（同时覆盖小包与跨流控窗口的大流）收发，逐流校验长度与 SHA-256 摘要；
+    - **流控与连接生命周期**：半关闭（`FIN`）、流控背压（`MAX_DATA` / `MAX_STREAM_DATA`）及 `CONNECTION_CLOSE` 错误码与 reason 准确传递；
+    - **弱网代理跨库传输**：挂载 `tests/common/rtt_proxy.rs`（注入 RTT + 丢包 + `1472B` MTU 约束）完成 `Spate ↔ quinn` 双向大数据传输与 SHA-256 校验；
+    - **连接迁移互通**：客户端切换本地 UDP 端口/socket 迁移后，触发并完成标准 `PATH_CHALLENGE` / `PATH_RESPONSE` 路径验证，不断流完成传输。
+- **3. 原始 UDP 线报文真伪审计（Wire Sniffer Anti-Cheat）**：
+  - 针对**默认 `Spate ↔ Spate` 通信路径**，必须包含纳入默认测试套件（严禁 `#[ignore]`）的自动化原始 UDP 抓包审计测试，在代理/拦截层直接对真实 UDP 线报文做结构与密文断言：
+    - **Client Initial 包（RFC 9000 §17.2 & §14.1）**：必须为 Long Header（首字节 `bit 7 = 1`）、Fixed Bit 置 `1`（`bit 6 = 1`）、Version 字段精确等于 QUIC v1 `0x00000001`，且包含 Client Initial 的首个 UDP 数据报总载荷 `≥ 1200B`；
+    - **1-RTT 稳态应用包（RFC 9000 §17.3）**：必须为 1-RTT Short Header（首字节 `bit 7 = 0`、`bit 6 = 1`），且载荷为真实 TLS 1.3 AEAD 密文而非明文业务帧（审计须验证无明文业务特征串、具备高熵密文特征如香农熵 `> 7.8 bits/byte`，并结合端侧已认证 1-RTT `STREAM` 事件交叉核实）。
+- **4. 性能不退化超过 5% 红线、基线锚点与诚实口径**：
+  - **永久锚定的 QUIC 升级验收基准**：锚定 `origin/main@ac74661`（对应 `docs/bench_results/latest.json` 中 `cd2d127` 实测数据，OrbStack Debian 13 `7.3.7-orbstack`、MTU `1500B`、`--profile standard` 97 档 / 219 轮；后续 `docs/bench_results/{previous,latest}.json` 的滚动轮转不得替换或稀释本次 QUIC 升级验收锚点）：
+    - Layer A 26 档全矩阵 GeoMean 基线 `9.1403 MiB/s`（`76.674 Mbps`）→ **`-5%` 红线下限 `8.683 MiB/s`**（精确 `8.6833 MiB/s`）；
+    - 原 12 档兼容 GeoMean 基线 `8.8789 MiB/s` → **`-5%` 红线下限 `8.435 MiB/s`**（精确 `8.4350 MiB/s`）；
+    - Layer A 26 档均值重传率基线 `6.352%` → **`+5%` 相对上限 `6.670%`**（精确 `6.6696%`）；
+    - Layer A 26 档均值双向字节放大比基线 `1.1075x` → **`+5%` 相对上限 `1.163x`**（精确 `1.1629x`）；
+    - **严禁仅看均值掩盖单档大幅退化**：按 `scenario_id` 逐档核对核心弱网档位（Layer A / B2 / C），有效吞吐与重传率相对基线不得回退超过 5%（单档出现腰斩或显著恶化即便整体均值达标亦不予放行；基线为真零重传的 `0%` 丢包档不得放宽为异常非零重传）；同时须记录隔离 Linux 实测时的实际 GSO/GRO 卸载状态，严禁不同卸载状态混比。
+  - **诚实计时与统计口径**：
+    - `Connection::flush()` 及基准传输终点计时**必须等待对端实际 ACK 确认**，严禁退化为本地发送缓冲入队即返回；
+    - Layer B1 短流首次无票据冷连接（1-RTT TLS 1.3 握手）受 RFC 9001 §4 物理下界（`≥ 2×RTT`：1 RTT 建连握手 + 1 RTT 应用往返）约束，**必须保留真冷连原始计时口径如实测报**，并单独列报 `0-RTT` 会话恢复与 `warm_same` / `warm_new` 稳态数据；**严禁**通过隐藏预热、偷换会话票据、扣除握手耗时或切回非 QUIC 路径来伪造冷连绿灯；
+    - 重传率统计必须基于实际重发的数据/控制报文计数，严禁以丢包估计值替代真实重传统计。
+  - **64 连接内存探针与全局有界内存池护栏**：
+    - 必须保留 `global_buffer_bytes = 256 MiB` 全局动态弹性预算池与单连接封顶约束（先预留再授信；缩容仅停止新增授信，不得违反 RFC 9000 §4.1 撤回已通告的 `MAX_DATA`）；
+    - 参照 `origin/main@ac74661` 在 OrbStack Debian 13 Linux 下 `examples/inflight_mem_probe.rs`（64 连接，release，`base = 2.8 MiB`）基线：`idle baseline` **`0.05 MiB/conn`**（峰值 RSS `6.0 MiB`）、`default config live` **`3.57 MiB/conn`**（峰值 RSS `231.4 MiB`）、`default send 4 streams` **`4.55 MiB/conn`**（峰值 RSS `293.8 MiB`）；QUIC 升级与后续优化不得导致每连接内存与峰值 RSS 退化失控。
+- **5. 文档规范与双版本滚动对照**：
+  - 严格遵守 `§11.1` 文档留存分层规则：`README.md` 仅展示最新 1 次核心基准结果（原地替换，严禁历史对比列或 Stage 战报）；`docs/benchmarks.md` 仅保留 `Previous` vs `Latest` 2 版滚动对照窗口，严禁堆积第 3 版历史；`docs/bench_results/{previous,latest}.json` 仅在 `--profile standard` 全量 97 档 SHA-256 校验与上述门禁核查通过后方可由 `--rotate` 轮转（`--profile quick` 或失败严禁轮转）。
+

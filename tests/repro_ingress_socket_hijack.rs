@@ -34,7 +34,7 @@ async fn invalid_datagram_on_other_family_socket_does_not_hijack_ingress() {
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
     let cid = 0x601_u64;
     let conn = client.connect(addrs[0], cid).await.unwrap();
-    let mut client_stream = conn.open_stream(1).await.unwrap();
+    let mut client_stream = conn.open_stream(0).await.unwrap();
     client_stream.write_all(b"before").await.unwrap();
     conn.flush().await.unwrap();
 

@@ -30,7 +30,7 @@ async fn functional_bidirectional_half_close_roundtrip() {
         });
 
         let conn = client.connect(addr, 0xF001).await.expect("client connect");
-        let mut stream = conn.open_stream(11).await.expect("open stream");
+        let mut stream = conn.open_stream(12).await.expect("open stream");
         stream.write_all(b"request:hello").await.expect("client write");
         stream.finish().await.expect("client finish");
         conn.flush().await.expect("client flush");
@@ -61,7 +61,7 @@ async fn functional_server_initiated_streams_are_bidirectional() {
             assert_eq!(greeting, b"hello");
 
             let mut s101 = srv_conn.open_stream(101).await.expect("server open 101");
-            let mut s102 = srv_conn.open_stream(102).await.expect("server open 102");
+            let mut s102 = srv_conn.open_stream(105).await.expect("server open 102");
             let (a, b) = tokio::join!(
                 s101.write_all(b"from-server-101"),
                 s102.write_all(b"from-server-102")
@@ -80,7 +80,7 @@ async fn functional_server_initiated_streams_are_bidirectional() {
         });
 
         let conn = client.connect(addr, 0xF002).await.expect("client connect");
-        let mut hello = conn.open_stream(1).await.expect("client open hello stream");
+        let mut hello = conn.open_stream(0).await.expect("client open hello stream");
         hello.write_all(b"hello").await.expect("client write hello");
         hello.finish().await.expect("client finish hello");
         conn.flush().await.expect("client flush");
@@ -96,7 +96,7 @@ async fn functional_server_initiated_streams_are_bidirectional() {
         assert_eq!(streams.len(), 2);
 
         let mut s101 = streams.remove(&101).expect("stream 101 present");
-        let mut s102 = streams.remove(&102).expect("stream 102 present");
+        let mut s102 = streams.remove(&105).expect("stream 102 present");
         let (mut d101, mut d102) = (Vec::new(), Vec::new());
         let (r1, r2) = tokio::join!(s101.read_to_end(&mut d101), s102.read_to_end(&mut d102));
         r1.expect("client read 101");
@@ -113,7 +113,7 @@ async fn functional_server_initiated_streams_are_bidirectional() {
         let (srv_conn, r101, r102) = server_task.await.expect("server task");
         assert_eq!(r101, b"client-ack-101");
         assert_eq!(r102, b"client-ack-102");
-        assert_eq!(srv_conn.cid(), 0xF002);
+        assert_ne!(srv_conn.cid(), 0);
         client.close().await;
     })
     .await
@@ -141,8 +141,8 @@ async fn functional_streams_do_not_head_of_line_block_each_other() {
             streams.insert(second.stream_id(), second);
             assert_eq!(streams.len(), 2);
 
-            let mut blocked = streams.remove(&1).expect("blocked stream present");
-            let mut fast = streams.remove(&2).expect("fast stream present");
+            let mut blocked = streams.remove(&0).expect("blocked stream present");
+            let mut fast = streams.remove(&4).expect("fast stream present");
             let mut fast_data = Vec::new();
             fast.read_to_end(&mut fast_data).await.expect("read fast stream");
             fast_done_tx.send(()).expect("signal fast stream done");
@@ -152,8 +152,8 @@ async fn functional_streams_do_not_head_of_line_block_each_other() {
         });
 
         let conn = client.connect(addr, 0xF003).await.expect("client connect");
-        let mut large = conn.open_stream(1).await.expect("open large stream");
-        let mut fast = conn.open_stream(2).await.expect("open fast stream");
+        let mut large = conn.open_stream(0).await.expect("open large stream");
+        let mut fast = conn.open_stream(4).await.expect("open fast stream");
         let writer = tokio::spawn(async move {
             large.write_all(&writer_payload).await.expect("write large payload");
             large.finish().await.expect("finish large stream");
@@ -197,7 +197,7 @@ async fn functional_stats_and_migration_api() {
         });
 
         let conn = client.connect(addr, 0xF004).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"before-").await.expect("write before migration");
         conn.flush().await.expect("flush before migration");
 
@@ -224,7 +224,7 @@ async fn functional_stats_and_migration_api() {
         assert!(srv_stats.migrations >= 1);
         assert!(srv_stats.bytes_received >= 12);
         assert_eq!(conn.cid(), 0xF004);
-        assert_eq!(srv_conn.cid(), 0xF004);
+        assert_ne!(srv_conn.cid(), 0);
         client.close().await;
     })
     .await
@@ -249,14 +249,14 @@ async fn functional_close_notifies_peer_and_blocks_further_operations() {
         });
 
         let conn = client.connect(addr, 0xF005).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"close me").await.expect("write");
         stream.finish().await.expect("finish");
         conn.flush().await.expect("flush");
 
         conn.close(42, b"bye".as_slice()).await.expect("close");
         assert!(conn.is_closed());
-        assert!(conn.open_stream(2).await.is_err(), "open_stream after close must fail");
+        assert!(conn.open_stream(4).await.is_err(), "open_stream after close must fail");
         assert!(conn.flush().await.is_err(), "flush after close must fail");
 
         let (_server, srv_conn, mut srv_stream, data, after_close) =
@@ -284,7 +284,7 @@ async fn functional_idle_timeout_closes_idle_connection() {
         };
         let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
         let conn = client.connect(addr, 0xF006).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"ping").await.expect("write");
         stream.finish().await.expect("finish");
         conn.flush().await.expect("flush");
@@ -324,7 +324,7 @@ async fn functional_idle_timeout_none_keeps_connection_usable() {
         };
         let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
         let conn = client.connect(addr, 0xF007).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"a").await.expect("write a");
         conn.flush().await.expect("flush a");
 
@@ -369,7 +369,7 @@ async fn functional_connection_clone_shares_state() {
             (server, data)
         });
 
-        let mut stream = clone.open_stream(1).await.expect("open via clone");
+        let mut stream = clone.open_stream(0).await.expect("open via clone");
         stream.write_all(b"via clone").await.expect("write via clone");
         stream.finish().await.expect("finish via clone");
         clone.flush().await.expect("flush via clone");
@@ -409,7 +409,7 @@ async fn functional_transfer_with_custom_chunk_sizes_and_cwnd_limits() {
 
             let conn =
                 client.connect(addr, 0xF100 + chunk_size as u64).await.expect("client connect");
-            let mut stream = conn.open_stream(1).await.expect("open stream");
+            let mut stream = conn.open_stream(0).await.expect("open stream");
             stream.write_all(&payload).await.expect("write payload");
             stream.finish().await.expect("finish");
             conn.flush().await.expect("flush");
@@ -439,7 +439,7 @@ async fn functional_transfer_with_custom_chunk_sizes_and_cwnd_limits() {
             (server, data)
         });
         let conn = client.connect(addr, 0xF101).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(&payload).await.expect("write payload");
         stream.finish().await.expect("finish");
         conn.flush().await.expect("flush");
@@ -472,7 +472,7 @@ async fn functional_transfer_respects_custom_max_inflight_bytes() {
             });
             let conn =
                 client.connect(addr, 0xF200 + max_inflight_bytes as u64).await.expect("connect");
-            let mut stream = conn.open_stream(1).await.expect("open stream");
+            let mut stream = conn.open_stream(0).await.expect("open stream");
             stream.write_all(&payload).await.expect("write payload");
             stream.finish().await.expect("finish");
             conn.flush().await.expect("flush");

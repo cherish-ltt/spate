@@ -84,8 +84,8 @@ async fn e2e_30pct_loss_multistream_and_connection_migration() {
 
     let cid = 0xCAFE_BABE_0001;
     let client_conn = client.connect(server_addr, cid).await.unwrap();
-    let mut s1 = client_conn.open_stream(1).await.unwrap();
-    let mut s2 = client_conn.open_stream(2).await.unwrap();
+    let mut s1 = client_conn.open_stream(0).await.unwrap();
+    let mut s2 = client_conn.open_stream(4).await.unwrap();
 
     // Phase 1: send first 50% on both streams concurrently
     let (r1, r2) =
@@ -120,8 +120,8 @@ async fn e2e_30pct_loss_multistream_and_connection_migration() {
         .expect("e2e transfer timed out")
         .unwrap();
 
-    let (len1, sha1) = results.get(&1).expect("stream 1 received");
-    let (len2, sha2) = results.get(&2).expect("stream 2 received");
+    let (len1, sha1) = results.get(&0).expect("stream 0 received");
+    let (len2, sha2) = results.get(&4).expect("stream 4 received");
     assert_eq!(*len1, STREAM_SIZE);
     assert_eq!(*len2, STREAM_SIZE);
     assert_eq!(*sha1, expected_sha1);
@@ -188,7 +188,7 @@ async fn e2e_extreme_loss_30_50_70_integrity() {
         });
 
         let client_conn = client.connect(server_addr, seed).await.unwrap();
-        let mut stream = client_conn.open_stream(1).await.unwrap();
+        let mut stream = client_conn.open_stream(0).await.unwrap();
 
         let client_timeout = format!("extreme loss {rate} timed out on client");
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -263,7 +263,7 @@ async fn e2e_recv_window_overflow_retransmits_instead_of_truncating() {
     });
 
     let client_conn = client.connect(server_addr, 0x0D3D_2201).await.unwrap();
-    let mut stream = client_conn.open_stream(1).await.unwrap();
+    let mut stream = client_conn.open_stream(0).await.unwrap();
     stream.write_all(&payload).await.unwrap();
     stream.shutdown().await.unwrap();
     client_conn.flush().await.unwrap();

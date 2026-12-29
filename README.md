@@ -179,6 +179,7 @@ async fn main() -> std::io::Result<()> {
 <summary>版本更新日志</summary>
 
 - [docs/update/unreleased.md](docs/update/unreleased.md) — 未发布改动记录
+- [docs/update/v0.5.2026122910.md](docs/update/v0.5.2026122910.md) — 标准 QUIC v1 / TLS 1.3 全面升级与 `quinn` 双向互通、Linux GSO 与无锁批处理、BBRv2 浅队列削峰、每连接内存瘦身及公开 API 场景预设（含线协议不兼容升级说明）
 - [docs/update/v0.4.2026122716.md](docs/update/v0.4.2026122716.md) — RACK-TLP 乱序/抖动容忍、事件驱动 ACK 节流与流控帧合并、1500B DPLPMTUD 阶梯探测、BBRv2 浅队列尾丢治理与假重传遥测
 - [docs/update/v0.4.2026122706.md](docs/update/v0.4.2026122706.md) — BBRv2 拥塞控制、统一 Pacing、混合 ACK、非连续 SACK、可选 XOR FEC 与按 CID 聚批路由（含线协议不兼容升级说明）
 - [docs/update/v0.3.2026122516.md](docs/update/v0.3.2026122516.md) — 批量 UDP、流拆分、遥测、保活与关闭通知（含 Rust 源码兼容性说明）

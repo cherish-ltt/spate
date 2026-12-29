@@ -10,7 +10,8 @@ use super::{CloseInfo, ConnectionActor};
 use crate::budget::{RECV_CONN_FLOOR, RECV_STREAM_FLOOR};
 use crate::connection::reliability::AckInput;
 use crate::endpoint::{
-    InboundDatagram, OWN_SOCKET_IDX, PktBatch, drain_slab_burst, recycle_pkt_batch, take_pkt_batch,
+    BatchPool, InboundDatagram, OWN_SOCKET_IDX, PktBatch, drain_slab_burst, recycle_pkt_batch,
+    take_pkt_batch,
 };
 use crate::protocol::AckRange;
 use crate::quic::frame as qframe;
@@ -51,7 +52,11 @@ impl ConnectionActor {
                     break;
                 }
             }
-            recycle_pkt_batch(&self.batch_pool, batch);
+            if !self.own_socket {
+                recycle_pkt_batch(&self.batch_pool, batch);
+            } else {
+                recycle_pkt_batch(&BatchPool::default(), batch);
+            }
             if peer_close.is_some() || tls_fail.is_some() {
                 break;
             }
@@ -246,6 +251,37 @@ impl ConnectionActor {
         }
     }
 
+    /// Decodes a standard RFC 9000 §19.3 `ACK` (`0x02` / `0x03`) frame directly into a reusable
+    /// scratch buffer (`ack_ranges_scratch`), bypassing the per-packet `Vec<AckRange>` allocation
+    /// in `qframe::decode_next_frame`.
+    #[inline]
+    fn decode_ack_into_scratch(
+        cursor: &mut &[u8],
+        frame_type: u64,
+        out_ranges: &mut Vec<AckRange>,
+    ) -> Result<(u64, u64, u64), ()> {
+        use crate::quic::varint;
+        let largest_acked = varint::decode_slice(cursor).ok_or(())?;
+        let ack_delay_encoded = varint::decode_slice(cursor).ok_or(())?;
+        let range_count = varint::decode_slice(cursor).ok_or(())? as usize;
+        let first_range = varint::decode_slice(cursor).ok_or(())?;
+        if range_count > 1024 {
+            return Err(());
+        }
+        out_ranges.clear();
+        for _ in 0..range_count {
+            let gap = varint::decode_slice(cursor).ok_or(())?;
+            let len = varint::decode_slice(cursor).ok_or(())?;
+            out_ranges.push(AckRange { gap, len });
+        }
+        if frame_type == qframe::FRAME_ACK_ECN {
+            let _ect0 = varint::decode_slice(cursor).ok_or(())?;
+            let _ect1 = varint::decode_slice(cursor).ok_or(())?;
+            let _ce = varint::decode_slice(cursor).ok_or(())?;
+        }
+        Ok((largest_acked, ack_delay_encoded, first_range))
+    }
+
     /// Processes a single incoming UDP datagram which may contain one or more coalesced QUIC v1
     /// packets (Initial, Handshake, and/or 1-RTT Short Header).
     pub(super) fn handle_incoming_datagram(
@@ -335,7 +371,47 @@ impl ConnectionActor {
                     let mut saw_non_dup_handshake_done = false;
                     let already_confirmed = self.quic.handshake_confirmed;
 
-                    while let Ok(Some(frame)) = qframe::decode_next_frame(&frozen, &mut cursor) {
+                    while !cursor.is_empty() {
+                        // Fast zero-allocation path for 1-RTT ACK / ACK_ECN frames: bypasses
+                        // `DecodedFrame::Ack`'s per-frame `Vec<AckRange>` heap allocation by
+                        // decoding directly into `self.ack_ranges_scratch`.
+                        let first_byte = cursor[0];
+                        if first_byte == qframe::FRAME_ACK as u8
+                            || first_byte == qframe::FRAME_ACK_ECN as u8
+                        {
+                            cursor = &cursor[1..];
+                            let mut ack_ranges = std::mem::take(&mut self.ack_ranges_scratch);
+                            let decoded = Self::decode_ack_into_scratch(
+                                &mut cursor,
+                                u64::from(first_byte),
+                                &mut ack_ranges,
+                            );
+                            if let Ok((largest_acked, ack_delay_encoded, first_range)) = decoded {
+                                saw_non_dup_handshake_done = true;
+                                saw_ack = true;
+                                self.retire_quic_ack(
+                                    largest_acked,
+                                    ack_delay_encoded,
+                                    first_range,
+                                    &ack_ranges,
+                                    now,
+                                );
+                                ack_ranges.clear();
+                                if ack_ranges.capacity() <= 64 {
+                                    self.ack_ranges_scratch = ack_ranges;
+                                }
+                                continue;
+                            }
+                            ack_ranges.clear();
+                            if ack_ranges.capacity() <= 64 {
+                                self.ack_ranges_scratch = ack_ranges;
+                            }
+                            break;
+                        }
+                        let Ok(Some(frame)) = qframe::decode_next_frame(&frozen, &mut cursor)
+                        else {
+                            break;
+                        };
                         if frame.is_ack_eliciting() {
                             is_ack_eliciting = true;
                         }
@@ -636,5 +712,48 @@ impl ConnectionActor {
             }
         }
         (eof, false, dup_data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_ack_into_scratch_reuses_buffer_and_handles_ack_and_ecn() {
+        let mut wire = Vec::new();
+        let expected = [AckRange { gap: 1, len: 3 }, AckRange { gap: 0, len: 7 }];
+        qframe::encode_ack(&mut wire, 100, 42, 5, &expected);
+
+        let mut scratch = Vec::with_capacity(8);
+        let ptr_before = scratch.as_ptr();
+        let cap_before = scratch.capacity();
+
+        // Standard ACK (0x02)
+        let mut cursor = &wire[1..];
+        let (largest, delay, first) =
+            ConnectionActor::decode_ack_into_scratch(&mut cursor, qframe::FRAME_ACK, &mut scratch)
+                .unwrap();
+        assert_eq!((largest, delay, first), (100, 42, 5));
+        assert_eq!(scratch, expected);
+        assert!(cursor.is_empty());
+        assert_eq!(scratch.as_ptr(), ptr_before, "scratch Vec must be reused without reallocation");
+        assert_eq!(scratch.capacity(), cap_before);
+
+        // ACK_ECN (0x03) with 3 ECN varint counters appended
+        let mut ecn_wire = wire.clone();
+        ecn_wire[0] = qframe::FRAME_ACK_ECN as u8;
+        ecn_wire.extend_from_slice(&[1, 2, 3]);
+        let mut cursor = &ecn_wire[1..];
+        let (largest, delay, first) = ConnectionActor::decode_ack_into_scratch(
+            &mut cursor,
+            qframe::FRAME_ACK_ECN,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!((largest, delay, first), (100, 42, 5));
+        assert_eq!(scratch, expected);
+        assert!(cursor.is_empty());
+        assert_eq!(scratch.as_ptr(), ptr_before, "ACK_ECN decode must also reuse scratch Vec");
     }
 }

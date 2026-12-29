@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -29,7 +30,8 @@ use crate::udp_batch::{RxSlab, try_recv_batch};
 const DEMUX_CONN_CHANNEL_CAP: usize = 128;
 const DEMUX_SLAB_INIT: usize = 64 * 1024;
 const DEMUX_SLAB_MAX: usize = 256 * 1024;
-const BATCH_POOL_CAP: usize = 64;
+const BATCH_POOL_CAP: usize = 32;
+const TLS_BATCH_POOL_CAP: usize = 8;
 const PACKET_OVERHEAD_BYTES: usize = 16 + 1 + 8 + 8 + 2; // PacketHeader(16) + StreamFrameHdr(19)
 const DUAL_STACK_ZERO_PORT_ATTEMPTS: usize = 5;
 pub(crate) const OWN_SOCKET_IDX: u8 = u8::MAX;
@@ -47,26 +49,55 @@ pub(crate) struct InboundDatagram {
 }
 
 pub(crate) type PktBatch = Vec<InboundDatagram>;
-pub(crate) type BatchPool = Arc<StdMutex<Vec<PktBatch>>>;
 
+thread_local! {
+    static TLS_BATCH_POOL: RefCell<Vec<PktBatch>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lock-free batch-recycling handle shared between [`DemuxRouter`] and connection actors.
+///
+/// - Demux-routed server connections hold a bounded lock-free `mpsc::Sender<PktBatch>` that
+///   returns drained batches directly to `DemuxRouter` without cross-connection `Mutex` contention
+///   or cross-thread pool starvation.
+/// - Dedicated-socket (`own_socket`) client connections and tests leave `return_tx == None` and
+///   recycle purely through the thread-local `TLS_BATCH_POOL` (zero locks, zero atomics).
+#[derive(Clone, Default)]
+pub(crate) struct BatchPool {
+    return_tx: Option<mpsc::Sender<PktBatch>>,
+}
+
+#[cfg(test)]
 #[inline]
 pub(crate) fn new_batch_pool() -> BatchPool {
-    Arc::new(StdMutex::new(Vec::with_capacity(BATCH_POOL_CAP)))
+    BatchPool { return_tx: None }
 }
 
 #[inline]
-pub(crate) fn take_pkt_batch(pool: &BatchPool) -> PktBatch {
-    pool.try_lock().ok().and_then(|mut g| g.pop()).unwrap_or_else(|| Vec::with_capacity(8))
+fn new_demux_batch_pool() -> (BatchPool, mpsc::Receiver<PktBatch>) {
+    let (tx, rx) = mpsc::channel(BATCH_POOL_CAP);
+    (BatchPool { return_tx: Some(tx) }, rx)
+}
+
+#[inline]
+pub(crate) fn take_pkt_batch(_pool: &BatchPool) -> PktBatch {
+    TLS_BATCH_POOL.with(|cell| cell.borrow_mut().pop()).unwrap_or_else(|| Vec::with_capacity(8))
 }
 
 #[inline]
 pub(crate) fn recycle_pkt_batch(pool: &BatchPool, mut batch: PktBatch) {
     batch.clear();
-    if batch.capacity() <= 128
-        && let Ok(mut g) = pool.try_lock()
-        && g.len() < BATCH_POOL_CAP
-    {
-        g.push(batch);
+    if batch.capacity() > 128 {
+        return;
+    }
+    if let Some(tx) = &pool.return_tx {
+        let _ = tx.try_send(batch);
+    } else {
+        TLS_BATCH_POOL.with(|cell| {
+            let mut local = cell.borrow_mut();
+            if local.len() < TLS_BATCH_POOL_CAP {
+                local.push(batch);
+            }
+        });
     }
 }
 
@@ -913,6 +944,8 @@ struct DemuxRouter {
     recv_error_notify: Arc<Notify>,
     pending_batches: FxHashMap<u64, (mpsc::Sender<PktBatch>, PktBatch)>,
     batch_pool: BatchPool,
+    free_batches: Vec<PktBatch>,
+    recycle_rx: mpsc::Receiver<PktBatch>,
     metrics: Arc<EndpointMetrics>,
     budget: Arc<BudgetPool>,
 }
@@ -933,6 +966,7 @@ impl DemuxRouter {
             Some(cfg) => cfg,
             None => default_client_tls_with_alpn(config.alpn_protocols.clone())?,
         };
+        let (batch_pool, recycle_rx) = new_demux_batch_pool();
         Ok(Self {
             sockets,
             connected_peers: [None, None],
@@ -947,10 +981,31 @@ impl DemuxRouter {
             recv_error: Arc::default(),
             recv_error_notify: Arc::new(Notify::new()),
             pending_batches: FxHashMap::default(),
-            batch_pool: new_batch_pool(),
+            batch_pool,
+            free_batches: Vec::with_capacity(BATCH_POOL_CAP),
+            recycle_rx,
             metrics,
             budget,
         })
+    }
+
+    #[inline]
+    fn take_batch(&mut self) -> PktBatch {
+        if let Some(batch) = self.free_batches.pop() {
+            return batch;
+        }
+        if let Ok(batch) = self.recycle_rx.try_recv() {
+            return batch;
+        }
+        Vec::with_capacity(8)
+    }
+
+    #[inline]
+    fn recycle_batch(&mut self, mut batch: PktBatch) {
+        batch.clear();
+        if batch.capacity() <= 128 && self.free_batches.len() < BATCH_POOL_CAP {
+            self.free_batches.push(batch);
+        }
     }
 
     fn listen_pair(&self) -> [Option<Arc<UdpSocket>>; 2] {
@@ -981,9 +1036,10 @@ impl DemuxRouter {
             return;
         }
         let mut closed_any = false;
-        for (cid, (tx, batch)) in self.pending_batches.drain() {
+        let mut drained = std::mem::take(&mut self.pending_batches);
+        for (cid, (tx, batch)) in drained.drain() {
             if batch.is_empty() {
-                recycle_pkt_batch(&self.batch_pool, batch);
+                self.recycle_batch(batch);
                 continue;
             }
             if let Err(err) = tx.try_send(batch) {
@@ -991,12 +1047,13 @@ impl DemuxRouter {
                     mpsc::error::TrySendError::Closed(b) => {
                         self.routes.remove(&cid);
                         closed_any = true;
-                        recycle_pkt_batch(&self.batch_pool, b);
+                        self.recycle_batch(b);
                     },
-                    mpsc::error::TrySendError::Full(b) => recycle_pkt_batch(&self.batch_pool, b),
+                    mpsc::error::TrySendError::Full(b) => self.recycle_batch(b),
                 }
             }
         }
+        self.pending_batches = drained;
         if closed_any {
             self.sync_active_connections();
         }
@@ -1077,20 +1134,28 @@ impl DemuxRouter {
             if self.pending_batches.contains_key(&cid) {
                 let entry = self.inbound_datagram(socket_idx, src_addr, datagram);
                 let mut closed = false;
+                let mut overflow: Option<(mpsc::Sender<PktBatch>, PktBatch)> = None;
                 if let Some((tx, batch)) = self.pending_batches.get_mut(&cid) {
                     batch.push(entry);
                     if batch.len() >= RECV_BATCH_SLICE_CAP {
-                        let full_batch = std::mem::replace(batch, take_pkt_batch(&self.batch_pool));
-                        if let Err(err) = tx.try_send(full_batch) {
-                            match err {
-                                mpsc::error::TrySendError::Closed(b) => {
-                                    closed = true;
-                                    recycle_pkt_batch(&self.batch_pool, b);
-                                },
-                                mpsc::error::TrySendError::Full(b) => {
-                                    recycle_pkt_batch(&self.batch_pool, b);
-                                },
-                            }
+                        let full = std::mem::take(batch);
+                        overflow = Some((tx.clone(), full));
+                    }
+                }
+                if let Some((tx, full_batch)) = overflow {
+                    let next_batch = self.take_batch();
+                    if let Some((_, batch)) = self.pending_batches.get_mut(&cid) {
+                        *batch = next_batch;
+                    }
+                    if let Err(err) = tx.try_send(full_batch) {
+                        match err {
+                            mpsc::error::TrySendError::Closed(b) => {
+                                closed = true;
+                                self.recycle_batch(b);
+                            },
+                            mpsc::error::TrySendError::Full(b) => {
+                                self.recycle_batch(b);
+                            },
                         }
                     }
                 }
@@ -1105,7 +1170,7 @@ impl DemuxRouter {
             if let Some(tx) = self.routes.get(&cid) {
                 if !tx.is_closed() {
                     let tx = tx.clone();
-                    let mut batch = take_pkt_batch(&self.batch_pool);
+                    let mut batch = self.take_batch();
                     batch.push(self.inbound_datagram(socket_idx, src_addr, datagram));
                     self.pending_batches.insert(cid, (tx, batch));
                     return false;
@@ -1164,7 +1229,7 @@ impl DemuxRouter {
         if hdr.dcid.as_u64() != Some(local_cid) {
             self.initial_routes.insert(hdr.dcid, local_cid);
         }
-        let mut batch = take_pkt_batch(&self.batch_pool);
+        let mut batch = self.take_batch();
         batch.push(self.inbound_datagram(socket_idx, src_addr, datagram));
         let _ = pkt_tx.try_send(batch);
         let metrics = self.metrics.clone();
@@ -2123,5 +2188,31 @@ mod tests {
         accept_rx.close();
         assert!(!router.dispatch(0, src, datagram(44)));
         assert_eq!(metrics.snapshot().connections_rejected, 2);
+    }
+
+    #[test]
+    fn batch_pool_recycles_lock_free_for_both_demux_and_thread_local() {
+        // Demux path: recycled batch returns through lock-free mpsc channel to the router.
+        let (demux_pool, mut rx) = new_demux_batch_pool();
+        let batch = Vec::with_capacity(16);
+        let ptr = batch.as_ptr();
+        recycle_pkt_batch(&demux_pool, batch);
+        let recycled = rx.try_recv().expect("demux pool must receive recycled batch");
+        assert_eq!(recycled.as_ptr(), ptr);
+        assert!(recycled.is_empty());
+
+        // Oversized batch (> 128 capacity) is dropped rather than retained.
+        let huge = Vec::with_capacity(256);
+        recycle_pkt_batch(&demux_pool, huge);
+        assert!(rx.try_recv().is_err(), "oversized batch must not be pooled");
+
+        // Thread-local path (`own_socket` clients): recycles in TLS without locks or channels.
+        let tls_pool = new_batch_pool();
+        let b2 = Vec::with_capacity(24);
+        let ptr2 = b2.as_ptr();
+        recycle_pkt_batch(&tls_pool, b2);
+        let taken = take_pkt_batch(&tls_pool);
+        assert_eq!(taken.as_ptr(), ptr2);
+        assert_eq!(taken.capacity(), 24);
     }
 }

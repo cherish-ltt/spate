@@ -26,7 +26,7 @@ use crate::budget::{
     INITIAL_PEER_STREAM_WINDOW, RECV_CONN_FLOOR, SEND_CONN_FLOOR,
 };
 use crate::endpoint::{BatchPool, EndpointConfig, PktBatch, recv_datagram_into_slab};
-use crate::protocol::{Frame, MAX_DATAGRAM_SIZE};
+use crate::protocol::{AckRange, Frame, MAX_DATAGRAM_SIZE};
 use crate::quic::crypto_space::QuicCryptoEngine;
 use crate::quic::packet::ConnectionId;
 use crate::quic::transport_params::TransportParameters;
@@ -239,6 +239,7 @@ struct ConnectionActor {
     merge_slab: BytesMut,
     tx_batch: Vec<PendingTx>,
     eof_scratch: Vec<u64>,
+    ack_ranges_scratch: Vec<AckRange>,
     recv_rx: RxSlab,
     own_socket: bool,
     flush_waiters: Vec<oneshot::Sender<io::Result<()>>>,
@@ -448,6 +449,7 @@ impl ConnectionActor {
             merge_slab: BytesMut::new(),
             tx_batch: Vec::new(),
             eof_scratch: Vec::new(),
+            ack_ranges_scratch: Vec::new(),
             recv_rx,
             own_socket: false,
             flush_waiters: Vec::new(),

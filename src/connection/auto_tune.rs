@@ -10,8 +10,11 @@ const DECAY_RATE_THRESHOLD: f64 = 0.20;
 #[derive(Debug)]
 pub(super) struct AutoTuneWindow {
     target: usize,
+    prev_sample_bytes: usize,
     sample_bytes: usize,
     sample_start: Instant,
+    last_expand_at: Option<Instant>,
+    expand_streak: u8,
     decay_bytes: usize,
     decay_start: Instant,
     cooldown_until: Option<Instant>,
@@ -22,8 +25,11 @@ impl AutoTuneWindow {
     pub(super) fn new(now: Instant) -> Self {
         Self {
             target: AUTO_TUNE_BASE_BYTES,
+            prev_sample_bytes: 0,
             sample_bytes: 0,
             sample_start: now,
+            last_expand_at: None,
+            expand_streak: 0,
             decay_bytes: 0,
             decay_start: now,
             cooldown_until: None,
@@ -64,16 +70,49 @@ impl AutoTuneWindow {
             return false;
         }
         let sample_window = Self::sample_window(rtt);
-        if now.saturating_duration_since(self.sample_start) > sample_window {
-            self.sample_bytes = 0;
+        let elapsed = now.saturating_duration_since(self.sample_start);
+        let effective_bytes = if elapsed <= sample_window {
+            self.sample_bytes = self.sample_bytes.saturating_add(bytes);
+            let prev_weight =
+                sample_window.saturating_sub(elapsed).as_secs_f64() / sample_window.as_secs_f64();
+            self.sample_bytes
+                .saturating_add(((self.prev_sample_bytes as f64) * prev_weight).round() as usize)
+        } else if elapsed <= sample_window.saturating_mul(2) {
+            self.prev_sample_bytes = self.sample_bytes;
+            self.sample_bytes = bytes;
+            self.sample_start += sample_window;
+            let new_elapsed = now.saturating_duration_since(self.sample_start);
+            let prev_weight = sample_window.saturating_sub(new_elapsed).as_secs_f64()
+                / sample_window.as_secs_f64();
+            self.sample_bytes
+                .saturating_add(((self.prev_sample_bytes as f64) * prev_weight).round() as usize)
+        } else {
+            self.prev_sample_bytes = 0;
+            self.sample_bytes = bytes;
             self.sample_start = now;
-        }
-        self.sample_bytes = self.sample_bytes.saturating_add(bytes);
+            self.sample_bytes
+        };
         let eff = self.target.min(pool_share).max(1);
-        if self.sample_bytes >= eff / 2 && self.target < pool_share {
-            self.target = self.target.saturating_mul(2).min(pool_share).max(AUTO_TUNE_BASE_BYTES);
+        if effective_bytes >= eff / 2 && self.target < pool_share {
+            let since_expand = self.last_expand_at.map(|t| now.saturating_duration_since(t));
+            let consecutive_rtt_ramp = since_expand
+                .is_some_and(|d| d > sample_window / 2 && d <= sample_window.saturating_mul(2));
+            if consecutive_rtt_ramp {
+                self.expand_streak = self.expand_streak.saturating_add(1);
+            } else {
+                self.expand_streak = 1;
+            }
+            // When consecutive RTT rounds keep saturating the expanded window (high-BDP ramp),
+            // step by 4x (strictly capped by `pool_share`) so 2 -> 4 -> 16 -> 64 MiB completes
+            // without stalling extra RTTs at intermediate power-of-two caps.
+            let mult =
+                if self.target > AUTO_TUNE_BASE_BYTES && self.expand_streak >= 2 { 4 } else { 2 };
+            self.target =
+                self.target.saturating_mul(mult).min(pool_share).max(AUTO_TUNE_BASE_BYTES);
+            self.prev_sample_bytes = 0;
             self.sample_bytes = 0;
             self.sample_start = now;
+            self.last_expand_at = Some(now);
             self.cooldown_until = None;
             self.low_streak = 0;
             return true;
@@ -96,6 +135,7 @@ impl AutoTuneWindow {
         let eff = self.target.min(pool_share).max(1);
         if occupied_bytes >= eff / 2 && self.target < pool_share {
             self.target = self.target.saturating_mul(2).min(pool_share).max(AUTO_TUNE_BASE_BYTES);
+            self.prev_sample_bytes = 0;
             self.sample_bytes = 0;
             self.sample_start = now;
             self.cooldown_until = None;
@@ -145,8 +185,11 @@ impl AutoTuneWindow {
             self.low_streak = self.low_streak.saturating_add(1);
             if self.low_streak >= AUTO_TUNE_DECAY_STREAK {
                 self.target = (self.target / 2).max(AUTO_TUNE_BASE_BYTES);
+                self.prev_sample_bytes = 0;
                 self.sample_bytes = 0;
                 self.sample_start = now;
+                self.expand_streak = 0;
+                self.last_expand_at = None;
                 let cooldown = Self::sample_window(rtt).saturating_mul(2).max(DECAY_COOLDOWN_MIN);
                 self.cooldown_until = Some(now + cooldown);
                 self.low_streak = 0;
@@ -244,5 +287,45 @@ mod tests {
         assert!(!at.record_progress(600 * 1024, t0, None, share));
         assert!(at.record_progress(600 * 1024, t0 + Duration::from_millis(80), None, share));
         assert_eq!(at.target(), 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn auto_tune_sliding_window_carries_across_rtt_boundary() {
+        let t0 = Instant::now();
+        let rtt = Some(Duration::from_millis(100));
+        let share = 32 * 1024 * 1024;
+        let mut at = AutoTuneWindow::new(t0);
+
+        // 700 KiB at 90ms + 500 KiB at 110ms (across the 100ms boundary): weighted carry-over
+        // (700 * 0.9 + 500 = 1130 KiB >= 1024 KiB) expands without losing an extra RTT.
+        assert!(!at.record_progress(700 * 1024, t0 + Duration::from_millis(90), rtt, share));
+        assert!(at.record_progress(500 * 1024, t0 + Duration::from_millis(110), rtt, share));
+        assert_eq!(at.target(), 4 * 1024 * 1024);
+
+        // Idle gap > 2 * sample_window resets carry-over so sparse traffic cannot accumulate.
+        assert!(!at.record_progress(1024 * 1024, t0 + Duration::from_millis(400), rtt, share));
+        assert!(!at.record_progress(1024 * 1024, t0 + Duration::from_millis(700), rtt, share));
+        assert_eq!(at.target(), 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn auto_tune_consecutive_rtt_ramp_steps_4x_and_respects_pool_share() {
+        let t0 = Instant::now();
+        let rtt = Some(Duration::from_millis(100));
+        let share = 20 * 1024 * 1024;
+        let mut at = AutoTuneWindow::new(t0);
+        assert_eq!(at.target(), AUTO_TUNE_BASE_BYTES);
+
+        // First expansion from base 2 MiB stays 2x -> 4 MiB.
+        assert!(at.record_progress(1024 * 1024, t0 + Duration::from_millis(90), rtt, share));
+        assert_eq!(at.target(), 4 * 1024 * 1024);
+
+        // Consecutive RTT saturation (~100ms later) steps 4x -> 16 MiB.
+        assert!(at.record_progress(2 * 1024 * 1024, t0 + Duration::from_millis(190), rtt, share));
+        assert_eq!(at.target(), 16 * 1024 * 1024);
+
+        // Next consecutive RTT saturation is strictly capped at pool_share (20 MiB).
+        assert!(at.record_progress(8 * 1024 * 1024, t0 + Duration::from_millis(290), rtt, share));
+        assert_eq!(at.target(), share);
     }
 }

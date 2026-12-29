@@ -502,9 +502,57 @@ fn apply_header_protection(
         .expect("QUIC header protection");
 }
 
+/// Returns the exact QUIC 1-RTT Short Header length (`1B flags + dcid_len + pn_len`).
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn short_header_len(dcid_len: usize, pn_len: usize) -> usize {
+    1 + dcid_len + pn_len
+}
+
+/// Returns the maximum 1-RTT plaintext frame budget (in bytes) that fits within `max_udp_payload`
+/// after accounting for the Short Header (`1 + dcid_len + pn_len`), AEAD authentication tag, and
+/// RFC 9001 §5.4.2 Header Protection sample minimum length (`pn_len + payload >= 4`).
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn max_short_packet_frame_budget(
+    max_udp_payload: usize,
+    dcid_len: usize,
+    pn_len: usize,
+    tag_len: usize,
+) -> usize {
+    let hdr_len = short_header_len(dcid_len, pn_len);
+    let min_hp_pad = 4usize.saturating_sub(pn_len);
+    let min_total = hdr_len + min_hp_pad + tag_len;
+    if max_udp_payload < min_total {
+        return 0;
+    }
+    max_udp_payload - hdr_len - tag_len
+}
+
+/// Returns the exact maximum `STREAM` frame payload length that fits inside a single 1-RTT UDP
+/// datagram of at most `max_udp_payload` bytes (e.g. `1472` for IPv4 1500B MTU), accounting for
+/// `dcid_len`, `pn_len`, `tag_len`, `stream_id`, `offset` (including `>= 1 GiB` 8-byte VarInt),
+/// and optional `LEN` field.
+#[allow(dead_code, clippy::too_many_arguments)]
+#[inline]
+pub(crate) const fn max_1rtt_stream_payload(
+    max_udp_payload: usize,
+    dcid_len: usize,
+    pn_len: usize,
+    tag_len: usize,
+    stream_id: u64,
+    offset: u64,
+    include_len: bool,
+) -> usize {
+    let frame_budget = max_short_packet_frame_budget(max_udp_payload, dcid_len, pn_len, tag_len);
+    super::frame::max_stream_data_in_budget(frame_budget, stream_id, offset, include_len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quic::frame as qframe;
+    use rustls::quic::Version;
 
     #[test]
     fn pn_decode_rfc9000_appendix_a_example() {
@@ -512,5 +560,115 @@ mod tests {
         assert_eq!(decode_pn(Some(0xa82f_30ea), 0x9b32, 2), 0xa82f_9b32);
         assert_eq!(decode_pn(None, 0, 2), 0);
         assert_eq!(decode_pn(Some(0), 1, 2), 1);
+    }
+
+    #[test]
+    fn exact_1rtt_stream_payload_budget_respects_mtu_over_1gib_offset() {
+        let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .expect("TLS13 AES-128-GCM")
+            .quic_suite()
+            .expect("QUIC suite");
+        let client_initial = suite.keys(&[0x01; 8], rustls::Side::Client, Version::V1);
+        let tag_len = client_initial.local.packet.tag_len();
+        assert_eq!(tag_len, 16);
+
+        let dcid = ConnectionId::from_u64(0x1122_3344_5566_7788);
+        let mtus = [1200usize, 1452, 1472];
+        let offsets = [
+            0u64,
+            63,
+            64,
+            16_383,
+            16_384,
+            16 * 1024 * 1024,
+            (1u64 << 30) - 1,
+            1u64 << 30,              // 1 GiB (8B varint boundary)
+            (1u64 << 30) + 1,        // 1 GiB + 1
+            10 * 1024 * 1024 * 1024, // 10 GiB
+        ];
+        let stream_ids = [0u64, 4, 64, 16_384];
+        let pn_cases = [(10u64, Some(5u64), 2usize), (100_000u64, Some(0u64), 4usize)];
+
+        for &mtu in &mtus {
+            for &offset in &offsets {
+                for &stream_id in &stream_ids {
+                    for &(pn, largest_acked, expected_pn_len) in &pn_cases {
+                        assert_eq!(encoded_pn_len(pn, largest_acked), expected_pn_len);
+                        for include_len in [false, true] {
+                            let max_data = max_1rtt_stream_payload(
+                                mtu,
+                                dcid.len(),
+                                expected_pn_len,
+                                tag_len,
+                                stream_id,
+                                offset,
+                                include_len,
+                            );
+                            let payload = vec![0xab; max_data];
+                            let mut out = Vec::with_capacity(mtu + 16);
+                            let (start, pn_off, pn_len) =
+                                begin_short_packet(&mut out, dcid, pn, largest_acked, false);
+                            qframe::encode_stream(
+                                &mut out,
+                                stream_id,
+                                offset,
+                                &payload,
+                                false,
+                                include_len,
+                            );
+                            let wire_len = seal_short_packet_in_place(
+                                &mut out,
+                                start,
+                                pn_off,
+                                pn_len,
+                                pn,
+                                client_initial.local.packet.as_ref(),
+                                client_initial.local.header.as_ref(),
+                            );
+                            assert!(
+                                wire_len <= mtu,
+                                "wire_len {wire_len} > mtu {mtu} (offset={offset}, sid={stream_id}, pn_len={pn_len}, include_len={include_len})"
+                            );
+                            // Tightness check: adding 1 more byte must exceed mtu (except at VarInt len growth steps).
+                            let next_hdr = qframe::stream_frame_header_len(
+                                stream_id,
+                                offset,
+                                max_data + 1,
+                                include_len,
+                            );
+                            let next_wire = short_header_len(dcid.len(), pn_len)
+                                + next_hdr
+                                + (max_data + 1)
+                                + tag_len;
+                            assert!(
+                                next_wire > mtu,
+                                "budget not tight: next_wire={next_wire} <= mtu={mtu} (offset={offset}, sid={stream_id}, include_len={include_len})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn max_stream_data_in_budget_varint_len_boundaries() {
+        // stream_id=0 (1B), offset=0 (0B) -> base = 2B (type + sid).
+        // With include_len=true:
+        // budget=66 -> rem=64 -> 63B data + 1B len = 64B (fits exactly).
+        assert_eq!(qframe::max_stream_data_in_budget(66, 0, 0, true), 63);
+        // budget=67 -> rem=65 -> 64B data would need 2B len (66B > 65B), so max is still 63B.
+        assert_eq!(qframe::max_stream_data_in_budget(67, 0, 0, true), 63);
+        // budget=68 -> rem=66 -> 64B data + 2B len = 66B (fits exactly).
+        assert_eq!(qframe::max_stream_data_in_budget(68, 0, 0, true), 64);
+
+        // 2B -> 4B boundary at 16384:
+        // base=2, 16383B + 2B len = 16385B -> budget=16387.
+        assert_eq!(qframe::max_stream_data_in_budget(16387, 0, 0, true), 16383);
+        // budget=16388/16389 -> 16384B needs 4B len (16388B rem -> budget=16390).
+        assert_eq!(qframe::max_stream_data_in_budget(16388, 0, 0, true), 16383);
+        assert_eq!(qframe::max_stream_data_in_budget(16389, 0, 0, true), 16383);
+        assert_eq!(qframe::max_stream_data_in_budget(16390, 0, 0, true), 16384);
     }
 }

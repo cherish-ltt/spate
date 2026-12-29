@@ -14,11 +14,12 @@ const PROBE_BW_BOUNDED_CRUISE_ROUNDS: u64 = 12;
 const PROBE_BW_MAX_CRUISE_DUR: Duration = Duration::from_millis(1200);
 const PROBE_BW_BOUNDED_MAX_CRUISE_DUR: Duration = Duration::from_millis(2400);
 const PROBE_UP_BOUNDED_GAIN: f64 = 1.25;
-const SHALLOW_LOSS_THRESH: f64 = 0.28;
-const SHALLOW_MIN_ROUND_PKTS: usize = 48;
+const SHALLOW_LOSS_THRESH: f64 = 0.32;
+const SHALLOW_MIN_ROUND_PKTS: usize = 64;
 const PROBE_UP_LOSS_DELTA: f64 = 0.05;
 const PROBE_UP_FAST_EXIT_LOST_PKTS: usize = 8;
-const ELASTICITY_MAX_TIGHTEN_STEPS: u8 = 3;
+const ELASTICITY_MIN_ROUND_PKTS: usize = 48;
+const ELASTICITY_MAX_TIGHTEN_STEPS: u8 = 2;
 const MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
 const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
 const MAX_LOSS_COMP_GAIN: f64 = 1.35;
@@ -487,10 +488,11 @@ impl BbrState {
         self.check_cruise_loss_elasticity(r_tot, r_loss, queue_building, (min_cwnd, max_cwnd));
     }
 
-    /// Causal elasticity check during shallow-bounded `Cruise`: tightens `inflight_hi` by 10%
-    /// and verifies whether loss rate drops materially (>= 35% relative reduction, e.g. 20% -> <=13%).
-    /// If loss drops materially, the loss is elastic (real shallow queue) so `inflight_hi` is kept;
-    /// otherwise it is inelastic random WAN loss so `inflight_hi` is released immediately.
+    /// Causal elasticity check during shallow-bounded `Cruise`: tightens `inflight_hi` by 15%
+    /// and verifies whether loss rate drops materially (>= 40% relative reduction or < 8% absolute)
+    /// over a statistically meaningful sample (`>= ELASTICITY_MIN_ROUND_PKTS`). If loss drops
+    /// materially, the loss is elastic (real shallow queue) so `inflight_hi` is kept; otherwise it
+    /// is inelastic random WAN loss so `inflight_hi` and `shallow_bounded` are released immediately.
     fn check_cruise_loss_elasticity(
         &mut self,
         r_tot: usize,
@@ -515,7 +517,8 @@ impl BbrState {
             return;
         }
         if self.cruise_loss_rounds == 0 {
-            if r_tot >= 20 && r_loss > 0.06 && r_loss <= 0.26 {
+            if r_tot >= ELASTICITY_MIN_ROUND_PKTS && r_loss > 0.06 && r_loss <= SHALLOW_LOSS_THRESH
+            {
                 self.elasticity_pre_loss = r_loss;
                 self.cruise_loss_rounds = 1;
                 let tightened =
@@ -531,13 +534,14 @@ impl BbrState {
             self.ceiling_confirmed = true;
             return;
         }
-        if r_tot < 20 {
+        if r_tot < ELASTICITY_MIN_ROUND_PKTS {
             return;
         }
-        // Classify as elastic shallow queue when tightening by 15% visibly reduces loss
-        // (>= 25% relative drop) or brings loss below 10% (well below 15-20% random WAN loss).
-        // Only release `inflight_hi` when loss remains high and inelastic (>= 10% and < 25% drop).
-        if r_loss <= self.elasticity_pre_loss * 0.75 || r_loss < 0.10 {
+        // Classify as elastic shallow queue only when tightening by 15% produces a strong
+        // deterministic loss drop (>= 40% relative reduction, e.g. 20% -> <= 12%) or brings
+        // loss below 8%. Otherwise, persistent high loss is inelastic random WAN loss and
+        // `shallow_bounded` / `inflight_hi` must be released immediately.
+        if r_loss <= self.elasticity_pre_loss * 0.60 || r_loss < 0.08 {
             self.ceiling_confirmed = true;
             if r_loss > 0.05 && self.elasticity_tighten_steps < ELASTICITY_MAX_TIGHTEN_STEPS {
                 self.elasticity_pre_loss = r_loss;
@@ -664,13 +668,14 @@ impl BbrState {
                     self.enter_probe_bw(ProbeBwPhase::Down, now);
                     return;
                 }
-                // Under sustained non-congestive random loss (>2% loss EWMA + flat RTT), relax a
-                // stale deep-queue `inflight_hi` so 5% random loss does not stay pinned below
-                // 2x BDP when `loss_rate_ewma` fluctuates across 5%. Under clean links (0% loss,
-                // e.g. ~1x BDP queues like lim850), retain `inflight_hi` through Cruise and let
-                // ProbeUp test headroom cleanly.
+                // Under sustained non-congestive random loss (>2% EWMA, or >0.5% EWMA with active
+                // loss in this flat-RTT round, covering 1% random-loss high-BDP links), relax a
+                // stale deep-queue `inflight_hi` so random loss does not stay pinned below 2x BDP.
+                // Under clean links (0% loss, e.g. ~1x BDP queues like lim850/lim2000), retain
+                // `inflight_hi` through Cruise and let ProbeUp test headroom cleanly.
                 if !self.shallow_bounded
-                    && self.loss_rate_ewma > 0.02
+                    && (self.loss_rate_ewma > 0.02
+                        || (self.loss_rate_ewma > 0.005 && self.loss_in_round))
                     && round_start
                     && self.is_non_congested_with_reo(sample.srtt, sample.reordering_time)
                     && !queue_building
@@ -1696,6 +1701,197 @@ mod tests {
             bbr_clean.mode(),
             BbrMode::Drain,
             "clean 0%-loss link must still exit Startup early on ~1x BDP queue rise"
+        );
+    }
+
+    #[test]
+    fn bbr_elasticity_rejects_20pct_random_loss_jitter_and_releases_shallow_bound() {
+        let mut bbr = BbrState::new(1024 * 1024);
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(100);
+        let min_cwnd = 16 * 1024;
+        let max_cwnd = 16 * 1024 * 1024;
+        let mut cwnd = 1_500_000;
+        let mut delivered = 0u64;
+
+        // Establish steady Cruise at ~100 Mbps.
+        for r in 0..6u32 {
+            let now = t0 + rtt * (r + 1);
+            let prior = delivered;
+            delivered += 1_250_000;
+            let sample = RateSample {
+                delivered_bytes: 1_250_000,
+                interval: rtt,
+                prior_delivered: prior,
+                acked_pkts: 80,
+                acked_bytes: 1_250_000,
+                is_app_limited: false,
+                latest_rtt: Some(rtt),
+                srtt: Some(rtt),
+                reordering_time: Duration::ZERO,
+                inflight_before: cwnd,
+                inflight_after: cwnd / 2,
+            };
+            cwnd = bbr.on_ack(
+                &sample,
+                AckContext { total_delivered: delivered, min_cwnd, max_cwnd, current_cwnd: cwnd },
+                now,
+            );
+        }
+        assert_eq!(bbr.mode(), BbrMode::ProbeBw(ProbeBwPhase::Cruise));
+
+        // Force entry into shallow_bounded via a single >32% burst round.
+        bbr.record_loss(35);
+        let prior = delivered;
+        delivered += 600_000;
+        let burst = RateSample {
+            delivered_bytes: 600_000,
+            interval: rtt,
+            prior_delivered: prior,
+            acked_pkts: 65,
+            acked_bytes: 600_000,
+            is_app_limited: false,
+            latest_rtt: Some(rtt + Duration::from_millis(2)),
+            srtt: Some(rtt + Duration::from_millis(2)),
+            reordering_time: Duration::ZERO,
+            inflight_before: cwnd,
+            inflight_after: cwnd / 2,
+        };
+        cwnd = bbr.on_ack(
+            &burst,
+            AckContext { total_delivered: delivered, min_cwnd, max_cwnd, current_cwnd: cwnd },
+            t0 + rtt * 7,
+        );
+        assert!(bbr.shallow_bounded);
+
+        // Drain back to Cruise, then run 10 rounds of 20% random-loss statistical jitter
+        // (small-sample 22% blip ignored, then alternating 22% -> 16% -> 19% -> 16%):
+        // none of these achieve a >= 40% elastic loss drop, so shallow_bounded must release.
+        let round_losses: [(usize, usize); 10] = [
+            (0, 60),  // Down -> Cruise
+            (10, 50), // Cruise +1
+            (5, 19),  // r_tot=24 (< 48): small sample ignored
+            (14, 50), // 21.9% (r_tot=64): initiates elasticity tighten
+            (12, 52), // cooldown +1
+            (10, 54), // 15.6% (28.6% relative drop < 40%): inelastic -> release!
+            (12, 52),
+            (10, 54),
+            (12, 52),
+            (11, 53),
+        ];
+        for (idx, (lost, acked)) in round_losses.into_iter().enumerate() {
+            let now = t0 + rtt * (8 + idx as u32);
+            if lost > 0 {
+                bbr.record_loss(lost);
+            }
+            let prior = delivered;
+            delivered += 900_000;
+            let sample = RateSample {
+                delivered_bytes: 900_000,
+                interval: rtt,
+                prior_delivered: prior,
+                acked_pkts: acked,
+                acked_bytes: 900_000,
+                is_app_limited: false,
+                latest_rtt: Some(rtt + Duration::from_millis(2)),
+                srtt: Some(rtt + Duration::from_millis(2)),
+                reordering_time: Duration::ZERO,
+                inflight_before: cwnd,
+                inflight_after: cwnd / 2,
+            };
+            cwnd = bbr.on_ack(
+                &sample,
+                AckContext { total_delivered: delivered, min_cwnd, max_cwnd, current_cwnd: cwnd },
+                now,
+            );
+        }
+        assert!(
+            !bbr.shallow_bounded && bbr.inflight_hi().is_none(),
+            "20% random-loss jitter (22% -> 16%) must release shallow_bounded instead of locking cwnd"
+        );
+    }
+
+    #[test]
+    fn bbr_cruise_relaxes_non_shallow_inflight_hi_under_1pct_random_loss_only() {
+        let mut bbr = BbrState::new(1024 * 1024);
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(100);
+        let min_cwnd = 16 * 1024;
+        let max_cwnd = 32 * 1024 * 1024;
+        let mut cwnd = 2_000_000;
+        let mut delivered = 0u64;
+
+        // Reach Cruise on a 500 Mbps link.
+        for r in 0..5u32 {
+            let now = t0 + rtt * (r + 1);
+            let prior = delivered;
+            delivered += 6_000_000;
+            let sample = RateSample {
+                delivered_bytes: 6_000_000,
+                interval: rtt,
+                prior_delivered: prior,
+                acked_pkts: 400,
+                acked_bytes: 6_000_000,
+                is_app_limited: false,
+                latest_rtt: Some(rtt),
+                srtt: Some(rtt),
+                reordering_time: Duration::ZERO,
+                inflight_before: cwnd,
+                inflight_after: 2_000_000,
+            };
+            cwnd = bbr.on_ack(
+                &sample,
+                AckContext { total_delivered: delivered, min_cwnd, max_cwnd, current_cwnd: cwnd },
+                now,
+            );
+        }
+
+        // Transient congestive loss sets non-shallow inflight_hi and enters Down.
+        let (shrunk, did_shrink) = bbr.on_loss(
+            LossContext {
+                lost_pkts: 3,
+                srtt: Some(Duration::from_millis(165)),
+                latest_rtt: Some(Duration::from_millis(175)),
+                reordering_time: Duration::ZERO,
+                inflight_before: 6_000_000,
+                min_cwnd,
+                max_cwnd,
+                current_cwnd: cwnd,
+            },
+            t0 + Duration::from_millis(550),
+        );
+        assert!(did_shrink);
+        cwnd = shrunk;
+        assert!(bbr.inflight_hi().is_some() && !bbr.shallow_bounded);
+
+        // Drain to Cruise and experience steady ~1% random loss with flat RTT.
+        for r in 6..12u32 {
+            let now = t0 + rtt * r;
+            bbr.record_loss(4);
+            let prior = delivered;
+            delivered += 6_000_000;
+            let sample = RateSample {
+                delivered_bytes: 6_000_000,
+                interval: rtt,
+                prior_delivered: prior,
+                acked_pkts: 400,
+                acked_bytes: 6_000_000,
+                is_app_limited: false,
+                latest_rtt: Some(rtt),
+                srtt: Some(rtt),
+                reordering_time: Duration::ZERO,
+                inflight_before: cwnd,
+                inflight_after: 2_000_000,
+            };
+            cwnd = bbr.on_ack(
+                &sample,
+                AckContext { total_delivered: delivered, min_cwnd, max_cwnd, current_cwnd: cwnd },
+                now,
+            );
+        }
+        assert!(
+            bbr.inflight_hi().is_none(),
+            "1% flat-RTT random loss must relax stale non-shallow inflight_hi during Cruise"
         );
     }
 }

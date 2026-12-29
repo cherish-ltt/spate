@@ -4,4 +4,4 @@
 
 ## 变更记录
 
-- （暂无未发布改动）
+- **固化仅发附注 Tag、禁止创建 GitHub Release 的发版规范（`AGENTS.md §11.6`）**：明确发版仅推送附注 Git Tag 触发 `.github/workflows/cargo-publish.yml`，严禁额外创建 GitHub Release。

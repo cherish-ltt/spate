@@ -20,7 +20,7 @@ pub(crate) enum StreamWriteCmd {
     Finish { stream_id: u64 },
 }
 
-const STREAM_WRITE_BLOCK: usize = 256 * 1024;
+const STREAM_WRITE_BLOCK: usize = 64 * 1024;
 const SMALL_WRITE_MAX: usize = 2048;
 const SMALL_WRITE_SLAB: usize = 16 * 1024;
 
@@ -504,6 +504,13 @@ impl AsyncWrite for Stream {
 }
 
 impl RecvStream {
+    pub(crate) fn new_recv_only(
+        rx: mpsc::UnboundedReceiver<Bytes>,
+        shared: Arc<StreamShared>,
+    ) -> Self {
+        Self { rx, read_buf: Bytes::new(), shared }
+    }
+
     /// 返回原双向流的 ID。
     pub fn stream_id(&self) -> u64 {
         self.shared.stream_id
@@ -534,6 +541,21 @@ impl Drop for SendStream {
 }
 
 impl SendStream {
+    pub(crate) fn new_send_only(
+        write_tx: mpsc::Sender<StreamWriteCmd>,
+        shared: Arc<StreamShared>,
+    ) -> Self {
+        Self {
+            write_tx,
+            reserve_fut: None,
+            budget_fut: None,
+            write_slab: BytesMut::new(),
+            write_block_size: STREAM_WRITE_BLOCK,
+            shutdown_sent: false,
+            shared,
+        }
+    }
+
     /// 返回原双向流的 ID。
     pub fn stream_id(&self) -> u64 {
         self.shared.stream_id
@@ -619,6 +641,11 @@ impl AsyncRead for RecvStream {
             let n = buf.remaining().min(self.read_buf.len());
             buf.put_slice(&self.read_buf[..n]);
             self.read_buf.advance(n);
+            if self.read_buf.is_empty() {
+                // Release the backing Bytes slab (e.g. a 256 KiB demux RxSlab) immediately once
+                // drained; Bytes::advance(len) alone retains the Arc until overwritten.
+                self.read_buf = Bytes::new();
+            }
             copied += n;
         }
         if copied > 0 {

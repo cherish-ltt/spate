@@ -669,3 +669,76 @@ async fn actor_fast_reader_stays_recv_active_and_discarded_stream_does_not_infla
         "discarded unread data must not inflate recv_auto_tune"
     );
 }
+
+#[tokio::test]
+async fn sixty_five_handshaked_idle_conns_never_overcommit_recv_pool_or_revoke_max_data() {
+    let config = EndpointConfig::default();
+    let pool = BudgetPool::new(&config);
+    let recv_pool_cap = pool.snapshot().recv_pool;
+    assert_eq!(recv_pool_cap, 128 * 1024 * 1024, "default recv pool is 128 MiB");
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let peer_addr = sock.local_addr().unwrap();
+    let mut actors = Vec::with_capacity(65);
+    let mut total_advertised: u64 = 0;
+
+    for i in 1..=65u64 {
+        let (_pkt_tx, pkt_rx) = mpsc::channel(4);
+        let (hs_tx, _hs_rx) = oneshot::channel();
+        let (actor, ..) = ConnectionActor::build(
+            (i, peer_addr),
+            ConnectionIngress {
+                socket: sock.clone(),
+                listen_sockets: [Some(sock.clone()), None],
+                cur_socket_idx: 0,
+                pkt_rx,
+                recv_error: Arc::default(),
+                recv_error_notify: Arc::new(tokio::sync::Notify::new()),
+                batch_pool: new_batch_pool(),
+                quic_role: QuicRoleInit::Client {
+                    server_name: "localhost".to_owned(),
+                    tls_config: default_client_tls_config(),
+                    initial_dcid: ConnectionId::from_u64(i),
+                    handshake_tx: hs_tx,
+                },
+            },
+            config.clone(),
+            (true, false),
+            pool.clone(),
+        )
+        .unwrap();
+        assert_eq!(actor.sent_max_data, actor.recv_reserved as u64);
+        total_advertised += actor.sent_max_data;
+        actors.push(actor);
+    }
+
+    assert_eq!(
+        total_advertised,
+        pool.recv_reserved() as u64,
+        "total initial_max_data across 65 idle conns must match reserved pool credits"
+    );
+    assert!(
+        total_advertised <= recv_pool_cap as u64,
+        "65 newly handshaked connections committed {total_advertised}B > recv_pool {recv_pool_cap}B"
+    );
+
+    // RFC 9000 §4.1: shrinking recv_conn_window must NEVER revoke an already-advertised MAX_DATA.
+    let first = &mut actors[0];
+    let prev_max_data = first.sent_max_data;
+    assert!(prev_max_data > RECV_CONN_FLOOR as u64);
+    first.recv_conn_window = RECV_CONN_FLOOR as u64;
+    first.reconcile_recv_reservation();
+    first.pending_max_data = true;
+    let frame = first.pop_pending_control_frame().unwrap();
+    assert_eq!(
+        frame,
+        Frame::MaxData { max_offset: prev_max_data },
+        "MAX_DATA must never decrease on shrink"
+    );
+    assert_eq!(first.sent_max_data, prev_max_data);
+    assert_eq!(first.recv_reserved as u64, prev_max_data);
+
+    // Dropping all 65 actors returns 100% of reserved credits to BudgetPool.
+    drop(actors);
+    assert_eq!(pool.recv_reserved(), 0, "all recv reservations must be released on drop");
+}

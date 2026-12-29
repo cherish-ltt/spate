@@ -346,9 +346,11 @@ impl ConnectionActor {
         let wrote_ack =
             self.reliability.encode_quic_ack(now, max_ack, self.local_ack_delay_exp, &mut wire);
         let mut ack_eliciting = false;
+        let mut wrote_handshake_done = false;
         if self.quic.handshake_done_to_send {
             qframe::encode_handshake_done(&mut wire);
             self.quic.handshake_done_to_send = false;
+            wrote_handshake_done = true;
             ack_eliciting = true;
         }
         while let Some(token) = self.pending_path_responses.pop() {
@@ -371,10 +373,11 @@ impl ConnectionActor {
             self.reliability.recycle_frame_vec(reliable_ctrl);
             return;
         }
+        let mut wire_len = wire.len() + 16;
         if self.filter_allows_pkt(pn, &reliable_ctrl)
             && let Some(keys) = self.quic.app_keys.as_ref()
         {
-            qpkt::seal_short_packet_in_place(
+            wire_len = qpkt::seal_short_packet_in_place(
                 &mut wire,
                 start,
                 pn_off,
@@ -386,8 +389,13 @@ impl ConnectionActor {
             self.send_slice_raw(&wire, now, ack_eliciting).await;
         }
         self.wire_scratch = wire;
-        if !reliable_ctrl.is_empty() {
-            self.reliability.on_packet_sent(pn, now, reliable_ctrl);
+        if !reliable_ctrl.is_empty() || wrote_handshake_done {
+            self.reliability.insert_inflight_with_handshake_done(
+                pn,
+                now,
+                wire_len,
+                (reliable_ctrl, wrote_handshake_done),
+            );
             self.sync_inflight_bytes();
         } else {
             self.reliability.recycle_frame_vec(reliable_ctrl);

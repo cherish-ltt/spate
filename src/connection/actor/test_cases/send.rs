@@ -341,7 +341,7 @@ async fn actor_retransmission_split_and_raw_send_paths() {
     assert!(!h.actor.reliability.inflight_packets.contains_key(&50));
     assert_eq!(
         h.actor.reliability.inflight_bytes(),
-        h.actor.reliability.inflight_packets.values().map(|(_, b, _)| *b).sum::<usize>()
+        h.actor.reliability.inflight_packets.values().map(|e| e.wire_bytes).sum::<usize>()
     );
     for _ in 0..4 {
         let _ = recv_packet(&h.peer).await;

@@ -86,8 +86,31 @@ impl ConnectionActor {
         share.max(floor).max(1)
     }
 
+    /// Reconciles this connection's reserved receive credits with `BudgetPool` before any
+    /// `MAX_DATA` advertisement:
+    /// - When target window grows, reserves additional bytes from `BudgetPool` first (capped by
+    ///   remaining pool capacity).
+    /// - When target window shrinks or application reads drain credit, releases only excess
+    ///   bytes above `max(target, sent_max_data - conn_bytes_read)` — never revoking an already
+    ///   advertised `MAX_DATA` (RFC 9000 §4.1).
+    pub(super) fn reconcile_recv_reservation(&mut self) {
+        let outstanding = self.sent_max_data.saturating_sub(self.conn_bytes_read) as usize;
+        let target = self.recv_conn_window as usize;
+        let keep = target.max(outstanding);
+        if self.recv_reserved > keep {
+            let excess = self.recv_reserved - keep;
+            self.budget_pool.release_recv(excess);
+            self.recv_reserved = keep;
+        } else if self.recv_reserved < target {
+            let need = target - self.recv_reserved;
+            let granted = self.budget_pool.reserve_recv_up_to(need);
+            self.recv_reserved += granted;
+        }
+    }
+
     fn refresh_conn_advertisement(&mut self) {
-        let conn_window = self.recv_conn_window;
+        self.reconcile_recv_reservation();
+        let conn_window = self.recv_conn_window.min(self.recv_reserved as u64);
         let prev_span =
             self.sent_max_data.saturating_sub(self.conn_adv_read).max(RECV_CONN_FLOOR as u64);
         let conn_threshold = (conn_window / 8).min(prev_span / 4).max(1);
@@ -98,7 +121,8 @@ impl ConnectionActor {
             && new_conn_limit.saturating_sub(self.sent_max_data) >= conn_threshold
             && (conn_window > AUTO_TUNE_BASE_BYTES as u64 || conn_window > prev_span);
         if new_conn_limit > self.sent_max_data
-            && (self.conn_bytes_recvd >= self.sent_max_data
+            && (self.sent_max_data == 0
+                || self.conn_bytes_recvd >= self.sent_max_data
                 || half_consumed
                 || window_grew
                 || self.conn_bytes_read.saturating_sub(self.conn_adv_read) >= conn_threshold)
@@ -140,7 +164,13 @@ impl ConnectionActor {
     pub(super) fn credit_discarded_data(&mut self, stream_id: u64, end: u64) {
         let credited = match self.streams.get_mut(&stream_id) {
             Some(state) => &mut state.bytes_read,
-            None => self.closed_streams.get_mut(&stream_id).expect("retired stream"),
+            None => {
+                if stream_id < self.closed_watermark[(stream_id & 3) as usize] {
+                    // Compacted closed stream already saw FIN (`credited == u64::MAX`).
+                    return;
+                }
+                self.closed_streams.get_mut(&stream_id).expect("retired stream")
+            },
         };
         let delta = end.saturating_sub(*credited);
         let limit =
@@ -200,9 +230,10 @@ impl ConnectionActor {
             }
             if self.pending_max_data {
                 self.pending_max_data = false;
-                let limit = self
-                    .sent_max_data
-                    .max(self.conn_bytes_read.saturating_add(self.recv_conn_window));
+                self.reconcile_recv_reservation();
+                let effective_window = self.recv_conn_window.min(self.recv_reserved as u64);
+                let limit =
+                    self.sent_max_data.max(self.conn_bytes_read.saturating_add(effective_window));
                 self.sent_max_data = limit;
                 self.conn_adv_read = self.conn_bytes_read;
                 return Some(Frame::MaxData { max_offset: limit });
@@ -479,7 +510,7 @@ impl ConnectionActor {
     /// 返回是否可以确认该控制帧。对端可在第一次写入前就丢弃读半部。
     pub(super) fn handle_stop_sending(&mut self, stream_id: u64) -> bool {
         let Some(state) = self.streams.get_mut(&stream_id) else {
-            if self.closed_streams.contains_key(&stream_id) {
+            if self.is_stream_closed(stream_id) {
                 return true;
             }
             // 不提前创建可 accept 的流。暂存有上限，满时不静默 ACK 新请求。
@@ -627,8 +658,14 @@ impl ConnectionActor {
         let changed = self.recv_conn_window != recv_window;
         self.recv_conn_window = recv_window;
         self.update_stream_limits();
-        if changed {
-            self.refresh_recv_advertisements();
+        if recv_active || self.conn_bytes_recvd == 0 || self.conn_unread_bytes > 0 {
+            self.reconcile_recv_reservation();
+            if changed
+                || (self.recv_reserved as u64)
+                    > self.sent_max_data.saturating_sub(self.conn_bytes_read)
+            {
+                self.refresh_recv_advertisements();
+            }
         }
     }
 
@@ -681,19 +718,61 @@ impl ConnectionActor {
             coalesce,
         );
         if send_tr.0 != send_tr.1 || recv_tr.0 != recv_tr.1 {
+            let recv_became_idle = recv_tr.0.is_active()
+                && recv_tr.1 == ActivityTier::Idle
+                && self.conn_unread_bytes == 0;
+            if recv_became_idle {
+                let release = std::mem::take(&mut self.recv_reserved);
+                self.budget_pool.release_recv(release);
+            }
             self.budget_pool.set_tiers(send_tr, recv_tr);
-            self.apply_budget_snapshot();
+            if !recv_became_idle {
+                self.apply_budget_snapshot();
+            } else {
+                // Still sync send-side budget if send tier changed, without re-reserving recv.
+                let send_active = self.send_tier.is_active();
+                let send_share = self.send_pool_share();
+                if send_active {
+                    self.send_auto_tune.clamp_to_share(send_share);
+                }
+                let send_limit = if send_active {
+                    send_share.min(self.send_auto_tune.target()).max(1)
+                } else {
+                    send_share
+                };
+                self.conn_flow.conn_budget.set_limit(send_limit);
+                self.update_stream_limits();
+            }
             if send_tr.1 == ActivityTier::Idle
                 && self.send_buffered_bytes == 0
                 && self.reliability.inflight_len() == 0
             {
-                self.tx_slab = Vec::new();
                 self.merge_slab = BytesMut::new();
                 self.wire_scratch = Vec::new();
                 self.tx_batch = Vec::new();
+                self.reliability.shrink_idle();
+                if self.retx_queue.is_empty() {
+                    self.retx_queue.shrink_to(0);
+                }
+                if self.ready_send_streams.is_empty() {
+                    self.ready_send_streams.shrink_to(0);
+                }
             }
             if recv_tr.1 == ActivityTier::Idle && self.conn_unread_bytes == 0 {
                 self.eof_scratch = Vec::new();
+                self.recv_rx.clear_and_release();
+                if self.closed_streams.is_empty() {
+                    self.closed_streams.shrink_to(0);
+                }
+                if self.send_tier == ActivityTier::Idle
+                    && self.send_buffered_bytes == 0
+                    && self.reliability.inflight_len() == 0
+                {
+                    self.merge_slab = BytesMut::new();
+                    self.wire_scratch = Vec::new();
+                    self.tx_batch = Vec::new();
+                    self.reliability.shrink_idle();
+                }
             }
         }
     }

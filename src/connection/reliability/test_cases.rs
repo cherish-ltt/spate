@@ -213,7 +213,7 @@ fn reliability_redundant_ack_pto_and_timeout_branches() {
     assert_eq!(rel.inflight_len(), 0);
     assert_eq!(rel.inflight_bytes(), 0);
     assert_eq!(rel.srtt(), None);
-    assert_eq!(rel.inflight_packets.first_key_value().map(|(_, (t, _, _))| *t), None);
+    assert_eq!(rel.inflight_packets.first_key_value().map(|(_, e)| e.sent_at), None);
     assert_eq!(
         rel.pto_timeout(Duration::from_millis(300), Duration::ZERO),
         Duration::from_millis(300)
@@ -836,7 +836,7 @@ fn bbr_delivery_rate_estimator_feeds_pacing_rate_and_handles_app_limited() {
         rel.on_ack_inner(1, (*pns.last().unwrap(), &pns), t0 + Duration::from_millis(100), true);
 
     assert!(rel.delivered_bytes >= 40 * 1337);
-    assert!(rel.send_meta.is_empty(), "send_meta must drain on retirement");
+    assert!(rel.inflight_packets.is_empty(), "inflight_packets must drain on retirement");
     let pace = rel.pacing_rate_bps().expect("BBRv2 pacing rate must be active after ACK");
     assert!(pace > 100_000.0, "expected positive BBRv2 pacing rate, got {pace}");
 
@@ -893,7 +893,6 @@ fn reliability_auxiliary_maps_empty_after_full_retirement() {
 
     assert!(rel.inflight_packets.is_empty(), "inflight_packets leaked");
     assert_eq!(rel.inflight_bytes(), 0, "inflight_bytes must return to 0");
-    assert!(rel.send_meta.is_empty(), "send_meta leaked");
     assert!(rel.dup_group.is_empty(), "dup_group leaked");
     assert!(rel.group_members.is_empty(), "group_members leaked");
     assert!(rel.retx_aliases.is_empty(), "retx_aliases leaked");
@@ -1011,8 +1010,8 @@ fn queued_retx_single_pn_allocation_leaves_no_pn_holes_and_releases_budget_on_la
         .expect("active queued retx must commit");
     assert_eq!(pkt.header.pn, next_before_queue, "single PN allocation on wire send, zero holes");
     assert_eq!(rel.next_pn, next_before_queue + 1);
-    let (recorded_sent_at, _, _) = rel.inflight_packets.get(&pkt.header.pn).unwrap();
-    assert_eq!(*recorded_sent_at, t0 + Duration::from_millis(90), "sent_at refreshed on send");
+    let recorded_sent_at = rel.inflight_packets.get(&pkt.header.pn).unwrap().sent_at;
+    assert_eq!(recorded_sent_at, t0 + Duration::from_millis(90), "sent_at refreshed on send");
 
     // Now late ACK arrives for sent[1] AFTER its retransmission was actually transmitted on wire:
     // this MUST count as a spurious retransmission (1).

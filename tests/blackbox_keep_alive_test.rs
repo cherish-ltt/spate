@@ -73,11 +73,11 @@ async fn one_sided_max_data_keeps_both_ends_usable_without_application_traffic()
             assert_eq!(conn.close_reason(), None);
             assert_eq!(peer.close_reason(), None);
 
-            let mut stream = conn.open_stream(7).await.unwrap();
+            let mut stream = conn.open_stream(8).await.unwrap();
             stream.write_all(b"after idle").await.unwrap();
             conn.flush().await.unwrap();
             let mut incoming = peer.accept_stream().await.unwrap();
-            assert_eq!(incoming.stream_id(), 7);
+            assert_eq!(incoming.stream_id(), 8);
             let mut data = [0; 10];
             incoming.read_exact(&mut data).await.unwrap();
             assert_eq!(&data, b"after idle");

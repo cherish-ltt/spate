@@ -9,6 +9,6 @@ mod reliability;
 
 pub(crate) use actor::spawn_connection;
 pub use fec::FecMode;
-pub(crate) use handle::ConnectionIngress;
 pub use handle::{CloseInfo, Connection, ConnectionStats};
+pub(crate) use handle::{ConnectionIngress, QuicRoleInit};
 pub use reliability::ReliabilityState;

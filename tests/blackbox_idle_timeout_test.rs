@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
-use spate_udp::{Endpoint, EndpointConfig, Frame, Packet, PacketHeader};
+use spate_udp::{Endpoint, EndpointConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -23,16 +22,11 @@ fn timeout_config(idle_timeout: Duration) -> EndpointConfig {
     }
 }
 
-fn encode_packet(packet: &Packet) -> Vec<u8> {
-    let mut buf = BytesMut::new();
-    packet.encode(&mut buf).expect("encode packet");
-    buf.to_vec()
-}
-
 #[tokio::test]
 async fn idle_timeout_refreshed_by_continuous_echo_traffic() {
     timeout(Duration::from_secs(15), async {
-        let cfg = timeout_config(Duration::from_millis(500));
+        // Under 200ms RTT, QUIC TLS handshake takes ~1-2 RTTs (~200-400ms), so use 700ms idle_timeout.
+        let cfg = timeout_config(Duration::from_millis(700));
         let server =
             Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.expect("bind server");
         let server_addr = server.local_addr().expect("server addr");
@@ -50,7 +44,7 @@ async fn idle_timeout_refreshed_by_continuous_echo_traffic() {
         });
         let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
         let conn = client.connect(proxy.addr, 0xE201).await.expect("connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         for i in 0..4u8 {
             stream.write_all(&[b'p', b'i', b'n', b'g' + i]).await.expect("write ping");
             conn.flush().await.expect("flush ping");
@@ -79,23 +73,21 @@ async fn idle_timeout_refreshed_by_continuous_echo_traffic() {
 async fn idle_timeout_not_refreshed_by_malformed_packets() {
     timeout(Duration::from_secs(10), async {
         let cfg = timeout_config(Duration::from_millis(300));
-        let server = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind server");
+        let server =
+            Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.expect("bind server");
         let addr = server.local_addr().expect("server addr");
-        let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw");
+        let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
         let cid = 0xE202_u64;
-        let initial = Packet {
-            header: PacketHeader { cid, pn: 1 },
-            frames: vec![Frame::Stream {
-                stream_id: 1,
-                offset: 0,
-                data: Bytes::from_static(b"hi"),
-            }],
-        };
-        raw.send_to(&encode_packet(&initial), addr).await.expect("send initial stream");
+        let conn = client.connect(addr, cid).await.expect("connect");
+        let mut s = conn.open_stream(0).await.expect("open stream");
+        s.write_all(b"hi").await.expect("write hi");
+        conn.flush().await.expect("flush hi");
+
         let srv_conn = timeout(common::IO_TIMEOUT, server.accept())
             .await
             .expect("accept timeout")
             .expect("accept");
+        let srv_cid = srv_conn.cid();
         let mut srv_stream = timeout(common::IO_TIMEOUT, srv_conn.accept_stream())
             .await
             .expect("stream timeout")
@@ -104,12 +96,14 @@ async fn idle_timeout_not_refreshed_by_malformed_packets() {
         srv_stream.read_exact(&mut hi).await.expect("server read hi");
         assert_eq!(&hi, b"hi");
 
+        let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw");
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let sender = tokio::spawn(async move {
-            let mut malformed = cid.to_be_bytes().to_vec();
-            malformed.extend_from_slice(&2u64.to_be_bytes());
-            malformed.push(0x99);
+            // Send malformed 1-RTT Short Header packets targeting server's CID.
+            let mut malformed = vec![0x40u8];
+            malformed.extend_from_slice(&srv_cid.to_be_bytes());
+            malformed.extend_from_slice(&[0x99u8; 24]);
             let mut ticker = tokio::time::interval(Duration::from_millis(50));
             while !stop_flag.load(Ordering::Relaxed) {
                 ticker.tick().await;
@@ -132,6 +126,7 @@ async fn idle_timeout_not_refreshed_by_malformed_packets() {
                 .expect("read eof"),
             0
         );
+        client.close().await;
         server.close().await;
     })
     .await
@@ -150,8 +145,8 @@ async fn idle_timeout_is_isolated_per_connection() {
         let client2 = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client2");
         let conn1 = client1.connect(addr, 0xE203).await.expect("connect 1");
         let conn2 = client2.connect(addr, 0xE204).await.expect("connect 2");
-        let mut stream1 = conn1.open_stream(1).await.expect("open stream1");
-        let mut stream2 = conn2.open_stream(1).await.expect("open stream2");
+        let mut stream1 = conn1.open_stream(0).await.expect("open stream1");
+        let mut stream2 = conn2.open_stream(0).await.expect("open stream2");
         stream1.write_all(b"init1").await.expect("write init1");
         stream2.write_all(b"init2").await.expect("write init2");
         conn1.flush().await.expect("flush1");
@@ -169,14 +164,12 @@ async fn idle_timeout_is_isolated_per_connection() {
                 .expect("stream");
             let mut buf = [0u8; 5];
             stream.read_exact(&mut buf).await.expect("server read init");
-            srv_conns.insert(conn.cid(), (conn, stream, buf.to_vec()));
+            srv_conns.insert(buf.to_vec(), (conn, stream));
         }
-        assert_eq!(srv_conns.get(&0xE203).expect("conn1").2, b"init1");
-        assert_eq!(srv_conns.get(&0xE204).expect("conn2").2, b"init2");
 
-        let (srv_conn1, mut srv_stream1, _) = srv_conns.remove(&0xE203).expect("conn1");
-        let (srv_conn2, _srv_stream2, _) = srv_conns.remove(&0xE204).expect("conn2");
-        let mut heartbeat = srv_conn1.open_stream(2).await.expect("open heartbeat stream");
+        let (srv_conn1, mut srv_stream1) = srv_conns.remove(b"init1".as_slice()).expect("conn1");
+        let (srv_conn2, _srv_stream2) = srv_conns.remove(b"init2".as_slice()).expect("conn2");
+        let mut heartbeat = srv_conn1.open_stream(1).await.expect("open heartbeat stream");
         let heartbeat_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(50));
             loop {
@@ -233,7 +226,7 @@ async fn idle_timeout_closes_migrated_connection() {
             (server, srv_conn, data)
         });
         let conn = client.connect(addr, 0xE205).await.expect("connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"before-").await.expect("write before");
         conn.flush().await.expect("flush before");
         let old_local = client.local_addr().expect("client local addr");

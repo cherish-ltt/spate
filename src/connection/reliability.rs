@@ -11,6 +11,7 @@ use crate::protocol::{
 };
 
 pub(super) const MAX_ACK_RANGES: usize = 128;
+const MAX_QUIC_ACK_RANGES: usize = 512;
 const RECV_WINDOW_WORDS: usize = 64;
 const RECV_WINDOW_BITS: usize = RECV_WINDOW_WORDS * 64; // 4096 PNs
 const MAX_RETX_ALIASES: usize = 4096;
@@ -238,6 +239,58 @@ impl RecvPnWindow {
         }
         Some(AckSnapshot { largest, first_range, range_cnt, bitmap, truncated })
     }
+
+    /// Extracts a non-destructive RFC 9000 §19.3 `ACK (0x02)` snapshot using exact QUIC VarInt
+    /// length accounting (`crate::quic::varint::encoded_len`), filling up to `MAX_QUIC_ACK_RANGES`
+    /// ranges within `max_bytes` so heavy reordering (e.g. 15% across a large cwnd) is not
+    /// prematurely truncated at 128 ranges.
+    fn build_quic_snapshot(
+        &self,
+        max_bytes: usize,
+        ack_delay_encoded: u64,
+        ranges_out: &mut [AckRange; MAX_QUIC_ACK_RANGES],
+    ) -> Option<(u64, u64, usize)> {
+        if !self.has_any {
+            return None;
+        }
+        let largest = self.largest;
+        let ones = self.count_ones_from(0);
+        let first_range = (ones.saturating_sub(1)) as u64;
+        // Frame type (1B) + largest_acked + ack_delay + range_count + first_range
+        let base_header = 1
+            + crate::quic::varint::encoded_len(largest)
+            + crate::quic::varint::encoded_len(ack_delay_encoded)
+            + crate::quic::varint::encoded_len(first_range);
+        if base_header + 1 > max_bytes {
+            return None;
+        }
+        let mut used = base_header;
+        let mut pos = ones;
+        let mut range_cnt = 0usize;
+
+        while pos < RECV_WINDOW_BITS && range_cnt < MAX_QUIC_ACK_RANGES {
+            let zeros = self.count_zeros_from(pos);
+            if pos + zeros >= RECV_WINDOW_BITS {
+                break;
+            }
+            let gap = (zeros - 1) as u64;
+            let next_pos = pos + zeros;
+            let run = self.count_ones_from(next_pos);
+            let len = (run - 1) as u64;
+            let pair_len =
+                crate::quic::varint::encoded_len(gap) + crate::quic::varint::encoded_len(len);
+            let next_cnt_len = crate::quic::varint::encoded_len((range_cnt + 1) as u64);
+            if used + next_cnt_len + pair_len <= max_bytes {
+                ranges_out[range_cnt] = AckRange { gap, len };
+                range_cnt += 1;
+                used += pair_len;
+                pos = next_pos + run;
+            } else {
+                break;
+            }
+        }
+        Some((largest, first_range, range_cnt))
+    }
 }
 
 /// Decoded ACK frame metadata passed into `ReliabilityState::retire_ack_ranges`.
@@ -416,6 +469,7 @@ impl ReliabilityState {
     }
     /// Observed non-congestive loss rate (0.0..=1.0), returning 0.0 while bottleneck queuing
     /// is detected so adaptive FEC never amplifies congestive loss.
+    #[allow(dead_code)]
     #[inline]
     pub(super) fn non_congested_loss_rate(&self) -> f64 {
         if self.fast_loss_threshold.is_some() {
@@ -563,7 +617,7 @@ impl ReliabilityState {
     #[inline]
     pub fn on_ack_eliciting_received_at(&mut self, pn: u64, now: Instant) -> bool {
         let ooo =
-            if self.largest_received_pn == 0 { pn > 1 } else { pn != self.largest_received_pn + 1 };
+            if !self.recv_window.has_any { pn > 1 } else { pn != self.largest_received_pn + 1 };
         if self.recv_window.insert(pn) {
             self.largest_received_pn = pn;
             self.largest_received_at = Some(now);
@@ -571,6 +625,40 @@ impl ReliabilityState {
         self.ack_needed = true;
         self.ack_eliciting_since_ack = self.ack_eliciting_since_ack.saturating_add(1);
         ooo
+    }
+
+    /// Records receipt of a non-ack-eliciting packet (e.g. ACK-only 1-RTT packet) into the
+    /// receive window so `largest_received_pn` stays monotonic for PN reconstruction and the
+    /// peer's ACK ranges remain gap-free (RFC 9000 §12.3), WITHOUT setting `ack_needed = true`
+    /// or distorting `largest_received_at` when an ack-eliciting packet is awaiting ACK.
+    #[inline]
+    pub(crate) fn on_non_ack_eliciting_received_at(&mut self, pn: u64, now: Instant) {
+        if self.recv_window.insert(pn) {
+            self.largest_received_pn = pn;
+            if !self.ack_needed {
+                self.largest_received_at = Some(now);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn largest_acked_pn_opt(&self) -> Option<u64> {
+        (self.largest_acked_pn > 0).then_some(self.largest_acked_pn)
+    }
+
+    #[inline]
+    pub(crate) fn largest_received_pn_opt(&self) -> Option<u64> {
+        self.recv_window.has_any.then_some(self.largest_received_pn)
+    }
+
+    /// Seeds initial SRTT / min_rtt from the QUIC handshake RTT sample so 1-RTT packets start
+    /// with an accurate RTO/PTO estimate instead of firing premature initial PTO probes.
+    /// Does not set `min_rtt` below a single potentially-reordered handshake sample if multiple
+    /// handshake samples arrive, and starts with a conservative `rttvar = rtt / 2` (RFC 9002 §5.3).
+    pub(crate) fn seed_handshake_rtt(&mut self, rtt: Duration) {
+        if rtt > Duration::ZERO && self.srtt.is_none() {
+            self.update_rtt(rtt, Duration::ZERO);
+        }
     }
 
     /// Records receipt of an ack-eliciting packet number using `Instant::now()`.
@@ -608,6 +696,7 @@ impl ReliabilityState {
 
     /// Encodes a non-destructive ACK frame snapshot directly into `out` without heap allocation,
     /// returning the number of bytes written. Resets `ack_needed` without clearing `recv_window`.
+    #[allow(dead_code)]
     pub(crate) fn encode_ack_wire(
         &mut self,
         now: Instant,
@@ -652,6 +741,40 @@ impl ReliabilityState {
             pos += 16;
         }
         Some(pos)
+    }
+
+    /// Encodes a standard RFC 9000 §19.3 `ACK (0x02)` frame directly into `out` from the 4096-bit
+    /// receive window without heap allocation. Returns `true` if an ACK frame was written.
+    pub(crate) fn encode_quic_ack(
+        &mut self,
+        now: Instant,
+        max_bytes: usize,
+        ack_delay_exponent: u8,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        if !self.ack_needed || max_bytes < 8 {
+            return false;
+        }
+        let ack_delay_us = self.largest_received_at.map_or(0, |t| {
+            now.saturating_duration_since(t).as_micros().min(u32::MAX as u128) as u64
+        });
+        let ack_delay_encoded = ack_delay_us >> ack_delay_exponent.min(20);
+        let mut ranges = [AckRange { gap: 0, len: 0 }; MAX_QUIC_ACK_RANGES];
+        let Some((largest, first_range, range_cnt)) =
+            self.recv_window.build_quic_snapshot(max_bytes, ack_delay_encoded, &mut ranges)
+        else {
+            return false;
+        };
+        self.ack_needed = false;
+        self.ack_eliciting_since_ack = 0;
+        crate::quic::frame::encode_ack(
+            out,
+            largest,
+            ack_delay_encoded,
+            first_range,
+            &ranges[..range_cnt],
+        );
+        true
     }
 
     /// Produces a non-destructive [`Frame::Ack`] snapshot covering up to `max_ranges` ranges
@@ -1282,14 +1405,33 @@ impl ReliabilityState {
         // switch to bandwidth-invariant time-based loss detection instead of a packet-count gap
         // threshold (which scales linearly with cwnd * bandwidth and triggers storms under reorder).
         // Ordered links (no reordering observed) keep the fast 3-packet threshold intact.
-        let pkt_thresh = if adaptive && self.reordering_active() && loss_delay.is_some() {
-            None
-        } else {
-            self.effective_pkt_thresh()
-        };
+        // Even before `reordering_active()` is armed, if `largest_acked` arrived in ~RTT/2 due to
+        // a bimodal reorder fast-lane (or handshake RTT was seeded from a fast-lane sample), any
+        // packet declared lost solely by packet-count threshold must still be older than
+        // `srtt * 3 / 4` (when `srtt` is known) so an entire first-RTT burst cannot be spuriously
+        // retransmitted at T = 0.5 RTT before the normal-lane packets arrive at T = 1.0 RTT.
+        let min_age_for_pkt_loss =
+            if adaptive { self.srtt.map(|s| s.saturating_mul(3) / 4) } else { None };
+        // Also when `largest_acked` was just sampled with an RTT significantly below `srtt`
+        // (e.g. a fast-lane reordered packet arriving in RTT/2 while normal packets take RTT),
+        // defer packet-threshold loss until `loss_delay` expires so the entire initial burst is
+        // not falsely declared lost on the very first bimodal reorder wave.
+        let fast_lane_ack = adaptive
+            && matches!(
+                (self.latest_rtt, self.srtt),
+                (Some(l), Some(s)) if l.saturating_mul(4) < s.saturating_mul(3)
+            );
+        let pkt_thresh =
+            if adaptive && (self.reordering_active() || fast_lane_ack) && loss_delay.is_some() {
+                None
+            } else {
+                self.effective_pkt_thresh()
+            };
         let is_lost = |pn: u64, sent_at: Instant| {
             let pkt_lost = pn >= floor
-                && pkt_thresh.is_some_and(|t| pn.saturating_add(t) <= self.largest_acked_pn);
+                && pkt_thresh.is_some_and(|t| pn.saturating_add(t) <= self.largest_acked_pn)
+                && min_age_for_pkt_loss
+                    .is_none_or(|min_age| now.saturating_duration_since(sent_at) >= min_age);
             // Packets below `ack_coverage_floor` were truncated out of the latest ACK frame;
             // allow `2 * loss_delay` before declaring time-based loss so transient reorder
             // fragmentation resolves without spurious retx while real losses never deadlock.

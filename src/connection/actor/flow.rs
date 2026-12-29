@@ -3,12 +3,13 @@ use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 
+use super::wire::max_1rtt_frames_budget;
 use super::{ConnectionActor, StreamState};
 use crate::budget::{
     AUTO_TUNE_BASE_BYTES, ActivityTier, LIGHT_CONN_RESERVE_BYTES, RECV_CONN_FLOOR,
     RECV_STREAM_FLOOR, SEND_CONN_FLOOR, conn_pool_share, idle_coalesce_delay,
 };
-use crate::protocol::{Frame, MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN};
+use crate::protocol::Frame;
 use crate::stream::{StreamWriteCmd, stream_send_limit};
 
 pub(super) const FLOW_PROBE_MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -210,6 +211,29 @@ impl ConnectionActor {
     }
 
     pub(super) async fn flush_control_frames(&mut self, now: Instant) {
+        if !self.quic.has_app_keys() {
+            return;
+        }
+        if self.pending_max_stream_data.is_empty()
+            && self.pending_stop_sending.is_empty()
+            && !self.pending_max_data
+            && !self.pending_max_streams_bidi
+            && !self.pending_max_streams_uni
+        {
+            return;
+        }
+        if self.pending_max_streams_bidi || self.pending_max_streams_uni {
+            let mut frames = Vec::new();
+            if self.pending_max_streams_bidi {
+                self.pending_max_streams_bidi = false;
+                frames.push((true, self.local_max_streams_bidi));
+            }
+            if self.pending_max_streams_uni {
+                self.pending_max_streams_uni = false;
+                frames.push((false, self.local_max_streams_uni));
+            }
+            self.send_max_streams_frames(&frames, now).await;
+        }
         if self.pending_max_stream_data.is_empty()
             && self.pending_stop_sending.is_empty()
             && !self.pending_max_data
@@ -227,7 +251,7 @@ impl ConnectionActor {
                 return;
             }
         }
-        let budget = (19 + self.pmtu.chunk_size.max(1)).min(MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN);
+        let budget = max_1rtt_frames_budget(self.pmtu.chunk_size.max(1)).max(256);
         let mut frames = self.reliability.frame_vec();
         let mut used = 0usize;
         while let Some(frame) = self.pop_pending_control_frame() {

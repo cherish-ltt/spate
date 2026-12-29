@@ -60,6 +60,7 @@ pub(crate) const fn varint_len(mut v: u64) -> usize {
 }
 
 /// Encodes `v` as unsigned LEB128 into `out` and returns the number of bytes written.
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn put_varint_slice(mut v: u64, out: &mut [u8]) -> usize {
     let mut i = 0;

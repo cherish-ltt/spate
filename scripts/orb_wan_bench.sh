@@ -618,10 +618,11 @@ run_one_round() {
     local safe_tag="${suite}_${rtt_ms}_${loss_bp}_${loss_dir}_${rate_mbps}_${conns}_${round}"
     local srv_out="${WORKDIR}/srv_${safe_tag}.log"
     local cli_out="${WORKDIR}/cli_${safe_tag}.log"
-    rm -f "${srv_out}" "${cli_out}"
+    local cert_der="${WORKDIR}/cert_${safe_tag}.der"
+    rm -f "${srv_out}" "${cli_out}" "${cert_der}"
 
-    local srv_extra=()
-    local cli_extra=()
+    local srv_extra=(--tls-cert-out "${cert_der}")
+    local cli_extra=(--tls-cert-in "${cert_der}")
     if [[ -n "${GLOBAL_BUFFER_MB}" ]]; then
         srv_extra+=(--global-buffer-mb "${GLOBAL_BUFFER_MB}")
         cli_extra+=(--global-buffer-mb "${GLOBAL_BUFFER_MB}")

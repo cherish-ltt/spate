@@ -51,7 +51,7 @@
 //!
 //!     let client = Endpoint::bind("127.0.0.1:0").await?;
 //!     let conn = client.connect(server_addr, 1001).await?;
-//!     let mut stream = conn.open_stream(1).await?;
+//!     let mut stream = conn.open_stream(0).await?;
 //!     stream.write_all(b"hello spate").await?;
 //!     stream.finish().await?;
 //!     conn.flush().await?;
@@ -86,7 +86,7 @@
 //!     let server = Endpoint::bind("127.0.0.1:0").await?;
 //!     let client = Endpoint::bind("127.0.0.1:0").await?;
 //!     let conn = client.connect(server.local_addr()?, 1002).await?;
-//!     let (mut recv, mut send): (RecvStream, SendStream) = conn.open_stream(1).await?.into_split();
+//!     let (mut recv, mut send): (RecvStream, SendStream) = conn.open_stream(0).await?.into_split();
 //!     let writer = tokio::spawn(async move {
 //!         send.write_all(b"ping").await?;
 //!         send.finish().await
@@ -150,8 +150,8 @@
 //!     });
 //!
 //!     let conn = client.connect(server_addr, 2002).await?;
-//!     let mut s1 = conn.open_stream(1).await?;
-//!     let mut s2 = conn.open_stream(2).await?;
+//!     let mut s1 = conn.open_stream(0).await?;
+//!     let mut s2 = conn.open_stream(4).await?;
 //!
 //!     let (r1, r2) = tokio::join!(s1.write_all(b"stream-one"), s2.write_all(b"stream-two"));
 //!     r1?;
@@ -174,7 +174,7 @@
 //!     let (server, _srv_conn, _srv_streams, results) = server_task.await.unwrap();
 //!     assert_eq!(
 //!         results,
-//!         vec![(1, b"stream-one".to_vec()), (2, b"stream-two".to_vec())]
+//!         vec![(0, b"stream-one".to_vec()), (4, b"stream-two".to_vec())]
 //!     );
 //!     server.close().await;
 //!     Ok(())
@@ -208,7 +208,7 @@
 //!     });
 //!
 //!     let conn = client.connect(server_addr, 3003).await?;
-//!     let mut stream = conn.open_stream(1).await?;
+//!     let mut stream = conn.open_stream(0).await?;
 //!     stream.write_all(b"before-").await?;
 //!     conn.flush().await?;
 //!
@@ -251,6 +251,8 @@ pub mod connection;
 pub mod endpoint;
 /// Zero-copy binary wire codec ([`Packet`], [`PacketHeader`], [`Frame`], and [`ProtocolError`]).
 pub mod protocol;
+/// Standard QUIC v1 (RFC 9000 / RFC 9001) wire engine and TLS 1.3 helpers.
+pub mod quic;
 /// 双向流 [`Stream`]、自有读写半部 [`RecvStream`] / [`SendStream`] 和乱序重组缓冲
 /// [`StreamRecvBuffer`](stream::StreamRecvBuffer)。
 pub mod stream;

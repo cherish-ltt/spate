@@ -1,23 +1,20 @@
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use bytes::{Buf, Bytes};
+use bytes::{Bytes, BytesMut};
 use socket2::SockAddr;
 
 use super::{CloseInfo, ConnectionActor};
 use crate::budget::{RECV_CONN_FLOOR, RECV_STREAM_FLOOR};
-use crate::connection::fec::{FecParityBlock, RecoveredStream};
-use crate::connection::reliability::{AckInput, MAX_ACK_RANGES};
+use crate::connection::reliability::AckInput;
 use crate::endpoint::{
     InboundDatagram, OWN_SOCKET_IDX, PktBatch, drain_slab_burst, recycle_pkt_batch, take_pkt_batch,
 };
-use crate::protocol::{
-    ACK_FLAG_HAS_BITMAP, ACK_FLAG_TRUNCATED, AckRange, FRAME_TYPE_ACK, FRAME_TYPE_CONNECTION_CLOSE,
-    FRAME_TYPE_FEC_PARITY, FRAME_TYPE_MAX_DATA, FRAME_TYPE_MAX_STREAM_DATA, FRAME_TYPE_PMTU_PROBE,
-    FRAME_TYPE_STOP_SENDING, FRAME_TYPE_STREAM, FRAME_TYPE_WINDOW_PROBE, PACKET_HEADER_LEN, Packet,
-    get_varint_bytes,
-};
+use crate::protocol::AckRange;
+use crate::quic::frame as qframe;
+use crate::quic::packet::{self as qpkt, LOCAL_CID_LEN, PacketType};
 
 impl ConnectionActor {
     pub(super) async fn handle_pkt_batch(
@@ -31,52 +28,76 @@ impl ConnectionActor {
         let (mut saw_dup_data, mut saw_ack, mut pending, mut handled) =
             (false, false, Some(batch), 0usize);
         let mut peer_close = None;
+        let mut tls_fail: Option<(u64, String)> = None;
         let (mut recv_pkts, mut recv_bytes) = (0u64, 0u64);
         let now = Instant::now();
         while handled < 128
             && let Some(mut batch) = pending.take().or_else(|| self.pkt_rx.try_recv().ok())
         {
             for inbound in batch.drain(..) {
-                let (dup_data, ack, valid) =
+                let (dup_data, ack, valid, tls_err) =
                     self.handle_incoming_datagram(inbound, &mut eof_streams, &mut peer_close, now);
                 recv_pkts += u64::from(valid > 0);
                 recv_bytes += valid as u64;
                 saw_dup_data |= dup_data;
                 saw_ack |= ack;
                 handled += 1;
+                if let Some(err) = tls_err {
+                    tls_fail = Some(err);
+                    break;
+                }
                 if peer_close.is_some() {
                     break;
                 }
             }
             recycle_pkt_batch(&self.batch_pool, batch);
-            if peer_close.is_some() {
+            if peer_close.is_some() || tls_fail.is_some() {
                 break;
             }
         }
         if recv_pkts > 0 {
+            self.last_activity = now;
             self.metrics.pkts_recv.fetch_add(recv_pkts, Ordering::Relaxed);
             self.metrics.bytes_recv.fetch_add(recv_bytes, Ordering::Relaxed);
         }
+        if let Some((code, msg)) = tls_fail {
+            self.send_transport_close(code, msg.as_bytes(), now).await;
+            self.fail_handshake(io::Error::new(io::ErrorKind::InvalidData, msg.clone()));
+            self.terminate_actor(CloseInfo::Local {
+                error_code: code.min(u64::from(u16::MAX)) as u16,
+                reason: Bytes::from(msg),
+            });
+            return true;
+        }
         if let Some(info) = peer_close {
-            // 先发布末批 ACK 已采集的 RTT，再通知关闭；不再启动重传。
             if saw_ack {
                 self.sync_reliability_metrics();
             }
+            let err_msg = match &info {
+                CloseInfo::Peer { error_code, reason } => {
+                    format!(
+                        "peer closed connection (code={error_code}): {}",
+                        String::from_utf8_lossy(reason)
+                    )
+                },
+                _ => "connection closed during handshake".to_owned(),
+            };
+            self.fail_handshake(io::Error::new(io::ErrorKind::ConnectionAborted, err_msg));
             self.terminate_actor(info);
             return true;
         }
+
+        // Flush any newly generated Initial / Handshake packets immediately.
+        self.flush_handshake_datagrams(now).await;
+        // Apply peer transport parameters & notify handshake completion once 1-RTT is ready.
+        self.maybe_complete_handshake(now).await;
+
         if saw_ack {
             self.finish_batch_acks(now).await;
         }
-        // Once the initial conservative window has been advertised (`sent_max_data > 0`), sync
-        // receive activity before flushing ACKs/control frames so fast readers never fall back to
-        // `recv_active = false` while preserving `initial_recv_window` on the very first 1B packet.
         if self.sent_max_data > 0 {
             self.maybe_sync_budget_activity();
         }
-        // Event-driven ACK pacing: avoid per-batch ACK storms during loss/reordering while
-        // immediately acknowledging critical state transitions (EOF, OOO gap open/close,
-        // duplicate already-delivered data signaling peer spurious retx, or batch threshold).
         let ooo_opened = prev_conn_ooo == 0 && self.conn_ooo_bytes > 0;
         let ooo_closed = prev_conn_ooo > 0 && self.conn_ooo_bytes == 0;
         let ack_thresh = self.effective_ack_batch_threshold();
@@ -84,6 +105,8 @@ impl ConnectionActor {
             || ooo_opened
             || ooo_closed
             || saw_dup_data
+            || self.quic.handshake_done_to_send
+            || !self.pending_path_responses.is_empty()
             || self.reliability.pending_ack_count() >= ack_thresh
         {
             self.flush_pending_acks(now).await;
@@ -100,9 +123,6 @@ impl ConnectionActor {
         false
     }
 
-    /// Adaptive ACK batching threshold: preserves `config.ack_batch_threshold` at normal rates
-    /// and scales mildly (up to 16) when the receive window is auto-tuned for high-BDP links,
-    /// keeping reverse ACK rate bounded without delaying fast loss recovery.
     #[inline]
     fn effective_ack_batch_threshold(&self) -> usize {
         let base = self.config.ack_batch_threshold.max(1);
@@ -110,7 +130,7 @@ impl ConnectionActor {
     }
 
     pub(super) fn collect_own_batch(&mut self, src_addr: SocketAddr) -> PktBatch {
-        let cid_bytes = self.cid.to_be_bytes();
+        let local_cid = self.quic.local_cid;
         let socket = self.socket.clone();
         let connected = self.is_connected;
         let mut batch = take_pkt_batch(&self.batch_pool);
@@ -120,7 +140,9 @@ impl ConnectionActor {
             connected.then_some(self.peer_addr),
             src_addr,
             |addr, dg| {
-                if dg.len() >= PACKET_HEADER_LEN && dg[..8] == cid_bytes {
+                if let Some((dcid, _)) = qpkt::peek_demux_header(&dg)
+                    && dcid == local_cid
+                {
                     batch.push(InboundDatagram {
                         src_addr: addr,
                         socket_idx: OWN_SOCKET_IDX,
@@ -156,40 +178,24 @@ impl ConnectionActor {
         }
     }
 
-    fn retire_ack_bytes(&mut self, buf: &mut Bytes, now: Instant) {
-        let flags = buf.get_u8();
-        let largest_acked = get_varint_bytes(buf);
-        let ack_delay_us = get_varint_bytes(buf);
-        let first_range = get_varint_bytes(buf);
-        let count = buf.get_u8() as usize;
-        let mut stack = [AckRange { gap: 0, len: 0 }; MAX_ACK_RANGES];
-        let mut heap = Vec::new();
-        let ranges: &[AckRange] = if count <= MAX_ACK_RANGES {
-            for slot in &mut stack[..count] {
-                *slot = AckRange { gap: get_varint_bytes(buf), len: get_varint_bytes(buf) };
-            }
-            &stack[..count]
-        } else {
-            heap.reserve(count);
-            for _ in 0..count {
-                heap.push(AckRange { gap: get_varint_bytes(buf), len: get_varint_bytes(buf) });
-            }
-            &heap
-        };
-        let bitmap = if (flags & ACK_FLAG_HAS_BITMAP) != 0 {
-            let bgap = get_varint_bytes(buf);
-            let bits = buf.get_u128();
-            Some((bgap, bits))
-        } else {
-            None
-        };
+    #[allow(clippy::too_many_arguments)]
+    fn retire_quic_ack(
+        &mut self,
+        largest_acked: u64,
+        ack_delay_encoded: u64,
+        first_range: u64,
+        ranges: &[AckRange],
+        now: Instant,
+    ) {
+        let ack_delay_us =
+            ack_delay_encoded.checked_shl(u32::from(self.peer_ack_delay_exp)).unwrap_or(u64::MAX);
         let ack = AckInput {
             largest_acked,
             ack_delay_us,
             first_range,
             ranges,
-            bitmap,
-            truncated: (flags & ACK_FLAG_TRUNCATED) != 0,
+            bitmap: None,
+            truncated: false,
         };
         let probe_pn = self.pmtu.probe.map(|(pn, _, _)| pn);
         let (newly, probe_acked) = self.reliability.retire_ack_ranges(&ack, now, true, probe_pn);
@@ -209,8 +215,6 @@ impl ConnectionActor {
             self.retx_queue.extend(pkts);
             self.drain_retx_queue(now, 64, false).await;
         }
-        // Immediately fill freed cwnd/budget slots in the same ACK batch rather than
-        // waiting for the next select loop iteration.
         if self.retx_queue.is_empty()
             && !self.ready_send_streams.is_empty()
             && self.can_send_more()
@@ -220,166 +224,265 @@ impl ConnectionActor {
         }
     }
 
+    /// Processes a single incoming UDP datagram which may contain one or more coalesced QUIC v1
+    /// packets (Initial, Handshake, and/or 1-RTT Short Header).
     pub(super) fn handle_incoming_datagram(
         &mut self,
         inbound: InboundDatagram,
         eof_streams: &mut Vec<u64>,
         peer_close: &mut Option<CloseInfo>,
         now: Instant,
-    ) -> (bool, bool, usize) {
-        let InboundDatagram { src_addr, socket_idx, connected, datagram: mut buf } = inbound;
-        let dg_len = buf.len();
-        // Single-pass zero-rescan fast path for single-frame Stream datagrams (most bulk traffic).
-        if dg_len >= 35 && buf[16] == FRAME_TYPE_STREAM {
-            let flen = u16::from_be_bytes([buf[33], buf[34]]) as usize;
-            if dg_len == 35 + flen {
-                self.last_activity = now;
-                let pn = u64::from_be_bytes(buf[8..16].try_into().expect("8B"));
-                let stream_id = u64::from_be_bytes(buf[17..25].try_into().expect("8B"));
-                let offset = u64::from_be_bytes(buf[25..33].try_into().expect("8B"));
-                buf.advance(35);
-                let fec_recovered = if self.fec_decoder.has_active_or_enabled(self.config.fec_mode)
-                {
-                    self.fec_decoder.on_source(pn, stream_id, offset, &buf)
-                } else {
-                    None
-                };
-                let (eof, dropped, dup_data) =
-                    self.handle_stream_frame(stream_id, offset, buf, now);
-                if eof {
-                    eof_streams.push(stream_id);
-                }
-                if pn >= self.reliability.largest_received_pn {
-                    self.update_peer_route(socket_idx, connected, src_addr);
-                }
-                if !dropped {
-                    self.reliability.on_ack_eliciting_received_at(pn, now);
-                }
-                let mut saw_dup = dup_data;
-                if let Some(rec) = fec_recovered {
-                    saw_dup |= self.deliver_fec_recovered(rec, eof_streams, now);
-                }
-                return (saw_dup, false, dg_len);
-            }
+    ) -> (bool, bool, usize, Option<(u64, String)>) {
+        let InboundDatagram { src_addr, socket_idx, connected, datagram } = inbound;
+        let dg_len = datagram.len();
+        if dg_len == 0 {
+            return (false, false, 0, None);
         }
-        let Ok(ack_only) = Packet::validate_scan(&buf) else {
-            return (false, false, 0);
-        };
-        self.last_activity = now;
-        let (_cid, pn) = (buf.get_u64(), buf.get_u64());
-        let (mut is_ack_eliciting, mut data_dropped, mut saw_ack, mut saw_dup) =
-            (false, false, false, false);
-        while buf.has_remaining() {
-            match buf.get_u8() {
-                FRAME_TYPE_STREAM => {
-                    is_ack_eliciting = true;
-                    let (stream_id, offset, len) =
-                        (buf.get_u64(), buf.get_u64(), buf.get_u16() as usize);
-                    let (eof, dropped, dup_data) =
-                        self.handle_stream_frame(stream_id, offset, buf.split_to(len), now);
-                    if eof {
-                        eof_streams.push(stream_id);
+        self.quic.record_udp_bytes_received(dg_len);
+
+        // Copy into a reusable BytesMut slab for in-place decryption; split & freeze so
+        // STREAM payloads slice zero-copy out of the decrypted buffer without per-packet malloc.
+        if self.decrypt_slab.capacity() < dg_len {
+            self.decrypt_slab = BytesMut::with_capacity((64 * 1024).max(dg_len));
+        }
+        self.decrypt_slab.extend_from_slice(&datagram);
+        let mut work = self.decrypt_slab.split();
+
+        let mut offset = 0usize;
+        let mut saw_dup = false;
+        let mut saw_ack = false;
+        let mut any_valid = false;
+
+        while offset < work.len() {
+            let rem = &work[offset..];
+            // Coalesced datagram trailing zero-padding (RFC 9000 §12.2).
+            if rem.first() == Some(&0) {
+                break;
+            }
+            let Some(hdr) = qpkt::parse_packet_header(rem, LOCAL_CID_LEN) else {
+                break;
+            };
+            let pkt_end = offset + hdr.total_len;
+            match hdr.pkt_type {
+                PacketType::Initial | PacketType::Handshake => {
+                    match self.quic.handle_handshake_packet(
+                        &mut work[offset..pkt_end],
+                        hdr.pkt_type,
+                        hdr.scid,
+                        hdr.pn_offset,
+                        now,
+                    ) {
+                        Ok((rtt_sample, close_opt)) => {
+                            any_valid = true;
+                            self.last_activity = now;
+                            if let Some(rtt) = rtt_sample {
+                                self.reliability.seed_handshake_rtt(rtt);
+                            }
+                            if let Some((code, reason)) = close_opt {
+                                peer_close.get_or_insert_with(|| CloseInfo::Peer {
+                                    error_code: code.min(u64::from(u16::MAX)) as u16,
+                                    reason: Bytes::from(reason),
+                                });
+                                return (saw_dup, saw_ack, dg_len, None);
+                            }
+                        },
+                        Err(msg) => {
+                            // RFC 9001 §4.8: TLS alert code mapped into CRYPTO_ERROR (0x0100 + alert).
+                            let code = 0x0100u64 + u64::from(self.quic.tls_alert.unwrap_or(80));
+                            return (saw_dup, saw_ack, dg_len, Some((code, msg)));
+                        },
                     }
-                    data_dropped |= dropped;
-                    saw_dup |= dup_data;
                 },
-                FRAME_TYPE_ACK => {
-                    saw_ack = true;
-                    self.retire_ack_bytes(&mut buf, now);
-                },
-                FRAME_TYPE_CONNECTION_CLOSE => {
-                    let (error_code, len) = (buf.get_u16(), buf.get_u16() as usize);
-                    // 仅复制首个原因，避免关闭后的句柄长期持有整块接收 slab。
-                    peer_close.get_or_insert_with(|| CloseInfo::Peer {
-                        error_code,
-                        reason: Bytes::copy_from_slice(&buf[..len]),
-                    });
-                    buf.advance(len);
-                },
-                FRAME_TYPE_MAX_STREAM_DATA => {
-                    is_ack_eliciting = true;
-                    let (stream_id, max_offset) = (buf.get_u64(), buf.get_u64());
-                    self.handle_max_stream_data(stream_id, max_offset);
-                },
-                FRAME_TYPE_MAX_DATA => {
-                    is_ack_eliciting = true;
-                    let max_offset = buf.get_u64();
-                    self.handle_max_data(max_offset);
-                },
-                FRAME_TYPE_STOP_SENDING => {
-                    is_ack_eliciting = true;
-                    let stream_id = buf.get_u64();
-                    data_dropped |= !self.handle_stop_sending(stream_id);
-                },
-                FRAME_TYPE_WINDOW_PROBE => {
-                    let stream_id = buf.get_u64();
-                    self.handle_window_probe(stream_id);
-                },
-                FRAME_TYPE_PMTU_PROBE => {
-                    is_ack_eliciting = true;
-                    let padding = buf.get_u16() as usize;
-                    buf.advance(padding);
-                },
-                FRAME_TYPE_FEC_PARITY => {
-                    let base_pn = buf.get_u64();
-                    let group_k = buf.get_u8();
-                    let stream_id = buf.get_u64();
-                    let xor_offset = buf.get_u64();
-                    let xor_len = buf.get_u16();
-                    let plen = buf.get_u16() as usize;
-                    let block = FecParityBlock {
-                        base_pn,
-                        group_k,
-                        stream_id,
-                        xor_offset,
-                        xor_len,
-                        parity_data: buf.split_to(plen),
+                PacketType::Short => {
+                    let largest_pn = self.reliability.largest_received_pn_opt();
+                    let Some((pn, pt_range)) = self.quic.decrypt_short_in_place(
+                        &mut work[offset..pkt_end],
+                        hdr.pn_offset,
+                        largest_pn,
+                    ) else {
+                        break;
                     };
-                    if let Some(rec) = self.fec_decoder.on_parity(block) {
-                        self.deliver_fec_recovered(rec, eof_streams, now);
+                    any_valid = true;
+                    self.last_activity = now;
+                    let frozen = work.split_to(pkt_end).freeze();
+                    let pt_abs = (offset + pt_range.start)..(offset + pt_range.end);
+                    let pt_slice = &frozen[pt_abs.clone()];
+                    let mut cursor = pt_slice;
+                    let mut is_ack_eliciting = false;
+                    let mut data_dropped = false;
+                    let mut ack_only = true;
+                    let mut saw_path_challenge = false;
+
+                    while let Ok(Some(frame)) = qframe::decode_next_frame(&frozen, &mut cursor) {
+                        if frame.is_ack_eliciting() {
+                            is_ack_eliciting = true;
+                        }
+                        if !matches!(
+                            frame,
+                            qframe::DecodedFrame::Ack { .. } | qframe::DecodedFrame::Padding
+                        ) {
+                            ack_only = false;
+                        }
+                        match frame {
+                            qframe::DecodedFrame::Padding
+                            | qframe::DecodedFrame::Ping
+                            | qframe::DecodedFrame::NewToken
+                            | qframe::DecodedFrame::NewConnectionId { .. }
+                            | qframe::DecodedFrame::RetireConnectionId(_)
+                            | qframe::DecodedFrame::StreamsBlocked { .. } => {},
+                            qframe::DecodedFrame::DataBlocked(_) => {
+                                self.pending_max_data = true;
+                            },
+                            qframe::DecodedFrame::StreamDataBlocked { stream_id, .. } => {
+                                self.handle_window_probe(stream_id);
+                            },
+                            qframe::DecodedFrame::Ack {
+                                largest_acked,
+                                ack_delay_encoded,
+                                first_range,
+                                ranges,
+                            } => {
+                                saw_ack = true;
+                                self.retire_quic_ack(
+                                    largest_acked,
+                                    ack_delay_encoded,
+                                    first_range,
+                                    &ranges,
+                                    now,
+                                );
+                            },
+                            qframe::DecodedFrame::Stream {
+                                stream_id,
+                                offset: soff,
+                                fin,
+                                data_offset_in_buf,
+                                data_len,
+                            } => {
+                                let payload = qframe::slice_stream_bytes(
+                                    &frozen,
+                                    data_offset_in_buf,
+                                    data_len,
+                                );
+                                if data_len > 0 {
+                                    let (eof, dropped, dup_data) = self
+                                        .handle_stream_frame(stream_id, soff, payload, false, now);
+                                    if eof {
+                                        eof_streams.push(stream_id);
+                                    }
+                                    data_dropped |= dropped;
+                                    saw_dup |= dup_data;
+                                }
+                                if fin {
+                                    let (eof, dropped, dup_data) = self.handle_stream_frame(
+                                        stream_id,
+                                        soff.saturating_add(data_len as u64),
+                                        Bytes::new(),
+                                        true,
+                                        now,
+                                    );
+                                    if eof {
+                                        eof_streams.push(stream_id);
+                                    }
+                                    data_dropped |= dropped;
+                                    saw_dup |= dup_data;
+                                }
+                            },
+                            qframe::DecodedFrame::MaxData(max_offset) => {
+                                self.handle_max_data(max_offset);
+                            },
+                            qframe::DecodedFrame::MaxStreamData { stream_id, max_data } => {
+                                self.handle_max_stream_data(stream_id, max_data);
+                            },
+                            qframe::DecodedFrame::MaxStreams { bidi, max_streams } => {
+                                if bidi {
+                                    self.peer_max_streams_bidi =
+                                        self.peer_max_streams_bidi.max(max_streams);
+                                } else {
+                                    self.peer_max_streams_uni =
+                                        self.peer_max_streams_uni.max(max_streams);
+                                }
+                            },
+                            qframe::DecodedFrame::StopSending { stream_id, .. } => {
+                                data_dropped |= !self.handle_stop_sending(stream_id);
+                            },
+                            qframe::DecodedFrame::ResetStream { stream_id, final_size, .. } => {
+                                let (eof, _, _) = self.handle_stream_frame(
+                                    stream_id,
+                                    final_size,
+                                    Bytes::new(),
+                                    true,
+                                    now,
+                                );
+                                if eof {
+                                    eof_streams.push(stream_id);
+                                }
+                            },
+                            qframe::DecodedFrame::Crypto { offset: coff, data } => {
+                                if let Err(msg) = self.quic.on_app_crypto(coff, data) {
+                                    let code =
+                                        0x0100u64 + u64::from(self.quic.tls_alert.unwrap_or(80));
+                                    return (saw_dup, saw_ack, dg_len, Some((code, msg)));
+                                }
+                            },
+                            qframe::DecodedFrame::PathChallenge(token) => {
+                                saw_path_challenge = true;
+                                self.pending_path_responses.push(token);
+                            },
+                            qframe::DecodedFrame::PathResponse(token) => {
+                                if self.pending_path_challenge == Some(token) {
+                                    self.pending_path_challenge = None;
+                                }
+                            },
+                            qframe::DecodedFrame::HandshakeDone => {
+                                self.quic.on_handshake_done();
+                            },
+                            qframe::DecodedFrame::ConnectionClose {
+                                error_code, reason, ..
+                            } => {
+                                peer_close.get_or_insert_with(|| CloseInfo::Peer {
+                                    error_code: error_code.min(u64::from(u16::MAX)) as u16,
+                                    reason: Bytes::copy_from_slice(reason),
+                                });
+                            },
+                        }
                     }
+
+                    if (!ack_only || saw_path_challenge)
+                        && pn >= self.reliability.largest_received_pn
+                    {
+                        self.update_peer_route(socket_idx, connected, src_addr);
+                    }
+                    if peer_close.is_none() && !data_dropped {
+                        if is_ack_eliciting {
+                            self.reliability.on_ack_eliciting_received_at(pn, now);
+                        } else {
+                            self.reliability.on_non_ack_eliciting_received_at(pn, now);
+                        }
+                    }
+                    // Short header always terminates the datagram (RFC 9000 §12.2).
+                    break;
                 },
-                _ => break,
+                PacketType::ZeroRtt | PacketType::Retry => {},
             }
+            offset = pkt_end;
         }
-        if !ack_only && pn >= self.reliability.largest_received_pn {
-            self.update_peer_route(socket_idx, connected, src_addr);
-        }
-        if is_ack_eliciting && peer_close.is_none() && !data_dropped {
-            self.reliability.on_ack_eliciting_received_at(pn, now);
-        }
-        (saw_dup, saw_ack, dg_len)
+
+        (saw_dup, saw_ack, if any_valid { dg_len } else { 0 }, None)
     }
 
-    fn deliver_fec_recovered(
-        &mut self,
-        rec: RecoveredStream,
-        eof_streams: &mut Vec<u64>,
-        now: Instant,
-    ) -> bool {
-        let (eof, dropped, dup_data) =
-            self.handle_stream_frame(rec.stream_id, rec.offset, rec.data, now);
-        if eof {
-            eof_streams.push(rec.stream_id);
-        }
-        if !dropped {
-            self.metrics.fec_recovered.fetch_add(1, Ordering::Relaxed);
-            self.reliability.on_ack_eliciting_received_at(rec.pn, now);
-            return dup_data;
-        }
-        false
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn handle_stream_frame(
         &mut self,
         stream_id: u64,
         offset: u64,
         data: Bytes,
+        fin: bool,
         now: Instant,
     ) -> (bool, bool, bool) {
         let Some(end) = offset.checked_add(data.len() as u64) else {
             return (false, true, false);
         };
+        let is_uni = (stream_id & 0x02) != 0;
         if !self.streams.contains_key(&stream_id) {
             if self.closed_streams.contains_key(&stream_id) {
                 self.credit_discarded_data(stream_id, end);
@@ -389,14 +492,26 @@ impl ConnectionActor {
                 return (false, true, false);
             }
             let stream = self.add_stream(stream_id);
-            let _ = self.accept_stream_tx.send(stream);
+            if is_uni {
+                let (recv, send) = stream.into_split();
+                // Peer-initiated unidirectional stream has no local send side; forget `send`
+                // without running its Drop (which would set `fin_pending` and emit a bogus
+                // zero-length STREAM FIN frame on a peer-initiated uni stream!).
+                std::mem::forget(send);
+                if let Some(st) = self.streams.get_mut(&stream_id) {
+                    st.fin_sent = true;
+                }
+                let _ = self.accept_uni_tx.send(recv);
+            } else {
+                let _ = self.accept_stream_tx.send(stream);
+            }
         }
         let (eof, peer_filled_window, ooo_added, dup_data) = {
             let state = self.streams.get_mut(&stream_id).expect("stream present");
             let (stream_end, bytes_read, recv_stopped) =
                 (state.recv_end, state.bytes_read, state.recv_stopped);
             if recv_stopped {
-                if data.is_empty() {
+                if fin {
                     state.peer_fin_seen = true;
                 }
                 let eof = state.recv_buf.is_eof() || state.peer_fin_seen;
@@ -429,12 +544,14 @@ impl ConnectionActor {
                 self.conn_unread_bytes = self.conn_unread_bytes.saturating_add(new_bytes as usize);
                 self.recv_activity_seen = true;
             }
-            if data.is_empty() {
+            if fin {
                 state.peer_fin_seen = true;
             }
             let prev_ooo = state.recv_buf.ooo_bytes();
             let dup_data = !data.is_empty() && end <= state.recv_buf.next_offset();
-            let in_order = if state.recv_buf.try_deliver_in_order(offset, data.len()) {
+            let in_order = if !fin && data.is_empty() {
+                None
+            } else if state.recv_buf.try_deliver_in_order(offset, data.len()) {
                 Some(data)
             } else {
                 state.recv_buf.insert(offset, data);
@@ -467,10 +584,6 @@ impl ConnectionActor {
         if peer_filled_window {
             self.refresh_recv_advertisements();
         }
-        // When a fast reader has already drained all contiguous bytes (no unread backlog) and
-        // OOO bytes are accumulating under high-RTT random packet loss, let recv_auto_tune expand
-        // from incoming OOO throughput so peer_max_data doesn't HoL-stall while slow readers
-        // (unread > ooo) remain strictly bounded at 2 MiB.
         let in_order_slack = ((self.recv_conn_window as usize) / 4).max(64 * 1024);
         if ooo_added > 0
             && self.conn_bytes_read > 0

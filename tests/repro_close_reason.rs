@@ -18,7 +18,7 @@ async fn connected_pair(cid: u64) -> (Endpoint, Endpoint, Connection, Connection
     let cfg = EndpointConfig { log_migrations: false, ..EndpointConfig::default() };
     let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
     let conn = client.connect(addr, cid).await.expect("client connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream 1");
+    let mut stream = conn.open_stream(0).await.expect("open stream 1");
     stream.write_all(b"hi").await.expect("write hi");
     conn.flush().await.expect("flush hi");
 

@@ -1,10 +1,16 @@
 use std::io::Write;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
+use spate_udp::quic::{
+    DEFAULT_ALPN_H3, DEFAULT_ALPN_SPATE, build_client_config_with_roots,
+    build_server_config_from_der,
+};
 use spate_udp::{Connection, ConnectionStats, Endpoint, EndpointConfig, FecMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Barrier;
@@ -52,6 +58,7 @@ struct ServerArgs {
     msg_mode: MsgMode,
     timeout: Duration,
     global_buffer_mb: Option<usize>,
+    tls_cert_out: Option<PathBuf>,
 }
 
 struct ClientArgs {
@@ -65,6 +72,7 @@ struct ClientArgs {
     msg_mode: MsgMode,
     timeout: Duration,
     global_buffer_mb: Option<usize>,
+    tls_cert_in: Option<PathBuf>,
 }
 
 struct PeakSampler {
@@ -284,10 +292,11 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn combine_cid_digests(entries: &mut [(u64, u64, [u8; 32])]) -> [u8; 32] {
-    entries.sort_by_key(|(cid, _, _)| *cid);
+    // QUIC v1 endpoints choose independent local SCIDs; sort by (bytes, digest) so client and
+    // server compute an identical order-independent aggregate digest across concurrent connections.
+    entries.sort_by_key(|(_, bytes, digest)| (*bytes, *digest));
     let mut hasher = Sha256::new();
-    for (cid, bytes, digest) in entries.iter() {
-        hasher.update(cid.to_le_bytes());
+    for (_, bytes, digest) in entries.iter() {
         hasher.update(bytes.to_le_bytes());
         hasher.update(digest);
     }
@@ -372,6 +381,44 @@ fn default_bench_config(global_buffer_mb: Option<usize>) -> EndpointConfig {
         cfg.global_buffer_bytes = mb.max(1).saturating_mul(1024 * 1024);
     }
     cfg
+}
+
+fn bench_server_config(
+    global_buffer_mb: Option<usize>,
+    tls_cert_out: Option<&PathBuf>,
+) -> Result<EndpointConfig, Box<dyn std::error::Error>> {
+    let mut cfg = default_bench_config(global_buffer_mb);
+    if let Some(cert_path) = tls_cert_out {
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+        ])?;
+        let cert_der: CertificateDer<'static> = certified.cert.der().clone().into_owned();
+        let key_der = certified.key_pair.serialize_der();
+        std::fs::write(cert_path, cert_der.as_ref())?;
+        let alpn = vec![DEFAULT_ALPN_SPATE.to_vec(), DEFAULT_ALPN_H3.to_vec()];
+        cfg.server_tls = Some(build_server_config_from_der(
+            vec![cert_der],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+            alpn,
+        )?);
+    }
+    Ok(cfg)
+}
+
+fn bench_client_config(
+    global_buffer_mb: Option<usize>,
+    tls_cert_in: Option<&PathBuf>,
+) -> Result<EndpointConfig, Box<dyn std::error::Error>> {
+    let mut cfg = default_bench_config(global_buffer_mb);
+    if let Some(cert_path) = tls_cert_in {
+        let cert_der = CertificateDer::from(std::fs::read(cert_path)?);
+        let alpn = vec![DEFAULT_ALPN_SPATE.to_vec(), DEFAULT_ALPN_H3.to_vec()];
+        cfg.client_tls =
+            Some(build_client_config_with_roots(std::slice::from_ref(&cert_der), alpn)?);
+    }
+    Ok(cfg)
 }
 
 fn print_server_json(rep: &ServerReport) {
@@ -520,7 +567,7 @@ async fn handle_server_stream_conn(
     let (total, digest) = read_stream_and_hash(&mut stream).await?;
     let stats = conn.stats();
     stream.write_all(&digest).await?;
-    stream.finish().await?;
+    let _ = stream.finish().await;
     let _ = tokio::time::timeout(Duration::from_secs(15), conn.closed()).await;
     Ok((cid, total, digest, stats))
 }
@@ -614,9 +661,8 @@ async fn run_server_msg_mode(
 }
 
 async fn run_server(args: ServerArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let server =
-        Endpoint::bind_with_config(args.bind.as_str(), default_bench_config(args.global_buffer_mb))
-            .await?;
+    let cfg = bench_server_config(args.global_buffer_mb, args.tls_cert_out.as_ref())?;
+    let server = Endpoint::bind_with_config(args.bind.as_str(), cfg).await?;
     let local = server.local_addr()?;
     println!("READY {local}");
     std::io::stdout().flush()?;
@@ -738,7 +784,7 @@ async fn run_client_msg_mode(
                 let expected: [u8; 32] = Sha256::digest(&payload).into();
                 let t0 = Instant::now();
                 let conn = client.connect(args.connect, BASE_CID + idx as u64).await?;
-                let mut stream = conn.open_stream(1).await?;
+                let mut stream = conn.open_stream(0).await?;
                 stream.write_all(&payload).await?;
                 stream.finish().await?;
                 let mut remote = [0u8; 32];
@@ -762,7 +808,7 @@ async fn run_client_msg_mode(
         MsgMode::WarmSame => {
             let conn = client.connect(args.connect, BASE_CID).await?;
             let sampler = PeakSampler::start(vec![conn.clone()]);
-            let mut stream = conn.open_stream(1).await?;
+            let mut stream = conn.open_stream(0).await?;
             for idx in 0..=args.msg_iters {
                 fill_xorshift(&mut state, &mut payload);
                 let expected: [u8; 32] = Sha256::digest(&payload).into();
@@ -792,7 +838,7 @@ async fn run_client_msg_mode(
                 fill_xorshift(&mut state, &mut payload);
                 let expected: [u8; 32] = Sha256::digest(&payload).into();
                 let t0 = Instant::now();
-                let mut stream = conn.open_stream(1 + idx as u64).await?;
+                let mut stream = conn.open_stream((idx as u64) * 4).await?;
                 stream.write_all(&payload).await?;
                 stream.finish().await?;
                 let mut remote = [0u8; 32];
@@ -835,9 +881,8 @@ async fn run_client_msg_mode(
 
 async fn run_client(args: ClientArgs) -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = if args.connect.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    let client = Arc::new(
-        Endpoint::bind_with_config(bind_addr, default_bench_config(args.global_buffer_mb)).await?,
-    );
+    let cfg = bench_client_config(args.global_buffer_mb, args.tls_cert_in.as_ref())?;
+    let client = Arc::new(Endpoint::bind_with_config(bind_addr, cfg).await?);
 
     let res = tokio::time::timeout(args.timeout, async {
         if args.msg_iters > 0 {
@@ -850,7 +895,7 @@ async fn run_client(args: ClientArgs) -> Result<(), Box<dyn std::error::Error>> 
         for idx in 0..args.conns {
             let cid = BASE_CID + idx as u64;
             let conn = client.connect(args.connect, cid).await?;
-            let stream = conn.open_stream(1).await?;
+            let stream = conn.open_stream(0).await?;
             conns.push(conn.clone());
             conn_streams.push((cid, conn, stream));
         }
@@ -957,6 +1002,7 @@ fn parse_server_args(args: &[String]) -> Result<ServerArgs, String> {
     let mut msg_mode = MsgMode::Cold;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
     let mut global_buffer_mb = None;
+    let mut tls_cert_out = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -989,6 +1035,10 @@ fn parse_server_args(args: &[String]) -> Result<ServerArgs, String> {
                     Some(args[i + 1].parse().map_err(|_| "invalid --global-buffer-mb")?);
                 i += 2;
             },
+            "--tls-cert-out" if i + 1 < args.len() => {
+                tls_cert_out = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            },
             other => return Err(format!("unknown server arg: {other}")),
         }
     }
@@ -1000,6 +1050,7 @@ fn parse_server_args(args: &[String]) -> Result<ServerArgs, String> {
         msg_mode,
         timeout: Duration::from_secs(timeout_secs),
         global_buffer_mb,
+        tls_cert_out,
     })
 }
 
@@ -1014,6 +1065,7 @@ fn parse_client_args(args: &[String]) -> Result<ClientArgs, String> {
     let mut msg_mode = MsgMode::Cold;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
     let mut global_buffer_mb = None;
+    let mut tls_cert_in = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1062,6 +1114,10 @@ fn parse_client_args(args: &[String]) -> Result<ClientArgs, String> {
                     Some(args[i + 1].parse().map_err(|_| "invalid --global-buffer-mb")?);
                 i += 2;
             },
+            "--tls-cert-in" if i + 1 < args.len() => {
+                tls_cert_in = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            },
             other => return Err(format!("unknown client arg: {other}")),
         }
     }
@@ -1077,6 +1133,7 @@ fn parse_client_args(args: &[String]) -> Result<ClientArgs, String> {
         msg_mode,
         timeout: Duration::from_secs(timeout_secs),
         global_buffer_mb,
+        tls_cert_in,
     })
 }
 

@@ -353,7 +353,7 @@ async fn boundary_invalid_udp_datagrams_do_not_disturb_live_connection() {
         let cid = 0xB001_u64;
 
         let conn = client.connect(addr, cid).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"ok").await.expect("write ok");
         conn.flush().await.expect("flush ok");
 
@@ -404,9 +404,9 @@ async fn boundary_extreme_stream_ids_and_duplicate_stream_errors() {
         let conn = client.connect(addr, 0xB002).await.expect("client connect");
 
         let mut low = conn.open_stream(0).await.expect("open stream id 0");
-        let mut high = conn.open_stream(u64::MAX).await.expect("open stream id u64::MAX");
+        let mut high = conn.open_stream((1u64 << 62) - 4).await.expect("open stream id u64::MAX");
         assert_eq!(low.stream_id(), 0);
-        assert_eq!(high.stream_id(), u64::MAX);
+        assert_eq!(high.stream_id(), (1u64 << 62) - 4);
         let duplicate = conn.open_stream(0).await.expect_err("duplicate stream id must fail");
         assert_eq!(duplicate.kind(), ErrorKind::AlreadyExists);
 
@@ -418,7 +418,7 @@ async fn boundary_extreme_stream_ids_and_duplicate_stream_errors() {
                 streams.insert(stream.stream_id(), stream);
             }
             let mut low = streams.remove(&0).expect("stream id 0 arrived");
-            let mut high = streams.remove(&u64::MAX).expect("stream id u64::MAX arrived");
+            let mut high = streams.remove(&((1u64 << 62) - 4)).expect("stream id u64::MAX arrived");
             let (mut low_data, mut high_data) = (Vec::new(), Vec::new());
             let (a, b) =
                 tokio::join!(low.read_to_end(&mut low_data), high.read_to_end(&mut high_data));
@@ -463,7 +463,7 @@ async fn boundary_stream_read_write_and_eof_edges() {
             (server, data, empty_data)
         });
 
-        let mut stream = conn.open_stream(1).await.expect("open stream 1");
+        let mut stream = conn.open_stream(0).await.expect("open stream 1");
         assert_eq!(stream.write(&[]).await.expect("empty write"), 0);
         let mut zero_buf = [];
         assert_eq!(stream.read(&mut zero_buf).await.expect("zero-length read"), 0);
@@ -481,7 +481,7 @@ async fn boundary_stream_read_write_and_eof_edges() {
         let mut eof_buf = [0u8; 4];
         assert_eq!(stream.read(&mut eof_buf).await.expect("read after EOF"), 0);
 
-        let mut empty_stream = conn.open_stream(2).await.expect("open stream 2");
+        let mut empty_stream = conn.open_stream(4).await.expect("open stream 2");
         empty_stream.finish().await.expect("finish empty stream 2");
         conn.flush().await.expect("flush stream 2");
         let mut empty_reply = Vec::new();
@@ -515,7 +515,7 @@ async fn boundary_large_payload_and_backpressure_integrity() {
         });
 
         let conn = client.connect(addr, 0xB004).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(&payload).await.expect("write 1 MiB");
         stream.finish().await.expect("finish");
         conn.flush().await.expect("flush 1 MiB");

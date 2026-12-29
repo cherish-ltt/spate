@@ -44,7 +44,7 @@ async fn echo_once(rtt: Duration) -> (Duration, u64) {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0x5254_5401).await.expect("client connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
 
     let start = Instant::now();
     for i in 0..MESSAGE_COUNT {
@@ -89,7 +89,7 @@ async fn bulk_once(rtt: Duration) -> (Duration, u64) {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0x5254_5402).await.expect("client connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
 
     let start = Instant::now();
     stream.write_all(&payload).await.expect("client write bulk");
@@ -225,7 +225,7 @@ async fn rtt_pmtu_warmup_merge_never_exceeds_chunk_size() {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0x5254_5403).await.expect("client connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
     stream.write_all(b"warmup-1").await.expect("client write warmup 1");
     conn.flush().await.expect("client flush warmup 1");
     stream.write_all(b"warmup-2").await.expect("client write warmup 2");
@@ -299,7 +299,7 @@ async fn rtt_tail_loss_probe_recovers_before_full_pto() {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0x5254_5406).await.expect("client connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
     stream.write_all(b"warm").await.expect("client write warmup");
     conn.flush().await.expect("client flush warmup");
 
@@ -350,7 +350,7 @@ async fn rtt_flow_control_window_updates_complete_within_bounds() {
 
         let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
         let conn = client.connect(proxy.addr, 0x5254_5503).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         let start = Instant::now();
         stream.write_all(&payload).await.expect("client write bulk");
         stream.finish().await.expect("client finish bulk");
@@ -399,7 +399,7 @@ async fn rtt_internet_mtu_sustained_bulk_utilizes_default_inflight_budget() {
 
         let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
         let conn = client.connect(proxy.addr, 0x5254_5600 + ms).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
 
         let start = Instant::now();
         stream.write_all(&payload).await.expect("client write bulk");
@@ -470,7 +470,7 @@ async fn rtt_single_client_elastic_pool_breaks_legacy_2mib_cap() {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0x5254_5701).await.expect("client connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
 
     let start = Instant::now();
     stream.write_all(&payload).await.expect("client write elastic bulk");
@@ -540,7 +540,7 @@ async fn rtt_jitter_and_reorder_keep_spurious_retransmissions_minimal() {
 
         let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
         let conn = client.connect(proxy.addr, cid).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
 
         stream.write_all(&payload).await.expect("client write jitter/reorder bulk");
         stream.finish().await.expect("client finish jitter/reorder bulk");

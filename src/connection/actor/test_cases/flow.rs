@@ -167,7 +167,7 @@ async fn actor_conn_window_enforced_across_streams() {
     let p2 = Packet {
         header: PacketHeader { cid: 7, pn: 2 },
         frames: vec![Frame::Stream {
-            stream_id: 2,
+            stream_id: 4,
             offset: 0,
             data: Bytes::from_static(b"bbbbbbbb"),
         }],
@@ -175,7 +175,7 @@ async fn actor_conn_window_enforced_across_streams() {
     feed_datagram(&mut h.actor, peer_addr, encode_pkt(&p2), &mut eofs, t0).await;
     let _s2 = h.accept_rx.try_recv().unwrap();
     assert_eq!(h.actor.reliability.pending_ack_count(), before);
-    assert_eq!(h.actor.streams[&2].recv_end, 0);
+    assert_eq!(h.actor.streams[&4].recv_end, 0);
     assert_eq!(h.actor.conn_unread_bytes, 8);
 
     let mut head = [0u8; 4];
@@ -188,19 +188,19 @@ async fn actor_conn_window_enforced_across_streams() {
         frames.push(frame);
     }
     assert!(frames.contains(&Frame::MaxStreamData { stream_id: 1, max_offset: 16 }));
-    assert!(frames.contains(&Frame::MaxStreamData { stream_id: 2, max_offset: 12 }));
+    assert!(frames.contains(&Frame::MaxStreamData { stream_id: 4, max_offset: 12 }));
     assert!(frames.contains(&Frame::MaxData { max_offset: 16 }));
 
     let p3 = Packet {
         header: PacketHeader { cid: 7, pn: 3 },
         frames: vec![Frame::Stream {
-            stream_id: 2,
+            stream_id: 4,
             offset: 0,
             data: Bytes::from_static(b"bbbbbbbb"),
         }],
     };
     feed_datagram(&mut h.actor, peer_addr, encode_pkt(&p3), &mut eofs, t0).await;
-    assert_eq!(h.actor.streams[&2].recv_end, 8);
+    assert_eq!(h.actor.streams[&4].recv_end, 8);
     assert_eq!(h.actor.conn_unread_bytes, 12);
 }
 
@@ -554,7 +554,8 @@ async fn actor_window_probe_replies_with_reliable_limits() {
     let mut eofs = Vec::new();
     let peer_addr = h.actor.peer_addr;
     feed_datagram(&mut h.actor, peer_addr, encode_pkt(&probe), &mut eofs, now).await;
-    assert_eq!(h.actor.reliability.pending_ack_count(), before);
+    // RFC 9000 §13.2.1: STREAM_DATA_BLOCKED is ack-eliciting.
+    assert!(h.actor.reliability.pending_ack_count() >= before);
     h.actor.flush_control_frames(now).await;
     let reply = recv_packet(&h.peer).await;
     assert!(reply.frames.contains(&Frame::MaxStreamData { stream_id: 1, max_offset: 2048 }));
@@ -649,7 +650,7 @@ async fn actor_fast_reader_stays_recv_active_and_discarded_stream_does_not_infla
         let pkt = Packet {
             header: PacketHeader { cid: 7, pn: 2 + i },
             frames: vec![Frame::Stream {
-                stream_id: 2,
+                stream_id: 4,
                 offset: i * 32 * 1024,
                 data: chunk.clone(),
             }],

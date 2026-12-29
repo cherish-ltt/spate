@@ -240,10 +240,13 @@ impl ConnectionActor {
         }
         self.quic.record_udp_bytes_received(dg_len);
 
-        // Copy into a reusable BytesMut scratch only for in-place decryption; freeze back so
-        // STREAM payloads slice zero-copy out of the decrypted buffer.
-        let mut work = BytesMut::with_capacity(dg_len);
-        work.extend_from_slice(&datagram);
+        // Copy into a reusable BytesMut slab for in-place decryption; split & freeze so
+        // STREAM payloads slice zero-copy out of the decrypted buffer without per-packet malloc.
+        if self.decrypt_slab.capacity() < dg_len {
+            self.decrypt_slab = BytesMut::with_capacity((64 * 1024).max(dg_len));
+        }
+        self.decrypt_slab.extend_from_slice(&datagram);
+        let mut work = self.decrypt_slab.split();
 
         let mut offset = 0usize;
         let mut saw_dup = false;

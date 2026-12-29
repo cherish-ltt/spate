@@ -156,7 +156,8 @@ impl Drop for ConnectionInner {
     }
 }
 
-/// A logical QUIC-like connection identified by its `CID`, supporting stream multiplexing and migration.
+/// A standard QUIC v1 (RFC 9000 / RFC 9001) connection supporting TLS 1.3 encryption,
+/// multiplexed bidirectional/unidirectional streams, and address migration.
 #[derive(Clone)]
 pub struct Connection {
     pub(super) inner: Arc<ConnectionInner>,
@@ -188,7 +189,10 @@ impl Connection {
         rx.await.map_err(|_| broken_pipe("connection actor stopped"))?
     }
 
-    /// Opens a new bidirectional stream with the given RFC 9000 `stream_id`.
+    /// Opens a new bidirectional stream with an explicit RFC 9000 `stream_id`.
+    ///
+    /// Most callers should prefer [`Self::open_bi`] or [`Self::open_uni`], which automatically
+    /// allocate the next valid locally-initiated stream ID without manual bit math.
     ///
     /// Reads are a raw byte stream without application message boundaries; see [`Stream`] for
     /// framing, backpressure, and downstream queue caveats.

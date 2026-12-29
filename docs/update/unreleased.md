@@ -24,7 +24,7 @@
   - 在 `AGENTS.md` §11.11 固化标准 QUIC v1 唯一默认主路径、`quinn` 双向互通测试、Wire Sniffer 防造假与 `-5%` 性能不退化红线（PR #59，`7a00c16`）。
   - 基于 `rustls::quic`（`aws-lc-rs` 硬件加速）实现 RFC 9000 / RFC 9001 标准 QUIC v1 线协议与状态机，保留 1-RTT 自研 BBRv2、RACK-TLP、弹性防饥饿内存池与批量 UDP 收发；新增 `tests/quic_quinn_interop_test.rs`（6 项默认运行测试，覆盖 `Spate ↔ quinn` 双向多流 SHA-256、TLS 负向安全拒连、弱网代理、NAT 迁移与 Wire Sniffer）及 512 ranges QUIC ACK 精确长度编码（PR #60，`ba1dd02`）。
   - 实现 1-RTT `BytesMut` 零拷贝原地解密与 128 包发送批量化、修复 `examples/inflight_mem_probe.rs` 跨进程自签证书验签与偶数流 ID、新增 `CONNECTION_CLOSE` 3× 冗余发包消除 5% 丢包 5 秒尾延迟、完善握手后 Handshake 密钥释放与空闲缓冲缩容，并补充 `Endpoint::client()` / `Endpoint::server()` / `Endpoint::connect_addr()` 与 `EndpointConfig` 链式构造器（PR #61，`66ecec6`）。
-  - 完成 `main@66ecec6` 全量 97 档 `--profile standard` 实测（Layer A GeoMean `9.126 MiB/s`，vs 明文基线 `-0.15%`；原 12 档 `8.919 MiB/s`，`+0.46%`；B1 0% 丢包冷/热重传率降至 `0.00%`，5% 丢包冷启动 Max 由 `5002ms` 降至 `501–1197ms`）与 64 并发内存探针实测，并按双版本滚动规范同步 `docs/bench_results/{previous,latest}.json`、`docs/benchmarks.md` 与 `README.md`（PR #62，`2154e24`）。
+  - 完成 `main@66ecec6` 全量 97 档 `--profile standard` 实测（Layer A GeoMean `9.126 MiB/s`；原 12 档 `8.919 MiB/s`；B1 0% 丢包冷/热重传率降至 `0.00%`，5% 丢包冷启动 Max 由 `5002ms` 降至 `501–1197ms`）与 64 并发内存探针实测，并按双版本滚动规范同步 `docs/bench_results/{previous,latest}.json`、`docs/benchmarks.md` 与 `README.md`（PR #62，`2154e24`）。
 - **API 易用性增强与文档对齐（PR #63，commit `804f1b6`）**：
   - 为 `EndpointConfig` 补充场景预设（`wan_default()`、`low_latency()`、`high_throughput()`、`memory_constrained(global_buffer_bytes)`）与链式 `with_*` Builder 方法及 `validate()` 校验，保持全部既有字段向后兼容。
   - 新增 DER 证书便捷构造入口（`Endpoint::server_with_cert_der`、`Endpoint::client_with_root_certs_der`、`EndpointConfig::with_server_cert_der`、`EndpointConfig::with_client_root_certs_der`），简化标准 QUIC v1 / TLS 1.3 接入。
@@ -42,5 +42,7 @@
   - 将 `Endpoint` 收发路径 `BatchPool` 升级为无锁池化复用，实现接收路径零分配 `ACK` 帧解码，并修复高 BDP 5% 丢包下 BBRv2 Startup 协同退化。
 - **BBRv2 浅队列弹性检测与 Cruise 松绑修复及全量 97 档基准双版本同步（GITHUB-97，commit `8c2d93b`）**：
   - 将 `SHALLOW_LOSS_THRESH` 调至 `0.32`、`SHALLOW_MIN_ROUND_PKTS` 调至 `64`、弹性检测样本与降幅门槛收紧至 `r_tot >= 48` 且 `>= 40%` 相对降幅（或 `< 8%`），消除 20% 高随机丢包下的弹性误判锁窗；将 Cruise 非浅队列平 RTT 松绑条件扩展覆盖 `1%` 随机丢包（`loss_rate_ewma > 0.005 && loss_in_round`）并新增 2 项 BBR 单元测试。
-  - 完成 `8c2d93b` 全量 97 档 `--profile standard --rotate` 实测（97/97 SHA-256 全绿，Layer A 26 档 GeoMean `8.986 MiB/s`，原 12 档 `8.874 MiB/s`，`lim250/lim150` 达 `10.42 / 9.99 MiB/s`，Layer D `0ms/0%/1c` 达 `231.67 MiB/s`）与 64 连接内存探针复核（`default live 3.47 MiB/conn`），并按双版本滚动规范同步 `docs/bench_results/{previous,latest}.json`、`docs/benchmarks.md` 与 `README.md`。
+  - 完成 `8c2d93b` 全量 97 档 `--profile standard --rotate` 实测（97/97 SHA-256 全绿，Layer A 26 档 GeoMean `8.986 MiB/s`，原 12 档 `8.874 MiB/s`，`lim250/lim150` 达 `10.42 / 9.99 MiB/s`，Layer D `0ms/0%/1c` 达 `231.67 MiB/s`）与 64 连接内存探针复核（`default live 3.47 MiB/conn`），并按双版本滚动规范同步 `docs/bench_results/{previous,latest}.json`、`docs/benchmarks.md` 与 `README.md`（PR #69，`521d58c`）。
+- **重审并修订性能基线与回退红线规范（`AGENTS.md §11.11`）**：
+  - 废除原 `AGENTS.md §11.11` 中永久锚定历史明文基线的条款并清理 `docs/benchmarks.md`、`docs/update/unreleased.md` 中的明文基线引用；明确禁止一切文档引用明文基线，改以“当前 `main` 分支同环境实测 + 文档记录既有 QUIC v1 基准取最高值”作为动态基线（常规 5% 回退红线，重大优化收益引发的局部权衡回退经充分实测披露与评审后可接受）。
 

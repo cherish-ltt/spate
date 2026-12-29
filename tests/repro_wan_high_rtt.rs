@@ -63,7 +63,7 @@ async fn high_rtt_150ms_handshake_flush_and_64k_echo_without_pto_storm() {
 
     let client = Endpoint::bind("127.0.0.1:0").await.expect("bind client");
     let conn = client.connect(proxy_addr, 4242).await.expect("connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
 
     let start = Instant::now();
     tokio::time::timeout(Duration::from_secs(3), async {

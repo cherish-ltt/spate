@@ -8,7 +8,10 @@ use spate_udp::{Endpoint, EndpointConfig, Frame, OutboundFilter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
-use common::rtt_proxy::{STANDARD_INTERNET_UDP_PAYLOAD, spawn_rtt_proxy, spawn_rtt_proxy_with_mtu};
+use common::rtt_proxy::{
+    STANDARD_INTERNET_UDP_PAYLOAD, spawn_jitter_reorder_proxy, spawn_rtt_proxy,
+    spawn_rtt_proxy_with_mtu,
+};
 
 const RTT_CASES_MS: [u64; 5] = [10, 50, 100, 200, 300];
 const MESSAGE_COUNT: usize = 3;
@@ -41,7 +44,7 @@ async fn echo_once(rtt: Duration) -> (Duration, u64) {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0x5254_5401).await.expect("client connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
 
     let start = Instant::now();
     for i in 0..MESSAGE_COUNT {
@@ -86,7 +89,7 @@ async fn bulk_once(rtt: Duration) -> (Duration, u64) {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0x5254_5402).await.expect("client connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
 
     let start = Instant::now();
     stream.write_all(&payload).await.expect("client write bulk");
@@ -167,7 +170,9 @@ impl PacketCapture {
     fn filter(self: &Arc<Self>) -> OutboundFilter {
         let capture = self.clone();
         Arc::new(move |pkt, _| {
-            capture.max_packet.fetch_max(pkt.encoded_len(), Ordering::Relaxed);
+            if !pkt.frames.iter().any(|frame| matches!(frame, Frame::PmtuProbe { .. })) {
+                capture.max_packet.fetch_max(pkt.encoded_len(), Ordering::Relaxed);
+            }
             for frame in &pkt.frames {
                 if let Frame::Stream { data, .. } = frame {
                     capture.max_stream_data.fetch_max(data.len(), Ordering::Relaxed);
@@ -192,9 +197,11 @@ async fn rtt_pmtu_warmup_merge_never_exceeds_chunk_size() {
     let server_addr = server.local_addr().expect("server local addr");
     let proxy = spawn_rtt_proxy(server_addr, rtt).await;
     let merged = common::make_payload(0x5254_5404, MESSAGE_COUNT * MESSAGE_LEN);
-    let probe_payload = common::make_payload(0x5254_5405, 4096);
+    let step_payload = common::make_payload(0x5254_5405, 4096);
+    let jumbo_payload = common::make_payload(0x5254_5408, 4096);
     let expected_merged = merged.clone();
-    let expected_probe = probe_payload.clone();
+    let expected_step = step_payload.clone();
+    let expected_jumbo = jumbo_payload.clone();
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("server accept");
@@ -207,15 +214,18 @@ async fn rtt_pmtu_warmup_merge_never_exceeds_chunk_size() {
         let mut merged_buf = vec![0u8; expected_merged.len()];
         stream.read_exact(&mut merged_buf).await.expect("server read merged");
         assert_eq!(merged_buf, expected_merged);
-        let mut probe_buf = vec![0u8; expected_probe.len()];
-        stream.read_exact(&mut probe_buf).await.expect("server read probe");
-        assert_eq!(probe_buf, expected_probe);
+        let mut step_buf = vec![0u8; expected_step.len()];
+        stream.read_exact(&mut step_buf).await.expect("server read step");
+        assert_eq!(step_buf, expected_step);
+        let mut jumbo_buf = vec![0u8; expected_jumbo.len()];
+        stream.read_exact(&mut jumbo_buf).await.expect("server read jumbo");
+        assert_eq!(jumbo_buf, expected_jumbo);
         (server, conn)
     });
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0x5254_5403).await.expect("client connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
     stream.write_all(b"warmup-1").await.expect("client write warmup 1");
     conn.flush().await.expect("client flush warmup 1");
     stream.write_all(b"warmup-2").await.expect("client write warmup 2");
@@ -232,9 +242,16 @@ async fn rtt_pmtu_warmup_merge_never_exceeds_chunk_size() {
     assert!(max_packet <= 1337 + 35, "max UDP datagram {max_packet} exceeded chunk_size + 35");
     assert!(max_stream <= 1337, "max stream frame {max_stream} exceeded chunk_size");
 
+    // Step 1 on DPLPMTUD ladder: 1437B (standard 1500B IPv4 MTU) confirmed during merged flush.
     capture.reset();
-    stream.write_all(&probe_payload).await.expect("client write probe");
-    conn.flush().await.expect("client flush probe");
+    stream.write_all(&step_payload).await.expect("client write step");
+    conn.flush().await.expect("client flush step");
+    assert_eq!(capture.max_stream_data.load(Ordering::Relaxed), 1437);
+
+    // Step 2 on DPLPMTUD ladder: 4096B jumbo frame confirmed on loopback proxy.
+    capture.reset();
+    stream.write_all(&jumbo_payload).await.expect("client write jumbo");
+    conn.flush().await.expect("client flush jumbo");
     assert_eq!(capture.max_stream_data.load(Ordering::Relaxed), 4096);
 
     let (server, srv_conn) = timeout(common::IO_TIMEOUT, server_task)
@@ -282,7 +299,7 @@ async fn rtt_tail_loss_probe_recovers_before_full_pto() {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0x5254_5406).await.expect("client connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
     stream.write_all(b"warm").await.expect("client write warmup");
     conn.flush().await.expect("client flush warmup");
 
@@ -333,7 +350,7 @@ async fn rtt_flow_control_window_updates_complete_within_bounds() {
 
         let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
         let conn = client.connect(proxy.addr, 0x5254_5503).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         let start = Instant::now();
         stream.write_all(&payload).await.expect("client write bulk");
         stream.finish().await.expect("client finish bulk");
@@ -382,7 +399,7 @@ async fn rtt_internet_mtu_sustained_bulk_utilizes_default_inflight_budget() {
 
         let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
         let conn = client.connect(proxy.addr, 0x5254_5600 + ms).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
 
         let start = Instant::now();
         stream.write_all(&payload).await.expect("client write bulk");
@@ -417,6 +434,10 @@ async fn rtt_internet_mtu_sustained_bulk_utilizes_default_inflight_budget() {
             "RTT {ms}ms cwnd_bytes {} failed to grow past legacy ~334 KiB cap",
             stats.cwnd_bytes
         );
+        assert_eq!(
+            stats.pmtu_chunk_size, 1437,
+            "RTT {ms}ms internet-MTU path must escalate to 1437B and retain it after 4096B fails"
+        );
         assert!(
             retx_pct <= 10.0,
             "RTT {ms}ms internet-MTU retransmission rate {retx_pct:.2}% exceeded 10%"
@@ -449,7 +470,7 @@ async fn rtt_single_client_elastic_pool_breaks_legacy_2mib_cap() {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0x5254_5701).await.expect("client connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
 
     let start = Instant::now();
     stream.write_all(&payload).await.expect("client write elastic bulk");
@@ -477,4 +498,87 @@ async fn rtt_single_client_elastic_pool_breaks_legacy_2mib_cap() {
     server.close().await;
     client.close().await;
     drop((srv_conn, stream, proxy));
+}
+
+const JITTER_REORDER_BULK_BYTES: usize = 4 * 1024 * 1024;
+
+#[tokio::test]
+async fn rtt_jitter_and_reorder_keep_spurious_retransmissions_minimal() {
+    let cases = [
+        (
+            "100ms ±5ms jitter",
+            Duration::from_millis(100),
+            Duration::from_millis(5),
+            0u32,
+            0x5254_5801,
+        ),
+        ("100ms 15% reorder", Duration::from_millis(100), Duration::ZERO, 15u32, 0x5254_5802),
+    ];
+    for (label, rtt, jitter, reorder_pct, cid) in cases {
+        let cfg = test_config();
+        let server =
+            Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.expect("bind server");
+        let server_addr = server.local_addr().expect("server local addr");
+        let proxy = spawn_jitter_reorder_proxy(
+            server_addr,
+            rtt,
+            jitter,
+            reorder_pct,
+            Some(STANDARD_INTERNET_UDP_PAYLOAD),
+        )
+        .await;
+        let payload = common::make_payload(cid, JITTER_REORDER_BULK_BYTES);
+        let expected = payload.clone();
+
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.expect("server accept");
+            let mut stream = conn.accept_stream().await.expect("server accept stream");
+            let mut received = Vec::with_capacity(JITTER_REORDER_BULK_BYTES);
+            stream.read_to_end(&mut received).await.expect("server read jitter/reorder bulk");
+            (server, conn, received)
+        });
+
+        let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
+        let conn = client.connect(proxy.addr, cid).await.expect("client connect");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
+
+        stream.write_all(&payload).await.expect("client write jitter/reorder bulk");
+        stream.finish().await.expect("client finish jitter/reorder bulk");
+        conn.flush().await.expect("client flush jitter/reorder bulk");
+
+        let stats = conn.stats();
+        let (server, srv_conn, received) = timeout(common::IO_TIMEOUT, server_task)
+            .await
+            .expect("server task timed out")
+            .expect("server task panicked");
+        assert_eq!(received, expected, "{label}: payload mismatch");
+
+        let retx_pct = if stats.packets_sent > 0 {
+            (stats.packets_retransmitted as f64 / stats.packets_sent as f64) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "{label}: sent={}, retx={} ({retx_pct:.2}%), spurious={}, cwnd={}",
+            stats.packets_sent,
+            stats.packets_retransmitted,
+            stats.spurious_retransmissions,
+            stats.cwnd_bytes
+        );
+        assert!(
+            retx_pct < 3.0,
+            "{label}: zero-loss retransmission rate {retx_pct:.2}% exceeded 3% threshold (retx={}, sent={}, spurious={})",
+            stats.packets_retransmitted,
+            stats.packets_sent,
+            stats.spurious_retransmissions
+        );
+        assert!(
+            stats.cwnd_bytes >= 256 * 1024,
+            "{label}: cwnd collapsed to {} bytes under pure reordering",
+            stats.cwnd_bytes
+        );
+        server.close().await;
+        client.close().await;
+        drop((srv_conn, stream, proxy));
+    }
 }

@@ -406,6 +406,67 @@ pub(crate) fn encode_connection_close_transport(
     out.extend_from_slice(reason);
 }
 
+/// Returns the exact encoded header length (in bytes) of a QUIC `STREAM` frame (`0x08..=0x0f`).
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn stream_frame_header_len(
+    stream_id: u64,
+    offset: u64,
+    data_len: usize,
+    include_len: bool,
+) -> usize {
+    let mut len = 1 + varint::encoded_len(stream_id);
+    if offset > 0 {
+        len += varint::encoded_len(offset);
+    }
+    if include_len {
+        len += varint::encoded_len(data_len as u64);
+    }
+    len
+}
+
+/// Returns the maximum `STREAM` payload byte length that fits inside `frame_budget` bytes of
+/// 1-RTT plaintext, accounting for exact VarInt lengths of `stream_id`, `offset` (including
+/// 8-byte VarInt offsets `>= 1 GiB`), and optional `len`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn max_stream_data_in_budget(
+    frame_budget: usize,
+    stream_id: u64,
+    offset: u64,
+    include_len: bool,
+) -> usize {
+    let mut base = 1 + varint::encoded_len(stream_id);
+    if offset > 0 {
+        base += varint::encoded_len(offset);
+    }
+    if frame_budget <= base {
+        return 0;
+    }
+    let rem = frame_budget - base;
+    if !include_len {
+        return rem;
+    }
+    // Account for the VarInt length field itself growing across 1B/2B/4B/8B boundaries.
+    if rem <= 1 {
+        0
+    } else if rem - 1 < (1 << 6) {
+        rem - 1
+    } else if rem < (1 << 6) + 2 {
+        (1 << 6) - 1
+    } else if rem - 2 < (1 << 14) {
+        rem - 2
+    } else if rem < (1 << 14) + 4 {
+        (1 << 14) - 1
+    } else if rem - 4 < (1 << 30) {
+        rem - 4
+    } else if rem < (1 << 30) + 8 {
+        (1 << 30) - 1
+    } else {
+        rem - 8
+    }
+}
+
 /// Slices a `Bytes` buffer cleanly for a decoded `STREAM` frame without copying.
 #[inline]
 pub(crate) fn slice_stream_bytes(pkt_bytes: &Bytes, offset_in_buf: usize, len: usize) -> Bytes {

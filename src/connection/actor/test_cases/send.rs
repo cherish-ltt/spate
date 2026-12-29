@@ -410,7 +410,7 @@ async fn actor_event_driven_ack_suppresses_ooo_storm_and_coalesces_control_frame
                     src_addr: peer_addr,
                     socket_idx: 0,
                     connected: false,
-                    datagram: encode_pkt(&pkt),
+                    datagram: bytes::BytesMut::from(encode_pkt(&pkt).as_ref()),
                 }
             })
             .collect()

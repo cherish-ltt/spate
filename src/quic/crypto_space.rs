@@ -494,6 +494,9 @@ impl QuicCryptoEngine {
             let (header, payload_and_tag) = pkt.split_at_mut(payload_offset);
             let pt_len =
                 app_keys.remote.packet.decrypt_in_place(pn, header, payload_and_tag).ok()?.len();
+            if self.is_server && self.handshake_confirmed && self.handshake_keys.is_some() {
+                self.discard_handshake_space();
+            }
             return Some((pn, payload_offset..payload_offset + pt_len));
         }
         // Key phase bit differs: first try previous remote key for reordered packets.

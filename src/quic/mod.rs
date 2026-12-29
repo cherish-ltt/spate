@@ -10,5 +10,6 @@ pub(crate) mod varint;
 
 pub use tls::{
     DEFAULT_ALPN_H3, DEFAULT_ALPN_SPATE, build_client_config_with_roots,
-    build_server_config_from_der, default_client_tls_config, default_server_tls_config,
+    build_server_config_from_der, default_client_tls_config, default_dev_cert_der,
+    default_server_tls_config,
 };

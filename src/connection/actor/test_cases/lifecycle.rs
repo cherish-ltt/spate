@@ -272,7 +272,7 @@ async fn peer_close_preserves_rtt_from_the_last_ack_batch() {
         src_addr: actor.peer_addr,
         socket_idx: actor.cur_socket_idx,
         connected: false,
-        datagram: encode_pkt(&reply),
+        datagram: bytes::BytesMut::from(encode_pkt(&reply).as_ref()),
     }];
     let mut ack_timer_armed = false;
     assert!(actor.handle_pkt_batch(batch, &mut ack_timer_armed).await);
@@ -404,7 +404,7 @@ async fn actor_run_loop_pto_ack_timer_and_pending_drain() {
                 src_addr: peer_addr,
                 socket_idx: 0,
                 connected: false,
-                datagram: encode_pkt_for(&ack, false),
+                datagram: bytes::BytesMut::from(encode_pkt_for(&ack, false).as_ref()),
             }])
             .await
             .unwrap();
@@ -428,7 +428,7 @@ async fn actor_run_loop_pto_ack_timer_and_pending_drain() {
             src_addr: peer_addr,
             socket_idx: 0,
             connected: false,
-            datagram: encode_pkt_for(&stream_pkt, false),
+            datagram: bytes::BytesMut::from(encode_pkt_for(&stream_pkt, false).as_ref()),
         }])
         .await
         .unwrap();

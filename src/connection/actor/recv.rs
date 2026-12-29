@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use socket2::SockAddr;
 
 use super::{CloseInfo, ConnectionActor};
@@ -233,20 +233,12 @@ impl ConnectionActor {
         peer_close: &mut Option<CloseInfo>,
         now: Instant,
     ) -> (bool, bool, usize, Option<(u64, String)>) {
-        let InboundDatagram { src_addr, socket_idx, connected, datagram } = inbound;
-        let dg_len = datagram.len();
+        let InboundDatagram { src_addr, socket_idx, connected, datagram: mut work } = inbound;
+        let dg_len = work.len();
         if dg_len == 0 {
             return (false, false, 0, None);
         }
         self.quic.record_udp_bytes_received(dg_len);
-
-        // Copy into a reusable BytesMut slab for in-place decryption; split & freeze so
-        // STREAM payloads slice zero-copy out of the decrypted buffer without per-packet malloc.
-        if self.decrypt_slab.capacity() < dg_len {
-            self.decrypt_slab = BytesMut::with_capacity((64 * 1024).max(dg_len));
-        }
-        self.decrypt_slab.extend_from_slice(&datagram);
-        let mut work = self.decrypt_slab.split();
 
         let mut offset = 0usize;
         let mut saw_dup = false;
@@ -304,9 +296,15 @@ impl ConnectionActor {
                     };
                     any_valid = true;
                     self.last_activity = now;
-                    let frozen = work.split_to(pkt_end).freeze();
-                    let pt_abs = (offset + pt_range.start)..(offset + pt_range.end);
-                    let pt_slice = &frozen[pt_abs.clone()];
+                    // Short Header packets extend to the end of the UDP datagram (RFC 9000 §12.2);
+                    // freeze `work` directly on the common offset==0 path to skip atomic refcount split.
+                    let (frozen, pt_abs) = if offset == 0 && pkt_end == work.len() {
+                        (work.freeze(), pt_range)
+                    } else {
+                        let tail = work.split_off(offset).freeze();
+                        (tail, pt_range)
+                    };
+                    let pt_slice = &frozen[pt_abs];
                     let mut cursor = pt_slice;
                     let mut is_ack_eliciting = false;
                     let mut data_dropped = false;

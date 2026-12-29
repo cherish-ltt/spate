@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use rustc_hash::FxHashMap;
 use rustls::{ClientConfig, ServerConfig};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -34,11 +34,14 @@ pub(crate) const OWN_SOCKET_IDX: u8 = u8::MAX;
 const RECV_BATCH_SLICE_CAP: usize = 64;
 
 /// One inbound datagram paired with the listen-socket slot index that received it.
+///
+/// Carries a uniquely owned [`BytesMut`] sliced directly from `RxSlab` so 1-RTT Short Header
+/// packets are decrypted strictly in-place with zero intermediate copy.
 pub(crate) struct InboundDatagram {
     pub(crate) src_addr: SocketAddr,
     pub(crate) socket_idx: u8,
     pub(crate) connected: bool,
-    pub(crate) datagram: Bytes,
+    pub(crate) datagram: BytesMut,
 }
 
 pub(crate) type PktBatch = Vec<InboundDatagram>;
@@ -247,6 +250,49 @@ impl Default for EndpointConfig {
 }
 
 impl EndpointConfig {
+    /// Sets the ALPN protocol list advertised when using the built-in development TLS configs.
+    pub fn with_alpn(mut self, alpn: impl IntoIterator<Item = impl Into<Vec<u8>>>) -> Self {
+        self.alpn_protocols = alpn.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Configures a custom TLS 1.3 [`ServerConfig`] for inbound QUIC v1 connections.
+    pub fn with_server_tls(mut self, tls: Arc<ServerConfig>) -> Self {
+        self.server_tls = Some(tls);
+        self
+    }
+
+    /// Configures a custom TLS 1.3 [`ClientConfig`] for outbound QUIC v1 connections.
+    pub fn with_client_tls(mut self, tls: Arc<ClientConfig>) -> Self {
+        self.client_tls = Some(tls);
+        self
+    }
+
+    /// Sets the default TLS SNI server name used by [`Endpoint::connect`] and
+    /// [`Endpoint::connect_addr`].
+    pub fn with_server_name(mut self, server_name: impl Into<String>) -> Self {
+        self.server_name = server_name.into();
+        self
+    }
+
+    /// Sets the global bounded send + receive buffer pool size in bytes.
+    pub fn with_global_buffer_bytes(mut self, bytes: usize) -> Self {
+        self.global_buffer_bytes = bytes;
+        self
+    }
+
+    /// Sets the connection idle timeout (`None` disables local idle expiry).
+    pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// Sets the optional keep-alive interval for idle connections.
+    pub fn with_keep_alive_interval(mut self, interval: Option<Duration>) -> Self {
+        self.keep_alive_interval = interval;
+        self
+    }
+
     /// Validates configuration invariants before binding a socket.
     pub fn validate(&self) -> io::Result<()> {
         let max_payload = MAX_DATAGRAM_SIZE - PACKET_OVERHEAD_BYTES;
@@ -375,6 +421,34 @@ impl Endpoint {
         Self::bind_with_config(addrs, EndpointConfig::default()).await
     }
 
+    /// Creates a zero-config client [`Endpoint`] bound to an ephemeral IPv4 port (`0.0.0.0:0`).
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # async fn example() -> std::io::Result<()> {
+    /// use spate_udp::Endpoint;
+    ///
+    /// let server = Endpoint::server("127.0.0.1:0").await?;
+    /// let client = Endpoint::client().await?;
+    /// let _conn = client.connect_addr(server.local_addr()?).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn client() -> io::Result<Self> {
+        Self::bind("0.0.0.0:0").await
+    }
+
+    /// Creates a client [`Endpoint`] bound to an ephemeral IPv4 port (`0.0.0.0:0`) with a custom
+    /// [`EndpointConfig`].
+    pub async fn client_with_config(config: EndpointConfig) -> io::Result<Self> {
+        Self::bind_with_config("0.0.0.0:0", config).await
+    }
+
+    /// Binds a server [`Endpoint`] to `addrs` with the default [`EndpointConfig`].
+    pub async fn server(addrs: impl IntoBindAddrs) -> io::Result<Self> {
+        Self::bind(addrs).await
+    }
+
     /// Binds a new endpoint to one or more listen addresses with a custom
     /// [`EndpointConfig`].
     pub async fn bind_with_config(
@@ -418,6 +492,14 @@ impl Endpoint {
     /// Creates an outbound QUIC v1 [`Connection`] associated with `cid` targeting `addr` and
     /// awaits completion of the TLS 1.3 handshake.
     pub async fn connect(&self, addr: SocketAddr, cid: u64) -> io::Result<Connection> {
+        let server_name = self.default_server_name.clone();
+        self.connect_inner(addr, cid, server_name).await
+    }
+
+    /// Creates an outbound QUIC v1 [`Connection`] targeting `addr` with an automatically assigned
+    /// local CID and the endpoint's default TLS SNI `server_name`.
+    pub async fn connect_addr(&self, addr: SocketAddr) -> io::Result<Connection> {
+        let cid = self.next_auto_cid.fetch_add(1, Ordering::Relaxed);
         let server_name = self.default_server_name.clone();
         self.connect_inner(addr, cid, server_name).await
     }
@@ -700,7 +782,7 @@ impl DemuxRouter {
         &self,
         socket_idx: usize,
         src_addr: SocketAddr,
-        datagram: Bytes,
+        datagram: BytesMut,
     ) -> InboundDatagram {
         InboundDatagram {
             src_addr,
@@ -797,7 +879,7 @@ impl DemuxRouter {
         }
     }
 
-    fn dispatch(&mut self, socket_idx: usize, src_addr: SocketAddr, datagram: Bytes) -> bool {
+    fn dispatch(&mut self, socket_idx: usize, src_addr: SocketAddr, datagram: BytesMut) -> bool {
         let Some((dcid, is_initial)) = qpkt::peek_demux_header(&datagram) else {
             return false;
         };
@@ -1016,9 +1098,9 @@ pub(crate) fn drain_slab_burst(
     rx: &mut RxSlab,
     connected_peer: Option<SocketAddr>,
     src_addr: SocketAddr,
-    mut on_datagram: impl FnMut(SocketAddr, Bytes),
+    mut on_datagram: impl FnMut(SocketAddr, BytesMut),
 ) {
-    on_datagram(src_addr, rx.slab.split().freeze());
+    on_datagram(src_addr, rx.slab.split());
     let mut rem = 127usize;
     while rem > 0 {
         match try_recv_batch(socket, rx, connected_peer, rem, &mut on_datagram) {
@@ -1305,7 +1387,7 @@ mod tests {
         assert!(Endpoint::bind_with_config("127.0.0.1:0", bad_cwnd).await.is_err());
     }
 
-    fn fake_initial_datagram(dcid: u64, scid: u64, len: usize) -> bytes::Bytes {
+    fn fake_initial_datagram(dcid: u64, scid: u64, len: usize) -> BytesMut {
         let mut buf = Vec::with_capacity(len.max(1200));
         // Long Header Initial (type=0x00), fixed bit=1, pn_len=2 => 0xc1
         buf.push(0xc1);
@@ -1318,7 +1400,7 @@ mod tests {
         let payload_len = len.saturating_sub(buf.len() + 2).max(20);
         crate::quic::varint::encode_vec(payload_len as u64, &mut buf);
         buf.resize(buf.len() + payload_len, 0);
-        bytes::Bytes::from(buf)
+        BytesMut::from(buf.as_slice())
     }
 
     #[tokio::test]
@@ -1337,7 +1419,7 @@ mod tests {
         .unwrap();
         let src: SocketAddr = "127.0.0.1:40000".parse().unwrap();
 
-        assert!(!router.dispatch(0, src, bytes::Bytes::from_static(b"bad")));
+        assert!(!router.dispatch(0, src, BytesMut::from(&b"bad"[..])));
         // Short Initial (< 1200B) is rejected per RFC 9000 §14.1.
         assert!(!router.dispatch(0, src, fake_initial_datagram(42, 100, 200)));
 
@@ -1786,6 +1868,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ergonomic_client_server_and_config_builders() {
+        let cfg = EndpointConfig::default()
+            .with_alpn([b"custom-proto".as_slice()])
+            .with_server_name("localhost")
+            .with_global_buffer_bytes(128 * 1024 * 1024)
+            .with_idle_timeout(Some(Duration::from_secs(15)))
+            .with_keep_alive_interval(Some(Duration::from_secs(5)));
+        assert_eq!(cfg.alpn_protocols, vec![b"custom-proto".to_vec()]);
+        assert_eq!(cfg.server_name, "localhost");
+        assert_eq!(cfg.global_buffer_bytes, 128 * 1024 * 1024);
+        assert_eq!(cfg.idle_timeout, Some(Duration::from_secs(15)));
+        assert_eq!(cfg.keep_alive_interval, Some(Duration::from_secs(5)));
+        cfg.validate().unwrap();
+
+        let server = Endpoint::server("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = Endpoint::client().await.unwrap();
+        let (c_res, s_res) = tokio::join!(client.connect_addr(addr), server.accept());
+        let c_conn = c_res.unwrap();
+        let s_conn = s_res.unwrap();
+        assert_eq!(c_conn.alpn_protocol().as_deref(), Some(b"spate".as_slice()));
+        let _ = c_conn.close(0, b"ok".as_slice()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), s_conn.closed()).await;
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test]
     async fn dispatch_accept_backlog_rejects_new_connection_without_route() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let (accept_tx, mut accept_rx) = mpsc::channel(1);
@@ -1811,7 +1921,7 @@ mod tests {
         let mut short_pkt = vec![0x41u8];
         short_pkt.extend_from_slice(&43u64.to_be_bytes());
         short_pkt.resize(32, 0);
-        assert!(!router.dispatch(0, src, bytes::Bytes::from(short_pkt)));
+        assert!(!router.dispatch(0, src, BytesMut::from(short_pkt.as_slice())));
         assert_eq!(metrics.snapshot().connections_rejected, 0);
         for attempts in 1..=2 {
             assert!(!router.dispatch(0, src, datagram(43)));

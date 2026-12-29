@@ -283,6 +283,20 @@ impl ConnectionActor {
             self.socket.send_to(&wire, self.peer_addr).await?;
         }
         self.record_wire_sent(wire.len(), now, true);
+        // Send 2 non-blocking redundant copies so single-packet WAN loss (e.g. 5–20%) does not
+        // strand the peer waiting for idle/close timeout after an immediate actor shutdown.
+        for _ in 0..2 {
+            let res = if self.is_connected {
+                self.socket.try_send(&wire)
+            } else {
+                self.socket.try_send_to(&wire, self.peer_addr)
+            };
+            if res.is_ok() {
+                self.record_wire_sent(wire.len(), now, true);
+            } else {
+                break;
+            }
+        }
         Ok(())
     }
 

@@ -121,24 +121,39 @@ impl ConnectionActor {
             self.drain_ready_streams_batched(now, budget - 1).await;
             return;
         }
-        self.drain_ready_streams_batched(now, budget).await;
+        let mut rem = budget;
+        while rem > 0 {
+            let sent = self.drain_ready_streams_batched(now, rem).await;
+            if sent == 0 || self.ready_send_streams.is_empty() || !self.can_send_more() {
+                break;
+            }
+            rem = rem.saturating_sub(sent);
+            if !self.can_pace_send(now) {
+                break;
+            }
+        }
     }
 
-    async fn drain_ready_streams_batched(&mut self, now: Instant, budget: usize) {
+    async fn drain_ready_streams_batched(&mut self, now: Instant, budget: usize) -> usize {
         if !self.quic.has_app_keys() {
-            return;
+            return 0;
         }
         let mut queued = std::mem::take(&mut self.tx_batch);
         queued.clear();
         let mut tx_slab = std::mem::take(&mut self.tx_slab);
         tx_slab.clear();
+        let batch_cap = budget.min(UDP_TX_BATCH_MAX);
+        if !self.ready_send_streams.is_empty() && tx_slab.capacity() < self.pmtu.chunk_size + 48 {
+            tx_slab.reserve((batch_cap.min(16)) * (self.pmtu.chunk_size + 48));
+        }
 
         let mut inflight_add = 0usize;
         let pacing = self.pacing_params();
         let cwnd = pacing.cwnd_bytes;
         let max_frames_bytes = max_1rtt_frames_budget(self.pmtu.chunk_size);
+        let mut produced = 0usize;
 
-        for _ in 0..budget.min(UDP_TX_BATCH_MAX) {
+        for _ in 0..batch_cap {
             let cur_inflight = self.reliability.inflight_bytes() + inflight_add;
             if cur_inflight > 0 && cur_inflight >= cwnd {
                 break;
@@ -161,6 +176,7 @@ impl ConnectionActor {
                 self.flush_tx_batch(&mut queued, now).await;
                 self.send_coalesced_streams((stream_id, frame, is_fin), max_frames_bytes, now)
                     .await;
+                produced += 1;
                 tx_slab = std::mem::take(&mut self.tx_slab);
                 tx_slab.clear();
                 inflight_add = 0;
@@ -188,6 +204,7 @@ impl ConnectionActor {
             );
             let end = start + wire_len;
             inflight_add += wire_len;
+            produced += 1;
             self.pacer.on_sent(now, wire_len, pacing);
             queued.push(PendingTx {
                 pn,
@@ -202,10 +219,11 @@ impl ConnectionActor {
         self.tx_slab = tx_slab;
         if queued.is_empty() {
             self.tx_batch = queued;
-            return;
+            return produced;
         }
         self.flush_tx_batch(&mut queued, now).await;
         self.tx_batch = queued;
+        produced
     }
 
     async fn flush_tx_batch(&mut self, queued: &mut Vec<PendingTx>, now: Instant) {

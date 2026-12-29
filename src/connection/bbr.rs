@@ -599,10 +599,15 @@ impl BbrState {
                     && (sample.reordering_time.is_zero() || self.round_count >= 4);
                 // Early startup queue exit under clean/ordered links after the initial cold
                 // rounds: exit before 2.89x pacing overflows ~1x BDP queues (e.g. lim850) while
-                // leaving cold-start small windows and 20% random-loss / reorder links untouched.
+                // leaving cold-start small windows and random-loss / reorder links untouched.
+                // Require `!self.loss_in_round` and `< 1%` loss EWMA so 5% random-loss high-BDP
+                // links (where `loss_rate_ewma` can transiently decay during a clean ACK burst)
+                // do not prematurely exit Startup on minor pacing-burst jitter, while 0%-loss
+                // ~1x BDP queues (lim850) still trigger immediately on `latest_rtt` rise.
                 let startup_early_queue = self.round_count >= 3
                     && sample.reordering_time.is_zero()
-                    && self.loss_rate_ewma < 0.05
+                    && !self.loss_in_round
+                    && self.loss_rate_ewma < 0.01
                     && self.min_rtt.is_some_and(|m| {
                         let srtt_rise =
                             sample.srtt.is_some_and(|s| s > m + m / 5 + Duration::from_millis(8));
@@ -659,12 +664,13 @@ impl BbrState {
                     self.enter_probe_bw(ProbeBwPhase::Down, now);
                     return;
                 }
-                // Under sustained non-congestive random loss (>5% loss EWMA + flat RTT), relax a
-                // stale deep-queue `inflight_hi` so random loss does not stay pinned below 2x BDP.
-                // Under clean links (0% loss, e.g. ~1x BDP queues like lim850), retain `inflight_hi`
-                // through Cruise and let ProbeUp test headroom cleanly.
+                // Under sustained non-congestive random loss (>2% loss EWMA + flat RTT), relax a
+                // stale deep-queue `inflight_hi` so 5% random loss does not stay pinned below
+                // 2x BDP when `loss_rate_ewma` fluctuates across 5%. Under clean links (0% loss,
+                // e.g. ~1x BDP queues like lim850), retain `inflight_hi` through Cruise and let
+                // ProbeUp test headroom cleanly.
                 if !self.shallow_bounded
-                    && self.loss_rate_ewma > 0.05
+                    && self.loss_rate_ewma > 0.02
                     && round_start
                     && self.is_non_congested_with_reo(sample.srtt, sample.reordering_time)
                     && !queue_building
@@ -1595,6 +1601,101 @@ mod tests {
         assert!(
             bbr.inflight_hi().is_some(),
             "clean 0%-loss Cruise must retain inflight_hi until ProbeUp"
+        );
+    }
+
+    #[test]
+    fn bbr_startup_early_queue_skips_random_loss_but_exits_on_clean_queue() {
+        let mut bbr_loss = BbrState::new(1024 * 1024);
+        let mut bbr_clean = BbrState::new(1024 * 1024);
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(100);
+        let min_cwnd = 16 * 1024;
+        let max_cwnd = 32 * 1024 * 1024;
+        let mut cwnd_loss = 2 * 1024 * 1024;
+        let mut cwnd_clean = 2 * 1024 * 1024;
+        let mut delivered = 0u64;
+
+        // Seed 3 Startup rounds with flat 100ms RTT.
+        for r in 0..3u32 {
+            let now = t0 + rtt * (r + 1);
+            let prior = delivered;
+            delivered += 2 * 1024 * 1024;
+            let sample = RateSample {
+                delivered_bytes: 2 * 1024 * 1024,
+                interval: rtt,
+                prior_delivered: prior,
+                acked_pkts: 80,
+                acked_bytes: 2 * 1024 * 1024,
+                is_app_limited: false,
+                latest_rtt: Some(rtt),
+                srtt: Some(rtt),
+                reordering_time: Duration::ZERO,
+                inflight_before: 2 * 1024 * 1024,
+                inflight_after: 1024 * 1024,
+            };
+            cwnd_loss = bbr_loss.on_ack(
+                &sample,
+                AckContext {
+                    total_delivered: delivered,
+                    min_cwnd,
+                    max_cwnd,
+                    current_cwnd: cwnd_loss,
+                },
+                now,
+            );
+            cwnd_clean = bbr_clean.on_ack(
+                &sample,
+                AckContext {
+                    total_delivered: delivered,
+                    min_cwnd,
+                    max_cwnd,
+                    current_cwnd: cwnd_clean,
+                },
+                now,
+            );
+        }
+
+        // Inject a 5% random-loss event on `bbr_loss` (raises `loss_in_round` & `loss_rate_ewma`).
+        bbr_loss.record_loss(2);
+
+        // Mild +36ms transient RTT rise (above startup_early_queue threshold, below full queue_building):
+        // clean 0%-loss link exits Startup into Drain to protect ~1x BDP shallow queues (lim850),
+        // while 5% random-loss link stays in Startup to reach full 500M BDP.
+        let prior = delivered;
+        delivered += 4 * 1024 * 1024;
+        let sample = RateSample {
+            delivered_bytes: 4 * 1024 * 1024,
+            interval: rtt,
+            prior_delivered: prior,
+            acked_pkts: 40,
+            acked_bytes: 4 * 1024 * 1024,
+            is_app_limited: false,
+            latest_rtt: Some(Duration::from_millis(136)),
+            srtt: Some(Duration::from_millis(129)),
+            reordering_time: Duration::ZERO,
+            inflight_before: cwnd_loss,
+            inflight_after: cwnd_loss / 2,
+        };
+        let _ = bbr_loss.on_ack(
+            &sample,
+            AckContext { total_delivered: delivered, min_cwnd, max_cwnd, current_cwnd: cwnd_loss },
+            t0 + rtt * 4,
+        );
+        let _ = bbr_clean.on_ack(
+            &sample,
+            AckContext { total_delivered: delivered, min_cwnd, max_cwnd, current_cwnd: cwnd_clean },
+            t0 + rtt * 4,
+        );
+        assert_eq!(
+            bbr_loss.mode(),
+            BbrMode::Startup,
+            "random-loss high-BDP link must not prematurely exit Startup on mild jitter"
+        );
+        assert_eq!(
+            bbr_clean.mode(),
+            BbrMode::Drain,
+            "clean 0%-loss link must still exit Startup early on ~1x BDP queue rise"
         );
     }
 }

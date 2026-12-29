@@ -14,8 +14,8 @@ mod rtt_proxy;
 
 use rtt_proxy::{STANDARD_INTERNET_UDP_PAYLOAD, spawn_rtt_proxy, spawn_rtt_proxy_with_mtu};
 
-const TRANSFER_BYTES: usize = 50 * 1024 * 1024; // 50 MB
-const LOSS_TRANSFER_BYTES: usize = 10 * 1024 * 1024; // 10 MB
+const TRANSFER_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const LOSS_TRANSFER_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 const RTT_CASES_MS: [u64; 5] = [10, 50, 100, 200, 300];
 const RTT_ECHO_BYTES: usize = 3 * 1024;
 const RTT_BULK_BYTES: usize = 128 * 1024;
@@ -74,7 +74,7 @@ async fn transfer_stream(payload: Arc<Vec<u8>>, loss_rate: f64, seed: u64) -> us
     });
 
     let client_conn = client.connect(server_addr, 0x50_0000).await.unwrap();
-    let mut client_stream = client_conn.open_stream(1).await.unwrap();
+    let mut client_stream = client_conn.open_stream(0).await.unwrap();
     client_stream.write_all(&payload).await.unwrap();
     client_stream.finish().await.unwrap();
     client_conn.flush().await.unwrap();
@@ -84,7 +84,7 @@ async fn transfer_stream(payload: Arc<Vec<u8>>, loss_rate: f64, seed: u64) -> us
     received
 }
 
-fn bench_single_stream_50mb(c: &mut Criterion) {
+fn bench_single_stream_16mb(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
 
     let payload = Arc::new(vec![0xABu8; TRANSFER_BYTES]);
@@ -92,7 +92,7 @@ fn bench_single_stream_50mb(c: &mut Criterion) {
     let mut group = c.benchmark_group("spate_throughput");
     group.sample_size(10);
     group.throughput(Throughput::Bytes(TRANSFER_BYTES as u64));
-    group.bench_function("single_stream_50mb_loopback", |b| {
+    group.bench_function("single_stream_16mb_loopback", |b| {
         b.iter(|| {
             let data = payload.clone();
             rt.block_on(transfer_stream(data, 0.0, 1))
@@ -107,13 +107,12 @@ fn bench_loss_scenarios(c: &mut Criterion) {
     let iter_counter = AtomicU64::new(1);
 
     let scenarios = [
+        ("0pct", 0.0, LOSS_TRANSFER_BYTES),
         ("0.1pct", 0.001, LOSS_TRANSFER_BYTES),
         ("1pct", 0.01, LOSS_TRANSFER_BYTES),
         ("5pct", 0.05, LOSS_TRANSFER_BYTES),
         ("10pct", 0.10, LOSS_TRANSFER_BYTES),
-        ("30pct", 0.30, LOSS_TRANSFER_BYTES),
-        ("50pct", 0.50, LOSS_TRANSFER_BYTES),
-        ("70pct", 0.70, LOSS_TRANSFER_BYTES),
+        ("20pct", 0.20, LOSS_TRANSFER_BYTES),
     ];
 
     let mut group = c.benchmark_group("spate_loss_throughput");
@@ -162,7 +161,7 @@ async fn rtt_echo_once(rtt: Duration) -> usize {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
     let conn = client.connect(proxy.addr, 0x5254_5403).await.unwrap();
-    let mut stream = conn.open_stream(1).await.unwrap();
+    let mut stream = conn.open_stream(0).await.unwrap();
     for chunk in payload.chunks(1024) {
         stream.write_all(chunk).await.unwrap();
     }
@@ -197,7 +196,7 @@ async fn rtt_bulk_once(rtt: Duration) -> usize {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
     let conn = client.connect(proxy.addr, 0x5254_5404).await.unwrap();
-    let mut stream = conn.open_stream(1).await.unwrap();
+    let mut stream = conn.open_stream(0).await.unwrap();
     stream.write_all(&payload).await.unwrap();
     stream.finish().await.unwrap();
     conn.flush().await.unwrap();
@@ -235,7 +234,7 @@ async fn rtt_internet_mtu_bulk_once(rtt: Duration, total_bytes: usize) -> usize 
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
     let conn = client.connect(proxy.addr, 0x5254_5405).await.unwrap();
-    let mut stream = conn.open_stream(1).await.unwrap();
+    let mut stream = conn.open_stream(0).await.unwrap();
     stream.write_all(&payload).await.unwrap();
     stream.finish().await.unwrap();
     conn.flush().await.unwrap();
@@ -315,5 +314,5 @@ fn bench_rtt_scenarios(c: &mut Criterion) {
     large_bulk.finish();
 }
 
-criterion_group!(benches, bench_single_stream_50mb, bench_loss_scenarios, bench_rtt_scenarios);
+criterion_group!(benches, bench_single_stream_16mb, bench_loss_scenarios, bench_rtt_scenarios);
 criterion_main!(benches);

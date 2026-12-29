@@ -9,17 +9,14 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
 use common::rtt_proxy::spawn_rtt_proxy;
-use spate_udp::{Endpoint, EndpointConfig, Frame, Packet, PacketHeader};
+use spate_udp::{Endpoint, EndpointConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
-use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -37,125 +34,73 @@ async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
     assert!(res.is_ok(), "timed out waiting for {what}");
 }
 
-fn encode_packet(packet: &Packet) -> Vec<u8> {
-    let mut buf = BytesMut::new();
-    packet.encode(&mut buf).expect("encode packet");
-    buf.to_vec()
+/// Real QUIC v1 server endpoint with a fast background drain loop paired with a per-CID client
+/// `outbound_filter` gate so tests can pause/resume 1-RTT delivery (and thus ACKs) per connection
+/// without disrupting TLS 1.3 handshakes.
+struct GatedAckServer {
+    addr: SocketAddr,
+    paused_cids: Arc<Mutex<HashSet<u64>>>,
+    server: Arc<Endpoint>,
+    drain_task: JoinHandle<()>,
 }
 
-struct PeerBook {
-    client_addr: Option<SocketAddr>,
-    next_pn: HashMap<u64, u64>,
-    auto_ack: HashMap<u64, bool>,
-}
-
-struct ControllableAckPeer {
-    sock: Arc<UdpSocket>,
-    book: Arc<Mutex<PeerBook>>,
-    notify: Arc<Notify>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for ControllableAckPeer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl ControllableAckPeer {
-    fn spawn(sock: UdpSocket) -> Self {
-        let sock = Arc::new(sock);
-        let book = Arc::new(Mutex::new(PeerBook {
-            client_addr: None,
-            next_pn: HashMap::new(),
-            auto_ack: HashMap::new(),
-        }));
-        let notify = Arc::new(Notify::new());
-        let task = tokio::spawn({
-            let sock = sock.clone();
-            let book = book.clone();
-            let notify = notify.clone();
+impl GatedAckServer {
+    async fn spawn() -> Self {
+        let paused_cids = Arc::new(Mutex::new(HashSet::new()));
+        let cfg = EndpointConfig {
+            global_buffer_bytes: 128 * 1024 * 1024,
+            max_conn_recv_bytes: Some(64 * 1024 * 1024),
+            ..quiet_config()
+        };
+        let server =
+            Arc::new(Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind gated srv"));
+        let addr = server.local_addr().expect("gated srv addr");
+        let drain_task = tokio::spawn({
+            let srv = server.clone();
             async move {
-                let mut buf = vec![0u8; 65536];
-                loop {
-                    let Ok((n, src)) = sock.recv_from(&mut buf).await else { break };
-                    let Ok(pkt) = Packet::decode(&buf[..n]) else { continue };
-                    let cid = pkt.header.cid;
-                    let ack_pkt = {
-                        let mut b = book.lock().expect("peer lock");
-                        b.client_addr = Some(src);
-                        let should_ack = *b.auto_ack.get(&cid).unwrap_or(&false);
-                        if should_ack && pkt.frames.iter().any(Frame::is_ack_eliciting) {
-                            let pn = {
-                                let next = b.next_pn.entry(cid).or_insert(1);
-                                let cur = *next;
-                                *next += 1;
-                                cur
-                            };
-                            Some(Packet {
-                                header: PacketHeader { cid, pn },
-                                frames: vec![Frame::Ack {
-                                    largest_acked: pkt.header.pn,
-                                    acked_pns: vec![pkt.header.pn],
-                                }],
-                            })
-                        } else {
-                            None
+                while let Some(conn) = srv.accept().await {
+                    tokio::spawn(async move {
+                        while let Some(mut stream) = conn.accept_stream().await {
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 256 * 1024];
+                                while let Ok(n) = stream.read(&mut buf).await {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                }
+                            });
                         }
-                    };
-                    if let Some(ack) = ack_pkt {
-                        let _ = sock.send_to(&encode_packet(&ack), src).await;
-                    }
-                    notify.notify_waiters();
+                    });
                 }
             }
         });
-        Self { sock, book, notify, task }
+        Self { addr, paused_cids, server, drain_task }
     }
 
-    async fn wait_discovered(&self) {
-        timeout(Duration::from_secs(5), async {
-            loop {
-                let n = self.notify.notified();
-                tokio::pin!(n);
-                n.as_mut().enable();
-                if self.book.lock().expect("peer lock").client_addr.is_some() {
-                    return;
-                }
-                n.await;
-            }
-        })
-        .await
-        .expect("discover client addr");
+    fn client_filter(&self) -> spate_udp::OutboundFilter {
+        let paused = self.paused_cids.clone();
+        Arc::new(move |pkt, _| !paused.lock().unwrap().contains(&pkt.header.cid))
     }
 
     fn set_auto_ack(&self, cid: u64, enabled: bool) {
-        self.book.lock().expect("peer lock").auto_ack.insert(cid, enabled);
+        let mut set = self.paused_cids.lock().unwrap();
+        if enabled {
+            set.remove(&cid);
+        } else {
+            set.insert(cid);
+        }
     }
 
-    async fn grant_large_credits(&self, cid: u64, stream_id: u64, max_offset: u64) {
-        let addr = self.book.lock().expect("peer lock").client_addr.expect("client addr");
-        for frame in [Frame::MaxStreamData { stream_id, max_offset }, Frame::MaxData { max_offset }]
-        {
-            let pn = {
-                let mut b = self.book.lock().expect("peer lock");
-                let next = b.next_pn.entry(cid).or_insert(1);
-                let cur = *next;
-                *next += 1;
-                cur
-            };
-            let pkt = Packet { header: PacketHeader { cid, pn }, frames: vec![frame] };
-            self.sock.send_to(&encode_packet(&pkt), addr).await.expect("send credits");
-        }
+    async fn close(self) {
+        self.drain_task.abort();
+        self.server.close().await;
     }
 }
 
 /// 验证单连接 60% 封顶 + 快扩突破 2 MiB + 第二连接加入后两连接满额均分 100% 发送池。
 #[tokio::test]
 async fn elastic_single_conn_ratio_cap_and_multi_conn_full_pool() {
-    let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");
-    let raw_addr = raw.local_addr().expect("raw addr");
-    let peer = ControllableAckPeer::spawn(raw);
+    let srv = GatedAckServer::spawn().await;
 
     // 全局 16 MiB -> 发送池 8 MiB；单连封顶 60% = 4,800 KiB (~4.69 MiB, 精确 8*1024*1024*60/100 = 5_033_164 B)
     let send_pool = 8 * 1024 * 1024;
@@ -168,18 +113,15 @@ async fn elastic_single_conn_ratio_cap_and_multi_conn_full_pool() {
         max_send_buffer_bytes: None,
         max_conn_recv_bytes: None,
         max_inflight_bytes: None,
+        outbound_filter: Some(srv.client_filter()),
         ..quiet_config()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");
 
     let cid1 = 0xE101_u64;
     let cid2 = 0xE102_u64;
-    peer.set_auto_ack(cid1, true);
-    let conn1 = client.connect(raw_addr, cid1).await.expect("connect 1");
-    let mut s1 = conn1.open_stream(1).await.expect("open s1");
-    s1.write_all(b"hi").await.expect("kickoff 1");
-    peer.wait_discovered().await;
-    peer.grant_large_credits(cid1, 1, 128 * 1024 * 1024).await;
+    let conn1 = client.connect(srv.addr, cid1).await.expect("connect 1");
+    let mut s1 = conn1.open_stream(0).await.expect("open s1");
 
     // 阶段 1：高速发送 8 MiB 让 conn1 的 send_auto_tune 快扩至单连接 60% 上限（> 2 MiB）
     let warmup = vec![0xAAu8; 8 * 1024 * 1024];
@@ -187,7 +129,7 @@ async fn elastic_single_conn_ratio_cap_and_multi_conn_full_pool() {
     conn1.flush().await.expect("warmup flush");
 
     // 暂停 ACK，再持续写入 8 MiB，观察 conn1 精确停在 single_cap (~4.8 MiB) 而不是 2 MiB 或 8 MiB
-    peer.set_auto_ack(cid1, false);
+    srv.set_auto_ack(cid1, false);
     let fill1 = vec![0xBBu8; 8 * 1024 * 1024];
     let c1_obs = conn1.clone();
     let writer1 = tokio::spawn(async move {
@@ -221,16 +163,13 @@ async fn elastic_single_conn_ratio_cap_and_multi_conn_full_pool() {
     );
 
     // 阶段 2：加入 conn2 并预热扩窗，两连接应均分 100% 池（各 4 MiB），conn1 已接受数据不丢失
-    peer.set_auto_ack(cid2, true);
-    let conn2 = client.connect(raw_addr, cid2).await.expect("connect 2");
-    let mut s2 = conn2.open_stream(1).await.expect("open s2");
-    s2.write_all(b"hi").await.expect("kickoff 2");
-    peer.grant_large_credits(cid2, 1, 128 * 1024 * 1024).await;
+    let conn2 = client.connect(srv.addr, cid2).await.expect("connect 2");
+    let mut s2 = conn2.open_stream(0).await.expect("open s2");
     let warmup2 = vec![0xCCu8; 6 * 1024 * 1024];
     s2.write_all(&warmup2).await.expect("warmup2 write");
     conn2.flush().await.expect("warmup2 flush");
 
-    peer.set_auto_ack(cid2, false);
+    srv.set_auto_ack(cid2, false);
     let fill2 = vec![0xDDu8; 6 * 1024 * 1024];
     let c2_obs = conn2.clone();
     let writer2 = tokio::spawn(async move {
@@ -249,6 +188,7 @@ async fn elastic_single_conn_ratio_cap_and_multi_conn_full_pool() {
     writer1.abort();
     writer2.abort();
     client.close().await;
+    srv.close().await;
 }
 
 /// 验证单客户端高延迟（50ms RTT）单流大文件双向自动扩容突破 2 MiB 且 SHA-256 完整。
@@ -274,7 +214,7 @@ async fn elastic_single_client_single_stream_breaks_2mib_over_50ms_rtt() {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0xE103).await.expect("connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
     let start = Instant::now();
     stream.write_all(&payload).await.expect("write payload");
     stream.finish().await.expect("finish");
@@ -308,7 +248,7 @@ async fn elastic_slow_reader_and_slow_sender_stay_bounded_at_2mib() {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0xE104).await.expect("connect");
-    let mut c_stream = conn.open_stream(1).await.expect("open stream");
+    let mut c_stream = conn.open_stream(0).await.expect("open stream");
 
     // 写 8 MiB，但服务端故意慢读（每 120ms 只读 64 KiB，共 10 次 = 640 KiB，跨 1.2s）
     let payload = common::make_payload(0xE104, 8 * 1024 * 1024);
@@ -363,9 +303,7 @@ async fn elastic_slow_reader_and_slow_sender_stay_bounded_at_2mib() {
 /// 验证「扩窗后转低速 -> 连续 2s 低利用温和折半回落至 2 MiB」完整端到端生命周期！
 #[tokio::test]
 async fn elastic_auto_tune_decays_back_to_2mib_after_burst_becomes_slow() {
-    let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");
-    let raw_addr = raw.local_addr().expect("raw addr");
-    let peer = ControllableAckPeer::spawn(raw);
+    let srv = GatedAckServer::spawn().await;
 
     let client_cfg = EndpointConfig {
         global_buffer_bytes: 32 * 1024 * 1024, // 发送池 16 MiB，60% 封顶 = 9.6 MiB
@@ -375,16 +313,13 @@ async fn elastic_auto_tune_decays_back_to_2mib_after_burst_becomes_slow() {
         max_send_buffer_bytes: None,
         max_conn_recv_bytes: None,
         max_inflight_bytes: None,
+        outbound_filter: Some(srv.client_filter()),
         ..quiet_config()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");
     let cid = 0xE105_u64;
-    peer.set_auto_ack(cid, true);
-    let conn = client.connect(raw_addr, cid).await.expect("connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
-    stream.write_all(b"hi").await.expect("kickoff");
-    peer.wait_discovered().await;
-    peer.grant_large_credits(cid, 1, 256 * 1024 * 1024).await;
+    let conn = client.connect(srv.addr, cid).await.expect("connect");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
 
     // 阶段 1：高速突发 16 MiB，把 send_auto_tune 冲到 > 4 MiB（接近 8~9.6 MiB）
     let burst = vec![0x55u8; 16 * 1024 * 1024];
@@ -392,7 +327,7 @@ async fn elastic_auto_tune_decays_back_to_2mib_after_burst_becomes_slow() {
     conn.flush().await.expect("burst flush");
 
     // 立即测一次当前发送上限：暂停 ACK，写 10 MiB，验证已经扩到 >= 4 MiB
-    peer.set_auto_ack(cid, false);
+    srv.set_auto_ack(cid, false);
     let probe_big = vec![0x66u8; 10 * 1024 * 1024];
     let c_obs = conn.clone();
     let probe_task = tokio::spawn(async move {
@@ -412,7 +347,7 @@ async fn elastic_auto_tune_decays_back_to_2mib_after_burst_becomes_slow() {
     );
 
     // 恢复 ACK 排空当前探针数据
-    peer.set_auto_ack(cid, true);
+    srv.set_auto_ack(cid, true);
     let mut stream = timeout(Duration::from_secs(10), probe_task)
         .await
         .expect("drain probe timeout")
@@ -429,7 +364,7 @@ async fn elastic_auto_tune_decays_back_to_2mib_after_burst_becomes_slow() {
     }
 
     // 阶段 3：再次暂停 ACK 并写入 6 MiB，验证 send_auto_tune 已温和折半回落到 2 MiB！
-    peer.set_auto_ack(cid, false);
+    srv.set_auto_ack(cid, false);
     let after_decay = vec![0x88u8; 6 * 1024 * 1024];
     let writer_after = tokio::spawn(async move {
         let _ = stream.write_all(&after_decay).await;
@@ -450,6 +385,7 @@ async fn elastic_auto_tune_decays_back_to_2mib_after_burst_becomes_slow() {
 
     writer_after.abort();
     client.close().await;
+    srv.close().await;
 }
 
 /// 验证显式 Some(...) 硬上限严格覆盖动态弹性，不突破用户指定天花板。
@@ -490,7 +426,7 @@ async fn elastic_explicit_some_caps_strictly_override_dynamic_pool() {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0xE106).await.expect("connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
     let mut peak_send = 0usize;
     let mut peak_cwnd = 0usize;
     for chunk in payload.chunks(128 * 1024) {
@@ -542,7 +478,7 @@ async fn elastic_high_rtt_200ms_fast_reader_expands_without_false_idle_collapse(
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0xE107).await.expect("connect");
-    let mut stream = conn.open_stream(1).await.expect("open stream");
+    let mut stream = conn.open_stream(0).await.expect("open stream");
 
     let start = Instant::now();
     stream.write_all(&payload).await.expect("write");
@@ -592,7 +528,7 @@ async fn elastic_recv_auto_tune_decays_back_to_2mib_after_burst() {
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");
 
     let conn = client.connect(server_addr, 0xE108).await.expect("connect");
-    let mut c_stream = conn.open_stream(1).await.expect("open stream");
+    let mut c_stream = conn.open_stream(0).await.expect("open stream");
     c_stream.write_all(b"hi").await.expect("kickoff");
 
     let srv_conn = timeout(Duration::from_secs(5), server.accept())
@@ -743,8 +679,8 @@ async fn elastic_multi_stream_shares_expanded_conn_budget_without_starvation() {
 
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.expect("bind client");
     let conn = client.connect(proxy.addr, 0xE109).await.expect("connect");
-    let mut s1 = conn.open_stream(1).await.expect("open s1");
-    let mut s2 = conn.open_stream(2).await.expect("open s2");
+    let mut s1 = conn.open_stream(0).await.expect("open s1");
+    let mut s2 = conn.open_stream(4).await.expect("open s2");
 
     let t1 = tokio::spawn(async move {
         s1.write_all(&big_payload).await?;
@@ -762,8 +698,8 @@ async fn elastic_multi_stream_shares_expanded_conn_budget_without_starvation() {
 
     let (server, srv_conn, results) =
         timeout(Duration::from_secs(20), srv_task).await.expect("srv timeout").unwrap();
-    assert_eq!(results[&1], (12 * 1024 * 1024, big_sha));
-    assert_eq!(results[&2], (2 * 1024 * 1024, side_sha));
+    assert_eq!(results[&0], (12 * 1024 * 1024, big_sha));
+    assert_eq!(results[&4], (2 * 1024 * 1024, side_sha));
     assert!(
         conn.stats().cwnd_bytes > 2 * 1024 * 1024,
         "concurrent multi-stream transfer should expand cwnd_bytes past 2 MiB, got {}",
@@ -796,19 +732,17 @@ async fn elastic_burst_new_connections_share_headroom_and_shrink_old_smoothly() 
         for _ in 0..9 {
             let conn = server.accept().await.expect("accept");
             tasks.push(tokio::spawn(async move {
-                let cid = conn.cid();
                 let mut st = conn.accept_stream().await.expect("accept stream");
                 let mut data = Vec::new();
                 st.read_to_end(&mut data).await.expect("read");
-                (cid, data.len(), common::sha256_digest(&data))
+                (data.len(), common::sha256_digest(&data))
             }));
         }
-        let mut map = HashMap::new();
+        let mut results = Vec::new();
         for t in tasks {
-            let (cid, len, sha) = t.await.expect("srv conn panic");
-            map.insert(cid, (len, sha));
+            results.push(t.await.expect("srv conn panic"));
         }
-        (server, map)
+        (server, results)
     });
 
     // 先启动 1 条大连接（16 MiB）
@@ -816,7 +750,7 @@ async fn elastic_burst_new_connections_share_headroom_and_shrink_old_smoothly() 
     let big_payload = common::make_payload(big_cid, 16 * 1024 * 1024);
     let big_sha = common::sha256_digest(&big_payload);
     let big_conn = client.connect(proxy.addr, big_cid).await.expect("connect big");
-    let mut big_stream = big_conn.open_stream(1).await.expect("open big stream");
+    let mut big_stream = big_conn.open_stream(0).await.expect("open big stream");
     let big_conn_c = big_conn.clone();
     let big_task = tokio::spawn(async move {
         big_stream.write_all(&big_payload).await?;
@@ -827,15 +761,15 @@ async fn elastic_burst_new_connections_share_headroom_and_shrink_old_smoothly() 
     // 等待大连接进入活跃并已经发出部分数据，立即突发 8 条新连接（每条 1 MiB）
     wait_until(|| big_conn.stats().bytes_sent >= 1024 * 1024, "big conn active").await;
 
-    let mut expected_new = HashMap::new();
+    let mut expected_all = vec![(16 * 1024 * 1024, big_sha)];
     let mut new_tasks = Vec::new();
     for i in 1u64..=8 {
         let cid = 0xE110 + i;
         let p = common::make_payload(cid, 1024 * 1024);
-        expected_new.insert(cid, (p.len(), common::sha256_digest(&p)));
+        expected_all.push((p.len(), common::sha256_digest(&p)));
         let c = client.connect(proxy.addr, cid).await.expect("connect burst");
         new_tasks.push(tokio::spawn(async move {
-            let mut s = c.open_stream(1).await?;
+            let mut s = c.open_stream(0).await?;
             s.write_all(&p).await?;
             s.finish().await?;
             c.flush().await
@@ -847,12 +781,11 @@ async fn elastic_burst_new_connections_share_headroom_and_shrink_old_smoothly() 
         timeout(Duration::from_secs(20), t).await.expect("burst conn timeout").unwrap().unwrap();
     }
 
-    let (server, results) =
+    let (server, mut results) =
         timeout(Duration::from_secs(20), srv_task).await.expect("srv timeout").unwrap();
-    assert_eq!(results[&big_cid], (16 * 1024 * 1024, big_sha));
-    for (cid, exp) in expected_new {
-        assert_eq!(results[&cid], exp, "burst cid {cid:#x} mismatch");
-    }
+    results.sort();
+    expected_all.sort();
+    assert_eq!(results, expected_all, "burst connection payloads mismatch");
 
     server.close().await;
     client.close().await;
@@ -863,9 +796,7 @@ async fn elastic_burst_new_connections_share_headroom_and_shrink_old_smoothly() 
 /// 之后其他连接退出时不会直接瞬跳回陈旧的历史大目标，而是从新基线重新按真实吞吐自扩。
 #[tokio::test]
 async fn elastic_contention_clamps_stale_auto_tune_target() {
-    let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");
-    let raw_addr = raw.local_addr().expect("raw addr");
-    let peer = ControllableAckPeer::spawn(raw);
+    let srv = GatedAckServer::spawn().await;
 
     // 发送池 8 MiB -> 1 连封顶 4.8 MiB，4 连均分 2 MiB
     let send_pool = 8 * 1024 * 1024;
@@ -875,35 +806,34 @@ async fn elastic_contention_clamps_stale_auto_tune_target() {
         send_budget_ratio: 50,
         single_conn_budget_ratio: 60,
         max_connections: 16,
+        outbound_filter: Some(srv.client_filter()),
         ..quiet_config()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.expect("bind client");
 
     let cid1 = 0xE120_u64;
-    peer.set_auto_ack(cid1, true);
-    let conn1 = client.connect(raw_addr, cid1).await.expect("connect 1");
-    let mut s1 = conn1.open_stream(1).await.expect("open s1");
-    s1.write_all(b"hi").await.expect("kickoff 1");
-    peer.wait_discovered().await;
-    peer.grant_large_credits(cid1, 1, 256 * 1024 * 1024).await;
+    let conn1 = client.connect(srv.addr, cid1).await.expect("connect 1");
+    let mut s1 = conn1.open_stream(0).await.expect("open s1");
 
     // 1. conn1 高速扩窗到 4.8 MiB
     s1.write_all(&vec![0x11u8; 8 * 1024 * 1024]).await.expect("warmup 1");
     conn1.flush().await.expect("flush 1");
 
-    // 2. 激活 3 条额外连接（共 4 条活跃 -> 每连份额压回 2 MiB），保持 conn1 活跃以触发 clamp_to_share
-    peer.set_auto_ack(cid1, false);
-    s1.write_all(&[0x22u8; 4096]).await.expect("keep conn1 send-active");
+    // 2. 先完成 3 条额外连接的握手，再暂停 ACK 激活全部 4 条连接以触发 clamp_to_share(2 MiB)
     let mut extra_conns = Vec::new();
     let mut extra_streams = Vec::new();
     for i in 1u64..=3 {
         let cid = cid1 + i;
-        peer.set_auto_ack(cid, false);
-        let c = client.connect(raw_addr, cid).await.expect("connect extra");
-        let mut s = c.open_stream(1).await.expect("open extra stream");
-        s.write_all(&[0x33u8; 4096]).await.expect("activate extra");
+        let c = client.connect(srv.addr, cid).await.expect("connect extra");
+        let s = c.open_stream(0).await.expect("open extra stream");
+        srv.set_auto_ack(cid, false);
         extra_conns.push(c);
         extra_streams.push(s);
+    }
+    srv.set_auto_ack(cid1, false);
+    s1.write_all(&[0x22u8; 4096]).await.expect("keep conn1 send-active");
+    for s in &mut extra_streams {
+        s.write_all(&[0x33u8; 4096]).await.expect("activate extra");
     }
     wait_until(
         || extra_conns.iter().all(|c| c.stats().send_buffered_bytes >= 4096),
@@ -918,14 +848,14 @@ async fn elastic_contention_clamps_stale_auto_tune_target() {
     for c in extra_conns {
         let _ = c.close(0, b"done".as_slice()).await;
     }
-    peer.set_auto_ack(cid1, true);
+    srv.set_auto_ack(cid1, true);
     conn1.flush().await.expect("flush conn1 after contention");
     // 等待额外连接的失活合并完成
     tokio::time::sleep(Duration::from_millis(40)).await;
 
     // 4. 在没有高速发送的情况下直接暂停 ACK 并灌入 6 MiB：
     // 若未 clamp，conn1 会瞬间吃满旧的 4.8 MiB；正确 clamp 后，它被压回 2 MiB，不会瞬间虚胖到 4.8 MiB！
-    peer.set_auto_ack(cid1, false);
+    srv.set_auto_ack(cid1, false);
     let c1_obs = conn1.clone();
     let writer = tokio::spawn(async move {
         let _ = s1.write_all(&vec![0x44u8; 6 * 1024 * 1024]).await;
@@ -945,4 +875,5 @@ async fn elastic_contention_clamps_stale_auto_tune_target() {
 
     writer.abort();
     client.close().await;
+    srv.close().await;
 }

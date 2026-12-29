@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use rustc_hash::FxHashMap;
 
 use super::bbr::{AckContext, BbrState, LossContext, RateSample};
@@ -47,10 +48,99 @@ struct RetxAlias {
     sent_at: Instant,
     wire_bytes: usize,
     from_loss: bool,
+    has_handshake_done: bool,
     meta: Option<SendMeta>,
     /// Fast-path single stream span `(stream_id, offset, len)` so late ACKs arriving while a
     /// retransmission is still queued in `retx_queue` still release `SendBudget` immediately.
     stream_span: Option<(u64, u64, u32)>,
+}
+
+/// Compact inline storage for in-flight packet frames: avoids a heap `Vec<Frame>` allocation for
+/// the common single-STREAM-frame 1-RTT data packet (~99% of traffic).
+#[derive(Debug, Clone)]
+pub enum InflightFrames {
+    SingleStream { stream_id: u64, offset: u64, data: Bytes },
+    Multi(Vec<Frame>),
+    Empty,
+}
+
+impl InflightFrames {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty) || matches!(self, Self::Multi(v) if v.is_empty())
+    }
+
+    #[inline]
+    fn has_ack_eliciting(&self) -> bool {
+        match self {
+            Self::SingleStream { .. } => true,
+            Self::Multi(v) => v.iter().any(Frame::is_ack_eliciting),
+            Self::Empty => false,
+        }
+    }
+
+    #[inline]
+    fn push_acked_stream_spans(&self, out: &mut Vec<(u64, u64, u64)>) {
+        match self {
+            Self::SingleStream { stream_id, offset, data } => {
+                if !data.is_empty() {
+                    out.push((*stream_id, *offset, data.len() as u64));
+                }
+            },
+            Self::Multi(v) => {
+                for frame in v {
+                    if let Frame::Stream { stream_id, offset, data } = frame
+                        && !data.is_empty()
+                    {
+                        out.push((*stream_id, *offset, data.len() as u64));
+                    }
+                }
+            },
+            Self::Empty => {},
+        }
+    }
+
+    fn into_ack_eliciting_vec(self, pool: &mut Vec<Vec<Frame>>) -> Vec<Frame> {
+        match self {
+            Self::SingleStream { stream_id, offset, data } => {
+                let mut v = pool.pop().unwrap_or_default();
+                v.push(Frame::Stream { stream_id, offset, data });
+                v
+            },
+            Self::Multi(mut v) => {
+                v.retain(Frame::is_ack_eliciting);
+                v
+            },
+            Self::Empty => Vec::new(),
+        }
+    }
+
+    fn clone_ack_eliciting_into(&self, out: &mut Vec<Frame>) {
+        match self {
+            Self::SingleStream { stream_id, offset, data } => {
+                out.push(Frame::Stream {
+                    stream_id: *stream_id,
+                    offset: *offset,
+                    data: data.clone(),
+                });
+            },
+            Self::Multi(v) => {
+                out.extend(v.iter().filter(|f| f.is_ack_eliciting()).cloned());
+            },
+            Self::Empty => {},
+        }
+    }
+}
+
+/// Unified in-flight packet record combining wire metadata, BBR rate-sample metadata, and inline
+/// frame storage in a single `BTreeMap` entry (eliminates the parallel `send_meta` `FxHashMap`).
+#[derive(Debug, Clone)]
+pub struct InflightEntry {
+    pub sent_at: Instant,
+    pub wire_bytes: usize,
+    pub frames: InflightFrames,
+    meta: SendMeta,
+    pub(crate) has_handshake_done: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -307,8 +397,10 @@ pub(super) struct AckInput<'a> {
 #[derive(Debug, Default)]
 pub struct ReliabilityState {
     next_pn: u64,
-    pub inflight_packets: BTreeMap<u64, (Instant, usize, Vec<Frame>)>,
+    pub inflight_packets: BTreeMap<u64, InflightEntry>,
     inflight_bytes: usize,
+    handshake_done_acked: bool,
+    handshake_done_lost: bool,
     recv_window: RecvPnWindow,
     largest_received_at: Option<Instant>,
     ack_needed: bool,
@@ -352,7 +444,6 @@ pub struct ReliabilityState {
     delivered_time: Option<Instant>,
     first_sent_time: Option<Instant>,
     app_limited_until: u64,
-    send_meta: FxHashMap<u64, SendMeta>,
     bbr: BbrState,
     frame_pool: Vec<Vec<Frame>>,
     scan_scratch: Vec<u64>,
@@ -504,6 +595,118 @@ impl ReliabilityState {
     }
 
     #[inline]
+    pub(crate) fn take_handshake_done_acked(&mut self) -> bool {
+        std::mem::take(&mut self.handshake_done_acked)
+    }
+
+    #[inline]
+    pub(crate) fn take_handshake_done_lost(&mut self) -> bool {
+        std::mem::take(&mut self.handshake_done_lost)
+    }
+
+    /// Shrinks high-water internal containers when the connection becomes Idle so transient
+    /// bursts do not leave peak capacity pinned across idle connections.
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.inflight_packets.is_empty() {
+            self.dup_group.shrink_to(0);
+            self.group_members.shrink_to(0);
+            self.group_aliases.shrink_to(0);
+            self.pending_retx_groups.shrink_to(0);
+            self.group_extra_spans.shrink_to(0);
+        }
+        if self.acked_stream_data.is_empty() {
+            self.acked_stream_data.shrink_to(0);
+        }
+        self.frame_pool.clear();
+        self.frame_pool.shrink_to(0);
+        self.scan_scratch.clear();
+        self.scan_scratch.shrink_to(0);
+        self.group_scratch.clear();
+        self.group_scratch.shrink_to(0);
+    }
+
+    #[inline]
+    fn recycle_inflight_frames(&mut self, frames: InflightFrames) {
+        if let InflightFrames::Multi(v) = frames {
+            self.recycle_frame_vec(v);
+        }
+    }
+
+    #[inline]
+    fn insert_inflight_entry(&mut self, pn: u64, entry: InflightEntry) {
+        let wire_bytes = entry.wire_bytes;
+        if let Some(old) = self.inflight_packets.insert(pn, entry) {
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(old.wire_bytes);
+            self.recycle_inflight_frames(old.frames);
+        }
+        self.inflight_bytes = self.inflight_bytes.saturating_add(wire_bytes);
+    }
+
+    /// Zero-allocation fast path for inserting a single-STREAM-frame 1-RTT packet.
+    #[inline]
+    pub(crate) fn insert_inflight_single_stream(
+        &mut self,
+        pn: u64,
+        now: Instant,
+        wire_bytes: usize,
+        stream: (u64, u64, Bytes),
+    ) {
+        let (stream_id, offset, data) = stream;
+        let meta = self.snapshot_send_meta(now);
+        self.insert_inflight_entry(
+            pn,
+            InflightEntry {
+                sent_at: now,
+                wire_bytes,
+                frames: InflightFrames::SingleStream { stream_id, offset, data },
+                meta,
+                has_handshake_done: false,
+            },
+        );
+    }
+
+    /// Inserts an in-flight packet carrying arbitrary frames and optional `HANDSHAKE_DONE` marker.
+    #[inline]
+    pub(crate) fn insert_inflight_with_handshake_done(
+        &mut self,
+        pn: u64,
+        now: Instant,
+        wire_bytes: usize,
+        payload: (Vec<Frame>, bool),
+    ) {
+        let (mut frames, has_handshake_done) = payload;
+        let meta = self.snapshot_send_meta(now);
+        let inflight_frames = if frames.is_empty() {
+            self.recycle_frame_vec(frames);
+            InflightFrames::Empty
+        } else if frames.len() == 1 {
+            match frames.pop() {
+                Some(Frame::Stream { stream_id, offset, data }) => {
+                    self.recycle_frame_vec(frames);
+                    InflightFrames::SingleStream { stream_id, offset, data }
+                },
+                Some(other) => {
+                    frames.push(other);
+                    InflightFrames::Multi(frames)
+                },
+                None => InflightFrames::Empty,
+            }
+        } else {
+            InflightFrames::Multi(frames)
+        };
+        self.insert_inflight_entry(
+            pn,
+            InflightEntry {
+                sent_at: now,
+                wire_bytes,
+                frames: inflight_frames,
+                meta,
+                has_handshake_done,
+            },
+        );
+    }
+
+    #[inline]
     pub(crate) fn insert_inflight(
         &mut self,
         pn: u64,
@@ -511,44 +714,51 @@ impl ReliabilityState {
         wire_bytes: usize,
         frames: Vec<Frame>,
     ) {
-        let meta = self.snapshot_send_meta(now);
-        if let Some((_, old_bytes, old_frames)) =
-            self.inflight_packets.insert(pn, (now, wire_bytes, frames))
-        {
-            self.inflight_bytes = self.inflight_bytes.saturating_sub(old_bytes);
-            self.recycle_frame_vec(old_frames);
-        }
-        self.send_meta.insert(pn, meta);
-        self.inflight_bytes = self.inflight_bytes.saturating_add(wire_bytes);
+        self.insert_inflight_with_handshake_done(pn, now, wire_bytes, (frames, false));
     }
 
     #[inline]
-    fn remove_inflight_with_meta(
-        &mut self,
-        pn: u64,
-    ) -> Option<(Instant, usize, Vec<Frame>, Option<SendMeta>)> {
+    fn remove_inflight_entry(&mut self, pn: u64) -> Option<InflightEntry> {
         let entry = self.inflight_packets.remove(&pn)?;
-        self.inflight_bytes = self.inflight_bytes.saturating_sub(entry.1);
-        let meta = self.send_meta.remove(&pn);
-        Some((entry.0, entry.1, entry.2, meta))
+        self.inflight_bytes = self.inflight_bytes.saturating_sub(entry.wire_bytes);
+        Some(entry)
     }
 
     #[inline]
     pub(crate) fn remove_inflight(&mut self, pn: u64) -> Option<(Instant, usize, Vec<Frame>)> {
-        let (sent_at, bytes, frames, _) = self.remove_inflight_with_meta(pn)?;
-        Some((sent_at, bytes, frames))
+        let entry = self.remove_inflight_entry(pn)?;
+        let frames = match entry.frames {
+            InflightFrames::SingleStream { stream_id, offset, data } => {
+                let mut v = self.frame_vec();
+                v.push(Frame::Stream { stream_id, offset, data });
+                v
+            },
+            InflightFrames::Multi(v) => v,
+            InflightFrames::Empty => Vec::new(),
+        };
+        Some((entry.sent_at, entry.wire_bytes, frames))
     }
 
     /// Reassigns an in-flight retransmission's PN to the newest monotonic PN right before
     /// wire transmission (keeping its duplicate group and `sent_at` accurate).
     #[cfg(test)]
     pub(crate) fn reassign_inflight_pn(&mut self, old_pn: u64, now: Instant) -> u64 {
-        let Some((_, wire_bytes, frames)) = self.remove_inflight(old_pn) else {
+        let Some(entry) = self.remove_inflight_entry(old_pn) else {
             return old_pn;
         };
         let gid = self.unlink_dup_member(old_pn).unwrap_or(old_pn);
         let new_pn = self.alloc_pn();
-        self.insert_inflight(new_pn, now, wire_bytes, frames);
+        let meta = self.snapshot_send_meta(now);
+        self.insert_inflight_entry(
+            new_pn,
+            InflightEntry {
+                sent_at: now,
+                wire_bytes: entry.wire_bytes,
+                frames: entry.frames,
+                meta,
+                has_handshake_done: entry.has_handshake_done,
+            },
+        );
         self.link_dup_member(new_pn, gid);
         new_pn
     }
@@ -920,35 +1130,34 @@ impl ReliabilityState {
     ) -> Option<(Instant, usize, Option<SendMeta>, bool)> {
         let mut retired_from_alias = None;
         let mut was_spurious_loss = false;
-        let (sent_at, wire_bytes, retired_frames, meta) =
-            if let Some((sent_at, wire_bytes, mut frames, meta)) =
-                self.remove_inflight_with_meta(pn)
-            {
-                if let Some(gid) = self.unlink_dup_member(pn) {
-                    self.remove_dup_group(gid, &mut frames, false);
-                }
-                (sent_at, wire_bytes, frames, meta)
-            } else {
-                let alias = self.retx_aliases.remove(&pn)?;
-                self.unlink_group_alias_only(alias.gid, pn);
-                let extra_spans = self.group_extra_spans.remove(&alias.gid);
-                let mut frames = self.frame_vec();
-                let had_inflight_retx = self.remove_dup_group(alias.gid, &mut frames, true);
-                if adaptive && alias.from_loss {
-                    was_spurious_loss = true;
-                    self.on_spurious_loss(had_inflight_retx);
-                }
-                retired_from_alias = Some((alias.stream_span, extra_spans));
-                (alias.sent_at, alias.wire_bytes, frames, alias.meta)
-            };
-        if !retired_frames.is_empty() {
-            for frame in &retired_frames {
-                if let Frame::Stream { stream_id, offset, data } = frame
-                    && !data.is_empty()
-                {
-                    self.acked_stream_data.push((*stream_id, *offset, data.len() as u64));
-                }
+        let (sent_at, wire_bytes, retired_frames, meta, has_hd) = if let Some(entry) =
+            self.remove_inflight_entry(pn)
+        {
+            let mut frames = entry.frames;
+            let mut has_hd = entry.has_handshake_done;
+            if let Some(gid) = self.unlink_dup_member(pn) {
+                let (_, sib_hd) = self.remove_dup_group(gid, &mut frames, false);
+                has_hd |= sib_hd;
             }
+            (entry.sent_at, entry.wire_bytes, frames, Some(entry.meta), has_hd)
+        } else {
+            let alias = self.retx_aliases.remove(&pn)?;
+            self.unlink_group_alias_only(alias.gid, pn);
+            let extra_spans = self.group_extra_spans.remove(&alias.gid);
+            let mut frames = InflightFrames::Empty;
+            let (had_inflight_retx, sib_hd) = self.remove_dup_group(alias.gid, &mut frames, true);
+            if adaptive && alias.from_loss {
+                was_spurious_loss = true;
+                self.on_spurious_loss(had_inflight_retx);
+            }
+            retired_from_alias = Some((alias.stream_span, extra_spans));
+            (alias.sent_at, alias.wire_bytes, frames, alias.meta, alias.has_handshake_done | sib_hd)
+        };
+        if has_hd {
+            self.handshake_done_acked = true;
+        }
+        if !retired_frames.is_empty() {
+            retired_frames.push_acked_stream_spans(&mut self.acked_stream_data);
         } else if let Some((span, extra_spans)) = retired_from_alias {
             // The retransmission was still queued in `retx_queue` (not yet in `inflight_packets`)
             // when the late ACK for `old_pn` arrived; release SendBudget immediately from alias metadata.
@@ -959,41 +1168,47 @@ impl ReliabilityState {
                 self.acked_stream_data.extend(spans);
             }
         }
-        self.recycle_frame_vec(retired_frames);
+        self.recycle_inflight_frames(retired_frames);
         Some((sent_at, wire_bytes, meta, was_spurious_loss))
     }
 
     /// Retires all siblings and aliases in duplicate group `gid` in O(k) via reverse indices.
-    /// Returns `true` if at least one transmitted sibling was still in `inflight_packets`.
+    /// Returns `(had_inflight_sibling, any_sibling_had_handshake_done)`.
     fn remove_dup_group(
         &mut self,
         gid: u64,
-        retired_frames: &mut Vec<Frame>,
+        retired_frames: &mut InflightFrames,
         collect_frames: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         self.pending_retx_groups.remove(&gid);
         self.group_extra_spans.remove(&gid);
         let mut collected = !collect_frames;
         let mut removed_inflight = false;
+        let mut any_hd = false;
         if let Some(members) = self.group_members.remove(&gid) {
             for sib in members {
                 self.dup_group.remove(&sib);
-                if let Some((_, _, mut frames)) = self.remove_inflight(sib) {
+                if let Some(entry) = self.remove_inflight_entry(sib) {
                     removed_inflight = true;
-                    if !collected {
-                        retired_frames.append(&mut frames);
+                    any_hd |= entry.has_handshake_done;
+                    if !collected && !entry.frames.is_empty() {
+                        let prev = std::mem::replace(retired_frames, entry.frames);
+                        self.recycle_inflight_frames(prev);
                         collected = true;
+                    } else {
+                        self.recycle_inflight_frames(entry.frames);
                     }
-                    self.recycle_frame_vec(frames);
                 }
             }
         }
         if let Some(aliases) = self.group_aliases.remove(&gid) {
             for alias_pn in aliases {
-                self.retx_aliases.remove(&alias_pn);
+                if let Some(a) = self.retx_aliases.remove(&alias_pn) {
+                    any_hd |= a.has_handshake_done;
+                }
             }
         }
-        removed_inflight
+        (removed_inflight, any_hd)
     }
 
     #[inline]
@@ -1378,7 +1593,7 @@ impl ReliabilityState {
             .inflight_packets
             .range(floor..self.largest_acked_pn)
             .next()
-            .map(|(_, (sent_at, _, _))| *sent_at + delay);
+            .map(|(_, e)| e.sent_at + delay);
         if floor == 0 {
             return in_window;
         }
@@ -1387,7 +1602,7 @@ impl ReliabilityState {
             .inflight_packets
             .range(..floor.min(self.largest_acked_pn))
             .next()
-            .map(|(_, (sent_at, _, _))| *sent_at + truncated_delay);
+            .map(|(_, e)| e.sent_at + truncated_delay);
         match (in_window, below_floor) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1450,7 +1665,7 @@ impl ReliabilityState {
         lost_pns.extend(
             self.inflight_packets
                 .iter()
-                .filter(|&(&pn, &(sent_at, _, _))| is_lost(pn, sent_at))
+                .filter(|&(&pn, e)| is_lost(pn, e.sent_at))
                 .map(|(&pn, _)| pn),
         );
         if lost_pns.is_empty() {
@@ -1529,13 +1744,18 @@ impl ReliabilityState {
             return None;
         }
         let tlp = self.tlp_timeout(ack_delay)?;
-        let (&tail_pn, &(sent_at, _, _)) = self.inflight_packets.last_key_value()?;
+        let (&tail_pn, entry) = self.inflight_packets.last_key_value()?;
+        let sent_at = entry.sent_at;
+        let has_hd = entry.has_handshake_done;
         if now.saturating_duration_since(sent_at) < tlp {
             return None;
         }
+        if has_hd {
+            self.handshake_done_lost = true;
+        }
         let mut stream_frames = self.frame_vec();
-        if let Some((_, _, frames)) = self.inflight_packets.get(&tail_pn) {
-            stream_frames.extend(frames.iter().filter(|f| f.is_ack_eliciting()).cloned());
+        if let Some(entry) = self.inflight_packets.get(&tail_pn) {
+            entry.frames.clone_ack_eliciting_into(&mut stream_frames);
         }
         self.tlp_probe_done = true;
         if stream_frames.is_empty() {
@@ -1583,7 +1803,7 @@ impl ReliabilityState {
         expired.extend(
             self.inflight_packets
                 .iter()
-                .filter(|(_, (sent_at, _, _))| now.saturating_duration_since(*sent_at) >= timeout)
+                .filter(|(_, e)| now.saturating_duration_since(e.sent_at) >= timeout)
                 .map(|(&pn, _)| pn),
         );
         if expired.is_empty() {
@@ -1635,31 +1855,50 @@ impl ReliabilityState {
         let mut entered_recovery = false;
         let mut unique_losses = 0usize;
         for &old_pn in lost_pns {
-            let Some((old_sent_at, old_wire_bytes, mut frames, old_meta)) =
-                self.remove_inflight_with_meta(old_pn)
-            else {
+            let Some(entry) = self.remove_inflight_entry(old_pn) else {
                 continue;
             };
+            let (old_sent_at, old_wire_bytes, old_meta, has_hd) =
+                (entry.sent_at, entry.wire_bytes, Some(entry.meta), entry.has_handshake_done);
+            if has_hd {
+                self.handshake_done_lost = true;
+            }
             let existing_gid = self.unlink_dup_member(old_pn);
             let gid = existing_gid.unwrap_or(old_pn);
-            let has_reliable = frames.iter().any(|f| f.is_ack_eliciting());
-            if has_reliable {
+            let has_reliable = entry.frames.has_ack_eliciting();
+            if has_reliable || has_hd {
                 let mut stream_span = None;
                 let mut extra_spans: Option<Vec<(u64, u64, u64)>> = None;
-                for frame in &frames {
-                    if let Frame::Stream { stream_id, offset, data } = frame
-                        && !data.is_empty()
-                    {
-                        if stream_span.is_none() && data.len() <= u32::MAX as usize {
+                match &entry.frames {
+                    InflightFrames::SingleStream { stream_id, offset, data } => {
+                        if !data.is_empty() && data.len() <= u32::MAX as usize {
                             stream_span = Some((*stream_id, *offset, data.len() as u32));
-                        } else {
+                        } else if !data.is_empty() {
                             extra_spans.get_or_insert_with(Vec::new).push((
                                 *stream_id,
                                 *offset,
                                 data.len() as u64,
                             ));
                         }
-                    }
+                    },
+                    InflightFrames::Multi(v) => {
+                        for frame in v {
+                            if let Frame::Stream { stream_id, offset, data } = frame
+                                && !data.is_empty()
+                            {
+                                if stream_span.is_none() && data.len() <= u32::MAX as usize {
+                                    stream_span = Some((*stream_id, *offset, data.len() as u32));
+                                } else {
+                                    extra_spans.get_or_insert_with(Vec::new).push((
+                                        *stream_id,
+                                        *offset,
+                                        data.len() as u64,
+                                    ));
+                                }
+                            }
+                        }
+                    },
+                    InflightFrames::Empty => {},
                 }
                 if let Some(spans) = extra_spans {
                     self.group_extra_spans.entry(gid).or_default().extend(spans);
@@ -1671,6 +1910,7 @@ impl ReliabilityState {
                         sent_at: old_sent_at,
                         wire_bytes: old_wire_bytes,
                         from_loss: !is_pto,
+                        has_handshake_done: has_hd,
                         meta: old_meta,
                         stream_span,
                     },
@@ -1679,12 +1919,12 @@ impl ReliabilityState {
             if let Some(g) = existing_gid
                 && seen_groups.contains(&g)
             {
-                self.recycle_frame_vec(frames);
+                self.recycle_inflight_frames(entry.frames);
                 continue;
             }
             seen_groups.push(gid);
             entered_recovery |= old_pn > self.recovery_end_pn;
-            frames.retain(|f| f.is_ack_eliciting());
+            let frames = entry.frames.into_ack_eliciting_vec(&mut self.frame_pool);
             if frames.is_empty() {
                 self.recycle_frame_vec(frames);
                 continue;

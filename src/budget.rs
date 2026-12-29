@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -55,11 +56,16 @@ pub(crate) struct BudgetSnapshot {
 /// share changes through a `watch` channel, avoiding a separate coordinator task.
 pub(crate) struct BudgetPool {
     snapshot: watch::Sender<BudgetSnapshot>,
+    recv_pool: usize,
+    recv_reserved: AtomicUsize,
 }
 
 impl fmt::Debug for BudgetPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BudgetPool").field("snapshot", &self.snapshot()).finish()
+        f.debug_struct("BudgetPool")
+            .field("snapshot", &self.snapshot())
+            .field("recv_reserved", &self.recv_reserved())
+            .finish()
     }
 }
 
@@ -75,7 +81,50 @@ impl BudgetPool {
             recv_light_conns: 0,
             recv_heavy_conns: 0,
         });
-        Arc::new(Self { snapshot })
+        Arc::new(Self { snapshot, recv_pool, recv_reserved: AtomicUsize::new(0) })
+    }
+
+    #[inline]
+    pub(crate) fn recv_reserved(&self) -> usize {
+        self.recv_reserved.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn recv_available(&self) -> usize {
+        self.recv_pool.saturating_sub(self.recv_reserved())
+    }
+
+    /// Atomically reserves up to `desired` bytes from the shared receive pool before advertising
+    /// `initial_max_data` or `MAX_DATA` to a peer, guaranteeing total committed credits across
+    /// all connections never exceed `recv_pool`.
+    pub(crate) fn reserve_recv_up_to(&self, desired: usize) -> usize {
+        if desired == 0 {
+            return 0;
+        }
+        let pool = self.recv_pool;
+        let mut granted = 0usize;
+        let _ = self.recv_reserved.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            let avail = pool.saturating_sub(cur);
+            granted = desired.min(avail);
+            if granted == 0 { None } else { Some(cur + granted) }
+        });
+        granted
+    }
+
+    /// Releases previously reserved receive credits back to the shared receive pool (never
+    /// revoking already-advertised `MAX_DATA`; called only as unread credit is consumed or a
+    /// connection closes).
+    pub(crate) fn release_recv(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let prev = self
+            .recv_reserved
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(cur.saturating_sub(bytes)))
+            .unwrap_or(0);
+        if prev > 0 {
+            self.snapshot.send_modify(|_| {});
+        }
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<BudgetSnapshot> {

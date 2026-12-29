@@ -10,6 +10,9 @@ use tokio::net::UdpSocket;
 
 pub(crate) const UDP_TX_BATCH_MAX: usize = 64;
 pub(crate) const UDP_RX_BATCH_MAX: usize = 64;
+/// Default per-datagram stride for `recvmmsg`/`recvmsg_x` scratch buffers (covers standard 1500B
+/// Internet MTU with headroom; automatically promotes to `MAX_DATAGRAM_SIZE` on Jumbo PMTU).
+pub(crate) const RX_DEFAULT_STRIDE: usize = 2048;
 
 /// Reusable slab + batch scratch buffer for UDP receives so unread slices never pin oversized
 /// stride-padded slabs in memory (avoids up to 6.7x memory amplification on 1337B MTU).
@@ -23,6 +26,14 @@ pub(crate) struct RxSlab {
         target_os = "android"
     ))]
     scratch: Vec<u8>,
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "linux",
+        target_os = "android"
+    ))]
+    stride: usize,
 }
 
 impl Default for RxSlab {
@@ -43,6 +54,56 @@ impl RxSlab {
                 target_os = "android"
             ))]
             scratch: Vec::new(),
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "linux",
+                target_os = "android"
+            ))]
+            stride: RX_DEFAULT_STRIDE,
+        }
+    }
+
+    /// Raises the receive stride (lazily, without allocating until the next batch recv) to
+    /// accommodate larger active PMTU datagrams, capped at `MAX_DATAGRAM_SIZE`.
+    #[inline]
+    pub(crate) fn ensure_stride(&mut self, min_stride: usize) {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "linux",
+            target_os = "android"
+        ))]
+        {
+            self.stride = self.stride.max(min_stride).min(crate::protocol::MAX_DATAGRAM_SIZE);
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "linux",
+            target_os = "android"
+        )))]
+        {
+            let _ = min_stride;
+        }
+    }
+
+    /// Releases all backing scratch and slab allocations when a connection becomes Idle.
+    pub(crate) fn clear_and_release(&mut self) {
+        self.slab = BytesMut::new();
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "linux",
+            target_os = "android"
+        ))]
+        {
+            self.scratch = Vec::new();
+            self.stride = RX_DEFAULT_STRIDE;
         }
     }
 
@@ -54,12 +115,13 @@ impl RxSlab {
         target_os = "linux",
         target_os = "android"
     ))]
-    fn scratch_mut(&mut self, count: usize) -> (&mut BytesMut, &mut [u8]) {
-        let need = count * crate::protocol::MAX_DATAGRAM_SIZE;
+    fn scratch_mut(&mut self, count: usize) -> (&mut BytesMut, &mut [u8], usize) {
+        let stride = self.stride;
+        let need = count * stride;
         if self.scratch.len() < need {
             self.scratch.resize(need, 0);
         }
-        (&mut self.slab, &mut self.scratch[..need])
+        (&mut self.slab, &mut self.scratch[..need], stride)
     }
 }
 
@@ -335,7 +397,7 @@ mod unix_batch {
         mut on_datagram: impl FnMut(SocketAddr, BytesMut),
     ) -> io::Result<usize> {
         let count = cap.min(UDP_RX_BATCH_MAX);
-        let (slab, raw) = rx.scratch_mut(count);
+        let (slab, raw, stride) = rx.scratch_mut(count);
         let base_ptr = raw.as_mut_ptr();
         let mut addrs: [MaybeUninit<libc::sockaddr_storage>; UDP_RX_BATCH_MAX] =
             [const { MaybeUninit::uninit() }; UDP_RX_BATCH_MAX];
@@ -346,8 +408,8 @@ mod unix_batch {
         let addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         for i in 0..count {
             iovs[i].write(libc::iovec {
-                iov_base: unsafe { base_ptr.add(i * MAX_DATAGRAM_SIZE) as *mut libc::c_void },
-                iov_len: MAX_DATAGRAM_SIZE,
+                iov_base: unsafe { base_ptr.add(i * stride) as *mut libc::c_void },
+                iov_len: stride,
             });
             let (name_ptr, namelen) = if connected_peer.is_some() {
                 (std::ptr::null_mut(), 0)
@@ -377,18 +439,27 @@ mod unix_batch {
             };
             if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(ret as usize) }
         })?;
+        let mut saw_trunc = false;
         // Compactly copy each received datagram into `slab` so unread `Bytes` carry zero slack.
         for i in 0..n {
-            let datalen = unsafe { msgs[i].assume_init_ref().msg_datalen }.min(MAX_DATAGRAM_SIZE);
+            let hdr = unsafe { msgs[i].assume_init_ref() };
+            if (hdr.msg_flags & libc::MSG_TRUNC) != 0 {
+                saw_trunc = true;
+                continue;
+            }
+            let datalen = hdr.msg_datalen.min(stride);
             let addr = match connected_peer {
                 Some(peer) => Some(peer),
                 None => unsafe { sockaddr_to_std(addrs[i].assume_init_ref()) },
             };
             if let Some(src) = addr {
-                let start = i * MAX_DATAGRAM_SIZE;
+                let start = i * stride;
                 let dg = copy_compact(slab, &raw[start..start + datalen]);
                 on_datagram(src, dg);
             }
+        }
+        if saw_trunc {
+            rx.ensure_stride(MAX_DATAGRAM_SIZE);
         }
         Ok(n)
     }
@@ -437,7 +508,7 @@ mod unix_batch {
         mut on_datagram: impl FnMut(SocketAddr, BytesMut),
     ) -> io::Result<usize> {
         let count = cap.min(UDP_RX_BATCH_MAX);
-        let (slab, raw) = rx.scratch_mut(count);
+        let (slab, raw, stride) = rx.scratch_mut(count);
         let base_ptr = raw.as_mut_ptr();
         let mut addrs: [MaybeUninit<libc::sockaddr_storage>; UDP_RX_BATCH_MAX] =
             [const { MaybeUninit::uninit() }; UDP_RX_BATCH_MAX];
@@ -446,8 +517,8 @@ mod unix_batch {
         let addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         for i in 0..count {
             iovs[i] = libc::iovec {
-                iov_base: unsafe { base_ptr.add(i * MAX_DATAGRAM_SIZE) as *mut libc::c_void },
-                iov_len: MAX_DATAGRAM_SIZE,
+                iov_base: unsafe { base_ptr.add(i * stride) as *mut libc::c_void },
+                iov_len: stride,
             };
             if connected_peer.is_none() {
                 msgs[i].msg_hdr.msg_name = addrs[i].as_mut_ptr() as *mut libc::c_void;
@@ -469,17 +540,25 @@ mod unix_batch {
             };
             if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(ret as usize) }
         })?;
+        let mut saw_trunc = false;
         for i in 0..n {
-            let datalen = (msgs[i].msg_len as usize).min(MAX_DATAGRAM_SIZE);
+            if (msgs[i].msg_hdr.msg_flags & libc::MSG_TRUNC) != 0 {
+                saw_trunc = true;
+                continue;
+            }
+            let datalen = (msgs[i].msg_len as usize).min(stride);
             let addr = match connected_peer {
                 Some(peer) => Some(peer),
                 None => unsafe { sockaddr_to_std(addrs[i].assume_init_ref()) },
             };
             if let Some(src) = addr {
-                let start = i * MAX_DATAGRAM_SIZE;
+                let start = i * stride;
                 let dg = copy_compact(slab, &raw[start..start + datalen]);
                 on_datagram(src, dg);
             }
+        }
+        if saw_trunc {
+            rx.ensure_stride(MAX_DATAGRAM_SIZE);
         }
         Ok(n)
     }

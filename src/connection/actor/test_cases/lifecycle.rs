@@ -250,7 +250,7 @@ async fn actor_incoming_packets_migration_streams_and_close() {
     h.actor.streams.get_mut(&1).unwrap().recv_buf.insert(2, Bytes::new());
     h.actor.retire_if_done(1);
     assert!(!h.actor.streams.contains_key(&1));
-    assert!(h.actor.closed_streams.contains_key(&1));
+    assert!(h.actor.is_stream_closed(1));
     h.actor.retire_if_done(999);
 }
 
@@ -491,4 +491,122 @@ async fn actor_drop_closes_budgets_and_wakes_blocked_writer() {
     assert!(stream_shared.budget.is_closed());
     assert!(stream_shared.stopped.load(Ordering::Acquire));
     assert_eq!(metrics.close_reason.get(), Some(&CloseInfo::ActorStopped));
+}
+
+#[tokio::test]
+async fn dropped_first_handshake_done_retransmits_reliably_until_acked() {
+    let mut h =
+        make_actor(EndpointConfig { rto: Duration::from_millis(20), ..EndpointConfig::default() })
+            .await;
+    let actor = &mut h.actor;
+    actor.is_server = true;
+    actor.quic.is_server = true;
+    actor.quic.handshake_done_to_send = true;
+    actor.quic.handshake_done_acked = false;
+
+    let t0 = Instant::now();
+    // 1. Server sends initial 1-RTT packet carrying HANDSHAKE_DONE; simulate drop by NOT ACKing.
+    actor.flush_pending_acks(t0).await;
+    assert!(!actor.quic.handshake_done_to_send, "first HANDSHAKE_DONE emitted");
+    assert!(!actor.quic.handshake_done_acked, "not yet ACKed");
+    assert_eq!(
+        actor.reliability.inflight_len(),
+        1,
+        "HANDSHAKE_DONE packet must be tracked inflight"
+    );
+    let first_pn = *actor.reliability.inflight_packets.keys().next().unwrap();
+    assert!(actor.reliability.inflight_packets[&first_pn].has_handshake_done);
+    // Drain the dropped UDP datagram from peer socket.
+    let mut raw = [0u8; 2048];
+    let _ = h.peer.recv_from(&mut raw).await.unwrap();
+
+    // 2. PTO expires -> ReliabilityState signals handshake_done_lost -> actor retransmits it.
+    let t1 = t0 + Duration::from_millis(100);
+    assert!(!actor.handle_loss_timer(t1).await);
+    assert!(!actor.quic.handshake_done_acked, "still awaiting ACK after retransmit");
+    let mut raw2 = [0u8; 2048];
+    let (n2, _) = tokio::time::timeout(Duration::from_secs(1), h.peer.recv_from(&mut raw2))
+        .await
+        .expect("retransmitted HANDSHAKE_DONE packet must arrive")
+        .unwrap();
+    assert!(n2 > 0);
+    let (&second_pn, _) = actor
+        .reliability
+        .inflight_packets
+        .iter()
+        .find(|&(&pn, e)| pn > first_pn && e.has_handshake_done)
+        .expect("retransmitted HANDSHAKE_DONE packet must be tracked inflight with fresh PN");
+
+    // 3. Peer ACKs the retransmitted packet -> server marks HANDSHAKE_DONE acknowledged.
+    let ack = Packet {
+        header: PacketHeader { cid: actor.cid, pn: 1 },
+        frames: vec![Frame::ack_from_pns(second_pn, 0, &[second_pn])],
+    };
+    let peer_addr = actor.peer_addr;
+    feed_datagram(
+        actor,
+        peer_addr,
+        encode_pkt(&ack),
+        &mut Vec::new(),
+        t1 + Duration::from_millis(5),
+    )
+    .await;
+    assert!(actor.quic.handshake_done_acked, "ACK must confirm HANDSHAKE_DONE delivery");
+    assert!(!actor.quic.has_tls_state(), "QuicTlsConn must remain released after confirmation");
+}
+
+#[tokio::test]
+async fn ten_thousand_bidi_and_uni_streams_compact_closed_watermark_without_leak() {
+    let mut h =
+        make_actor(EndpointConfig { max_concurrent_streams: 16, ..EndpointConfig::default() })
+            .await;
+    let actor = &mut h.actor;
+
+    // Open and fully retire 10,000 streams across all 4 QUIC stream ID classes (0, 1, 2, 3):
+    // 2,500 client bidi (0,4,..), 2,500 server bidi (1,5,..),
+    // 2,500 client uni (2,6,..), 2,500 server uni (3,7,..).
+    for i in 0..2_500u64 {
+        let base = i * 4;
+        // 1. Client bidi & Server bidi
+        for bidi_id in [base, base + 1] {
+            let s = actor.add_stream(bidi_id);
+            drop(s);
+            let st = actor.streams.get_mut(&bidi_id).unwrap();
+            st.fin_sent = true;
+            st.peer_fin_seen = true;
+            st.recv_stopped = true;
+            st.send_budget = None;
+            actor.retire_if_done(bidi_id);
+        }
+        // 2. Peer-initiated uni (recv-only, exercises add_recv_uni_stream without forget(send))
+        let recv_uni_id = base + 2;
+        let uni_rx = actor.add_recv_uni_stream(recv_uni_id);
+        drop(uni_rx);
+        let st = actor.streams.get_mut(&recv_uni_id).unwrap();
+        st.peer_fin_seen = true;
+        st.recv_stopped = true;
+        actor.retire_if_done(recv_uni_id);
+
+        // 3. Locally-initiated uni (send-only, exercises add_send_uni_stream)
+        let send_uni_id = base + 3;
+        let uni_tx = actor.add_send_uni_stream(send_uni_id);
+        drop(uni_tx);
+        let st = actor.streams.get_mut(&send_uni_id).unwrap();
+        st.fin_sent = true;
+        st.send_budget = None;
+        actor.retire_if_done(send_uni_id);
+    }
+
+    assert!(actor.streams.is_empty(), "all 10,000 streams must be retired");
+    assert_eq!(
+        actor.closed_streams.len(),
+        0,
+        "all 10,000 settled stream IDs must be compacted into closed_watermark"
+    );
+    for class in 0..4usize {
+        assert_eq!(actor.closed_watermark[class], 2_500 * 4 + class as u64);
+        assert!(actor.is_stream_closed(class as u64));
+        assert!(actor.is_stream_closed(2_499 * 4 + class as u64));
+        assert!(!actor.is_stream_closed(2_500 * 4 + class as u64));
+    }
 }

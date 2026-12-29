@@ -23,7 +23,7 @@ use super::pmtu::PmtuState;
 use super::reliability::{PtoMode, QueuedRetx, ReliabilityState};
 use crate::budget::{
     AUTO_TUNE_BASE_BYTES, ActivityTier, BudgetPool, BudgetSnapshot, INITIAL_PEER_CONN_WINDOW,
-    INITIAL_PEER_STREAM_WINDOW, SEND_CONN_FLOOR,
+    INITIAL_PEER_STREAM_WINDOW, RECV_CONN_FLOOR, SEND_CONN_FLOOR,
 };
 use crate::endpoint::{BatchPool, EndpointConfig, PktBatch, recv_datagram_into_slab};
 use crate::protocol::{Frame, MAX_DATAGRAM_SIZE};
@@ -31,7 +31,7 @@ use crate::quic::crypto_space::QuicCryptoEngine;
 use crate::quic::packet::ConnectionId;
 use crate::quic::transport_params::TransportParameters;
 use crate::stream::{
-    ConnFlowShared, RecvStream, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd,
+    ConnFlowShared, RecvStream, SendStream, Stream, StreamRecvBuffer, StreamShared, StreamWriteCmd,
     stream_send_limit,
 };
 use crate::udp_batch::RxSlab;
@@ -66,7 +66,7 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn new(app_tx: mpsc::UnboundedSender<Bytes>, shared: Arc<StreamShared>) -> Self {
+    fn new(app_tx: Option<mpsc::UnboundedSender<Bytes>>, shared: Arc<StreamShared>) -> Self {
         Self {
             send_offset: 0,
             fin_sent: false,
@@ -75,7 +75,7 @@ impl StreamState {
             fin_queued: false,
             in_ready_queue: false,
             recv_buf: StreamRecvBuffer::new(),
-            app_tx: Some(app_tx),
+            app_tx,
             recv_end: 0,
             bytes_read: 0,
             adv_read: 0,
@@ -230,10 +230,11 @@ struct ConnectionActor {
     accept_uni_tx: mpsc::UnboundedSender<RecvStream>,
     reliability: ReliabilityState,
     streams: FxHashMap<u64, StreamState>,
-    // 已退役 ID → 已归还连接信用的末偏移。已见 FIN 时无需再结算迟到数据。
+    // 每类流（stream_id & 3）连续已完全结清（credited == u64::MAX）的低水位线，避免万次开关流无限增长。
+    closed_watermark: [u64; 4],
+    // 仅记录高于水位线或仍待结算迟到数据的已退役流 ID → 已归还连接信用的末偏移。
     closed_streams: FxHashMap<u64, u64>,
     wire_scratch: Vec<u8>,
-    tx_slab: Vec<u8>,
     merge_slab: BytesMut,
     tx_batch: Vec<PendingTx>,
     eof_scratch: Vec<u64>,
@@ -273,6 +274,7 @@ struct ConnectionActor {
     recv_auto_tune: AutoTuneWindow,
     active_recv_streams: usize,
     recv_conn_window: u64,
+    recv_reserved: usize,
     budget_pool: Arc<BudgetPool>,
     budget_rx: watch::Receiver<BudgetSnapshot>,
     stream_send_limit: usize,
@@ -288,6 +290,8 @@ impl Drop for ConnectionActor {
         self.terminate_actor(CloseInfo::ActorStopped);
         self.budget_pool
             .set_tiers((self.send_tier, ActivityTier::Idle), (self.recv_tier, ActivityTier::Idle));
+        let reserved = std::mem::take(&mut self.recv_reserved);
+        self.budget_pool.release_recv(reserved);
     }
 }
 
@@ -319,8 +323,12 @@ impl ConnectionActor {
         let now = Instant::now();
         let initial_send_limit =
             config.max_send_buffer_bytes.map_or(SEND_CONN_FLOOR, |c| SEND_CONN_FLOOR.min(c)).max(1);
-        let initial_recv_window =
-            flow::initial_recv_window(budget_pool.snapshot(), config.max_conn_recv_bytes) as u64;
+        let snap = budget_pool.snapshot();
+        let avail = budget_pool.recv_available();
+        let desired_init = flow::initial_recv_window(snap, config.max_conn_recv_bytes)
+            .min(avail.saturating_div(2).max(RECV_CONN_FLOOR.min(avail)));
+        let recv_reserved = budget_pool.reserve_recv_up_to(desired_init);
+        let initial_recv_window = recv_reserved as u64;
         let local_cid = ConnectionId::from_u64(cid);
         let local_ack_delay_exp = 3u8;
         let local_max_streams = config.max_concurrent_streams as u64;
@@ -387,6 +395,10 @@ impl ConnectionActor {
         metrics.cwnd_bytes.store(reliability.cwnd_bytes(), Ordering::Relaxed);
         metrics.pmtu_chunk_size.store(pmtu.chunk_size, Ordering::Relaxed);
         let budget_rx = budget_pool.subscribe();
+        let mut recv_rx = RxSlab::new();
+        if config.max_chunk_size + 64 > crate::udp_batch::RX_DEFAULT_STRIDE {
+            recv_rx.ensure_stride(config.max_chunk_size + 64);
+        }
         let actor = Self {
             cid,
             quic,
@@ -426,13 +438,13 @@ impl ConnectionActor {
             accept_uni_tx,
             reliability,
             streams: FxHashMap::default(),
+            closed_watermark: [0, 1, 2, 3],
             closed_streams: FxHashMap::default(),
             wire_scratch: Vec::new(),
-            tx_slab: Vec::new(),
             merge_slab: BytesMut::new(),
             tx_batch: Vec::new(),
             eof_scratch: Vec::new(),
-            recv_rx: RxSlab::new(),
+            recv_rx,
             own_socket: false,
             flush_waiters: Vec::new(),
             metrics: metrics.clone(),
@@ -468,6 +480,7 @@ impl ConnectionActor {
             recv_auto_tune: AutoTuneWindow::new(now),
             active_recv_streams: 0,
             recv_conn_window: initial_recv_window,
+            recv_reserved,
             budget_pool,
             budget_rx,
             stream_send_limit: stream_send_limit(initial_send_limit, 0),
@@ -494,7 +507,7 @@ impl ConnectionActor {
             let _ = self.negotiated_alpn.set(alpn.clone());
         }
         if let Some(tx) = self.handshake_tx.take() {
-            if let Some(tp) = self.quic.peer_params.as_ref() {
+            if let Some(tp) = self.quic.peer_params.take() {
                 if tp.initial_max_data > 0 {
                     self.peer_max_data = tp.initial_max_data;
                 }
@@ -625,14 +638,18 @@ impl ConnectionActor {
             // RFC 9002 §6.2.1: once srtt is known, arm PTO relative to the last ack-eliciting
             // packet so normal in-flight queuing never causes spurious bulk PTO bursts.
             let pto_anchor = if has_srtt {
-                self.reliability.inflight_packets.last_key_value().map(|(_, (t, _, _))| *t)
+                self.reliability.inflight_packets.last_key_value().map(|(_, e)| e.sent_at)
             } else {
-                self.reliability.inflight_packets.first_key_value().map(|(_, (t, _, _))| *t)
+                self.reliability.inflight_packets.first_key_value().map(|(_, e)| e.sent_at)
             };
             let pto_expired = pto_anchor.is_some_and(|t| now.saturating_duration_since(t) >= pto);
             if pto_expired {
                 let mode = if has_srtt { PtoMode::Adaptive } else { PtoMode::InitialProbe };
                 let probes = self.reliability.collect_expired_retx_queued(now, pto, mode);
+                if self.reliability.take_handshake_done_lost() {
+                    self.quic.on_handshake_done_lost();
+                    self.flush_pending_acks(now).await;
+                }
                 if !probes.is_empty() {
                     let count = probes.len().min(2);
                     self.retx_queue.extend(probes);
@@ -640,8 +657,12 @@ impl ConnectionActor {
                 }
             } else if has_srtt {
                 // 3. TLP single tail probe when idle at tail before PTO expires.
-                if let Some(tlp_probe) = self.reliability.collect_tail_probe_queued(now, ack_delay)
-                {
+                let tlp_probe = self.reliability.collect_tail_probe_queued(now, ack_delay);
+                if self.reliability.take_handshake_done_lost() {
+                    self.quic.on_handshake_done_lost();
+                    self.flush_pending_acks(now).await;
+                }
+                if let Some(tlp_probe) = tlp_probe {
                     self.retx_queue.push_back(tlp_probe);
                     self.drain_retx_queue(now, 1, true).await;
                 }
@@ -773,9 +794,9 @@ impl ConnectionActor {
             let pacing_deadline = self.pacing_deadline(now);
             let loss_time_deadline = self.reliability.next_loss_time();
             let pto_anchor = if self.reliability.srtt().is_some() {
-                self.reliability.inflight_packets.last_key_value().map(|(_, (t, _, _))| *t)
+                self.reliability.inflight_packets.last_key_value().map(|(_, e)| e.sent_at)
             } else {
-                self.reliability.inflight_packets.first_key_value().map(|(_, (t, _, _))| *t)
+                self.reliability.inflight_packets.first_key_value().map(|(_, e)| e.sent_at)
             };
             let pto_deadline =
                 pto_anchor.map(|t| t + self.reliability.pto_timeout(self.config.rto, ack_delay));
@@ -783,10 +804,7 @@ impl ConnectionActor {
                 None
             } else {
                 self.reliability.tlp_timeout(ack_delay).and_then(|tlp| {
-                    self.reliability
-                        .inflight_packets
-                        .last_key_value()
-                        .map(|(_, (t, _, _))| *t + tlp)
+                    self.reliability.inflight_packets.last_key_value().map(|(_, e)| e.sent_at + tlp)
                 })
             };
             let next_deadline = pacing_deadline
@@ -904,8 +922,7 @@ impl ConnectionActor {
                             if self.is_server { "server" } else { "client" }
                         ),
                     ))
-                } else if self.streams.contains_key(&stream_id)
-                    || self.closed_streams.contains_key(&stream_id)
+                } else if self.streams.contains_key(&stream_id) || self.is_stream_closed(stream_id)
                 {
                     Err(io::Error::new(io::ErrorKind::AlreadyExists, "stream already exists"))
                 } else if self.streams.len() >= self.config.max_concurrent_streams {
@@ -917,7 +934,7 @@ impl ConnectionActor {
             },
             ConnCmd::OpenBi { reply } => {
                 while self.streams.contains_key(&self.next_local_bidi_id)
-                    || self.closed_streams.contains_key(&self.next_local_bidi_id)
+                    || self.is_stream_closed(self.next_local_bidi_id)
                 {
                     self.next_local_bidi_id = self.next_local_bidi_id.saturating_add(4);
                 }
@@ -932,7 +949,7 @@ impl ConnectionActor {
             },
             ConnCmd::OpenUni { reply } => {
                 while self.streams.contains_key(&self.next_local_uni_id)
-                    || self.closed_streams.contains_key(&self.next_local_uni_id)
+                    || self.is_stream_closed(self.next_local_uni_id)
                 {
                     self.next_local_uni_id = self.next_local_uni_id.saturating_add(4);
                 }
@@ -941,14 +958,7 @@ impl ConnectionActor {
                 } else {
                     let sid = self.next_local_uni_id;
                     self.next_local_uni_id = self.next_local_uni_id.saturating_add(4);
-                    let stream = self.add_stream(sid);
-                    if let Some(st) = self.streams.get_mut(&sid) {
-                        st.recv_stopped = true;
-                        st.peer_fin_seen = true;
-                        st.app_tx = None;
-                    }
-                    let (_recv, send) = stream.into_split();
-                    Ok(send)
+                    Ok(self.add_send_uni_stream(sid))
                 };
                 let _ = reply.send(res);
             },
@@ -991,21 +1001,39 @@ impl ConnectionActor {
         false
     }
 
-    fn add_stream(&mut self, stream_id: u64) -> Stream {
-        let (app_tx, app_rx) = mpsc::unbounded_channel();
-        self.update_stream_limits();
-        let shared = StreamShared::new(stream_id, self.stream_send_limit, self.conn_flow.clone());
-        let mut st = StreamState::new(app_tx, shared.clone());
+    #[inline]
+    pub(super) fn is_stream_closed(&self, stream_id: u64) -> bool {
+        let class = (stream_id & 3) as usize;
+        stream_id < self.closed_watermark[class] || self.closed_streams.contains_key(&stream_id)
+    }
+
+    fn record_closed_stream(&mut self, stream_id: u64, credited: u64) {
+        let class = (stream_id & 3) as usize;
+        if stream_id < self.closed_watermark[class] {
+            return;
+        }
+        if credited == u64::MAX && stream_id == self.closed_watermark[class] {
+            self.closed_watermark[class] = self.closed_watermark[class].saturating_add(4);
+        } else {
+            self.closed_streams.insert(stream_id, credited);
+        }
+        while self.closed_streams.get(&self.closed_watermark[class]).copied() == Some(u64::MAX) {
+            self.closed_streams.remove(&self.closed_watermark[class]);
+            self.closed_watermark[class] = self.closed_watermark[class].saturating_add(4);
+        }
+    }
+
+    fn insert_stream_state(&mut self, stream_id: u64, mut st: StreamState) {
         // Per RFC 9000 §4.1, every newly opened stream starts with the peer's initial_max_stream_data
         // advertised during the handshake (`local_initial_stream_data`), NOT the current dynamic
         // `recv_conn_window`! If `recv_conn_window` has grown above `local_initial_stream_data`,
         // mark `pending_max_stream_data` so the peer receives a MAX_STREAM_DATA upgrade immediately.
         if self.sent_max_data > 0 {
             st.sent_max_stream_data = self.local_initial_stream_data;
-            if self.recv_conn_window > self.local_initial_stream_data {
+            if self.recv_conn_window > self.local_initial_stream_data && !st.recv_stopped {
                 self.pending_max_stream_data.insert(stream_id);
             }
-        } else {
+        } else if !st.recv_stopped {
             self.pending_max_stream_data.insert(stream_id);
         }
         let peer_init = Self::peer_initial_stream_limit(
@@ -1023,7 +1051,40 @@ impl ConnectionActor {
         if self.early_peer_stops.remove(&stream_id) {
             self.handle_stop_sending(stream_id);
         }
+    }
+
+    fn add_stream(&mut self, stream_id: u64) -> Stream {
+        let (app_tx, app_rx) = mpsc::unbounded_channel();
+        self.update_stream_limits();
+        let shared = StreamShared::new(stream_id, self.stream_send_limit, self.conn_flow.clone());
+        let st = StreamState::new(Some(app_tx), shared.clone());
+        self.insert_stream_state(stream_id, st);
         Stream::new(app_rx, self.write_tx.clone(), shared)
+    }
+
+    /// Creates a peer-initiated unidirectional receive-only stream without constructing a
+    /// `SendStream` handle (eliminates `std::mem::forget(send)` and its `Arc<StreamShared>` leak).
+    pub(super) fn add_recv_uni_stream(&mut self, stream_id: u64) -> RecvStream {
+        let (app_tx, app_rx) = mpsc::unbounded_channel();
+        self.update_stream_limits();
+        let shared = StreamShared::new(stream_id, self.stream_send_limit, self.conn_flow.clone());
+        let mut st = StreamState::new(Some(app_tx), shared.clone());
+        st.fin_sent = true;
+        st.send_budget = None;
+        self.insert_stream_state(stream_id, st);
+        RecvStream::new_recv_only(app_rx, shared)
+    }
+
+    /// Creates a locally-initiated unidirectional send-only stream without allocating an unused
+    /// receive channel or `RecvStream`.
+    fn add_send_uni_stream(&mut self, stream_id: u64) -> SendStream {
+        self.update_stream_limits();
+        let shared = StreamShared::new(stream_id, self.stream_send_limit, self.conn_flow.clone());
+        let mut st = StreamState::new(None, shared.clone());
+        st.recv_stopped = true;
+        st.peer_fin_seen = true;
+        self.insert_stream_state(stream_id, st);
+        SendStream::new_send_only(self.write_tx.clone(), shared)
     }
 
     fn retire_if_done(&mut self, stream_id: u64) {
@@ -1046,7 +1107,7 @@ impl ConnectionActor {
         self.conn_ooo_bytes = self.conn_ooo_bytes.saturating_sub(state.recv_buf.ooo_bytes());
         let credited =
             if state.recv_stopped && !state.peer_fin_seen { state.bytes_read } else { u64::MAX };
-        self.closed_streams.insert(stream_id, credited);
+        self.record_closed_stream(stream_id, credited);
         let peer_initiated = ((stream_id & 1) == 1) != self.is_server;
         if peer_initiated {
             if (stream_id & 2) != 0 {

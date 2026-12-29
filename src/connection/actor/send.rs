@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -13,6 +14,35 @@ use crate::quic::frame as qframe;
 use crate::quic::packet as qpkt;
 use crate::stream::StreamWriteCmd;
 use crate::udp_batch::{BatchSendItem, UDP_TX_BATCH_MAX};
+
+/// Per-batch encrypted transmit slab cap (64 KiB: holds ~44 standard 1500B MTU packets or ~7
+/// loopback 9216B jumbo packets per `sendmmsg` batch, avoiding 576 KiB–1 MiB per-connection pinning).
+const TX_SLAB_BATCH_BYTE_CAP: usize = 64 * 1024;
+const TX_SLAB_MAX_RETAIN: usize = TX_SLAB_BATCH_BYTE_CAP + MAX_DATAGRAM_SIZE;
+
+thread_local! {
+    static TLS_TX_SLAB: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn take_tx_slab() -> Vec<u8> {
+    let mut slab = TLS_TX_SLAB.with(RefCell::take);
+    slab.clear();
+    slab
+}
+
+#[inline]
+fn return_tx_slab(mut slab: Vec<u8>) {
+    slab.clear();
+    if slab.capacity() <= TX_SLAB_MAX_RETAIN {
+        TLS_TX_SLAB.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.capacity() < slab.capacity() {
+                *slot = slab;
+            }
+        });
+    }
+}
 
 pub(super) struct PendingTx {
     pn: u64,
@@ -76,7 +106,10 @@ impl ConnectionActor {
             return front;
         }
         if merge_slab.capacity() < limit {
-            *merge_slab = BytesMut::with_capacity(limit.max(16 * 1024));
+            // Allocate exact `limit` bytes (or a small 16 KiB slab only when multiple chunks fit)
+            // so a 9181B Jumbo merge never pins an unused ~7 KiB tail inside a 16 KiB BytesMut.
+            let cap = if limit * 2 <= 16 * 1024 { 16 * 1024 } else { limit };
+            *merge_slab = BytesMut::with_capacity(cap);
         }
         merge_slab.extend_from_slice(&front);
         while merge_slab.len() < limit
@@ -140,11 +173,13 @@ impl ConnectionActor {
         }
         let mut queued = std::mem::take(&mut self.tx_batch);
         queued.clear();
-        let mut tx_slab = std::mem::take(&mut self.tx_slab);
-        tx_slab.clear();
-        let batch_cap = budget.min(UDP_TX_BATCH_MAX);
-        if !self.ready_send_streams.is_empty() && tx_slab.capacity() < self.pmtu.chunk_size + 48 {
-            tx_slab.reserve((batch_cap.min(16)) * (self.pmtu.chunk_size + 48));
+        let mut tx_slab = take_tx_slab();
+        let pkt_est = self.pmtu.chunk_size + 48;
+        let max_pkts_by_bytes = (TX_SLAB_BATCH_BYTE_CAP / pkt_est.max(1)).max(1);
+        let batch_cap = budget.min(UDP_TX_BATCH_MAX).min(max_pkts_by_bytes);
+        let want_cap = (batch_cap.min(16) * pkt_est).min(TX_SLAB_MAX_RETAIN);
+        if !self.ready_send_streams.is_empty() && tx_slab.capacity() < pkt_est {
+            tx_slab.reserve(want_cap.max(pkt_est));
         }
 
         let mut inflight_add = 0usize;
@@ -154,6 +189,12 @@ impl ConnectionActor {
         let mut produced = 0usize;
 
         for _ in 0..batch_cap {
+            if !queued.is_empty() && tx_slab.len().saturating_add(pkt_est) > TX_SLAB_BATCH_BYTE_CAP
+            {
+                self.flush_tx_batch(&mut queued, &tx_slab, now).await;
+                tx_slab.clear();
+                inflight_add = 0;
+            }
             let cur_inflight = self.reliability.inflight_bytes() + inflight_add;
             if cur_inflight > 0 && cur_inflight >= cwnd {
                 break;
@@ -172,12 +213,10 @@ impl ConnectionActor {
             };
             // Coalesce tiny multi-stream frames via single-packet path.
             if !self.ready_send_streams.is_empty() && frame.encoded_len() + 20 <= max_frames_bytes {
-                self.tx_slab = tx_slab;
-                self.flush_tx_batch(&mut queued, now).await;
+                self.flush_tx_batch(&mut queued, &tx_slab, now).await;
                 self.send_coalesced_streams((stream_id, frame, is_fin), max_frames_bytes, now)
                     .await;
                 produced += 1;
-                tx_slab = std::mem::take(&mut self.tx_slab);
                 tx_slab.clear();
                 inflight_add = 0;
                 continue;
@@ -216,21 +255,21 @@ impl ConnectionActor {
             });
         }
 
-        self.tx_slab = tx_slab;
         if queued.is_empty() {
+            return_tx_slab(tx_slab);
             self.tx_batch = queued;
             return produced;
         }
-        self.flush_tx_batch(&mut queued, now).await;
+        self.flush_tx_batch(&mut queued, &tx_slab, now).await;
+        return_tx_slab(tx_slab);
         self.tx_batch = queued;
         produced
     }
 
-    async fn flush_tx_batch(&mut self, queued: &mut Vec<PendingTx>, now: Instant) {
+    async fn flush_tx_batch(&mut self, queued: &mut Vec<PendingTx>, tx_slab: &[u8], now: Instant) {
         if queued.is_empty() {
             return;
         }
-        let tx_slab = std::mem::take(&mut self.tx_slab);
         let mut items = [BatchSendItem(&[]); UDP_TX_BATCH_MAX];
         let mut send_count = 0usize;
         if self.config.outbound_filter.is_some() {
@@ -256,7 +295,6 @@ impl ConnectionActor {
             send_count = queued.len();
         }
         let (pkts_sent, bytes_sent) = self.send_batch_wire(&items[..send_count]).await;
-        self.tx_slab = tx_slab;
         if pkts_sent > 0 {
             self.last_activity = now;
             self.metrics.pkts_sent.fetch_add(pkts_sent, Ordering::Relaxed);
@@ -268,9 +306,12 @@ impl ConnectionActor {
         }
         for p in queued.drain(..) {
             let wire_len = p.slab_range.len();
-            let mut frames = self.reliability.frame_vec();
-            frames.push(Frame::Stream { stream_id: p.stream_id, offset: p.offset, data: p.data });
-            self.reliability.insert_inflight(p.pn, now, wire_len, frames);
+            self.reliability.insert_inflight_single_stream(
+                p.pn,
+                now,
+                wire_len,
+                (p.stream_id, p.offset, p.data),
+            );
             if p.is_fin {
                 self.retire_if_done(p.stream_id);
             }
@@ -393,7 +434,7 @@ impl ConnectionActor {
             encode_frame_quic(f, true, &mut wire);
         }
         let avail = max_udp.saturating_sub(wire.len() + 16);
-        self.append_quic_trailer(avail, &mut wire, &mut frames, now);
+        let wrote_hd = self.append_quic_trailer(avail, &mut wire, &mut frames, now);
         let mut wire_len = wire.len() + 16;
         if self.filter_allows_pkt(pn, &frames)
             && let Some(keys) = self.quic.app_keys.as_ref()
@@ -410,7 +451,7 @@ impl ConnectionActor {
             self.send_slice_raw(&wire, now, true).await;
         }
         self.wire_scratch = wire;
-        self.reliability.insert_inflight(pn, now, wire_len, frames);
+        self.reliability.insert_inflight_with_handshake_done(pn, now, wire_len, (frames, wrote_hd));
     }
 
     fn append_quic_trailer(
@@ -419,7 +460,7 @@ impl ConnectionActor {
         out: &mut Vec<u8>,
         inflight: &mut Vec<Frame>,
         now: Instant,
-    ) {
+    ) -> bool {
         let start_len = out.len();
         if avail >= 16 {
             let _ = self.reliability.encode_quic_ack(
@@ -429,9 +470,11 @@ impl ConnectionActor {
                 out,
             );
         }
+        let mut wrote_handshake_done = false;
         if self.quic.handshake_done_to_send && avail.saturating_sub(out.len() - start_len) >= 1 {
             qframe::encode_handshake_done(out);
             self.quic.handshake_done_to_send = false;
+            wrote_handshake_done = true;
         }
         while avail.saturating_sub(out.len() - start_len) >= 9
             && let Some(token) = self.pending_path_responses.pop()
@@ -446,6 +489,7 @@ impl ConnectionActor {
                 inflight.push(ctrl);
             }
         }
+        wrote_handshake_done
     }
 
     async fn send_stream_frame_packet(&mut self, frame: Frame, now: Instant) {
@@ -477,10 +521,12 @@ impl ConnectionActor {
             || self.quic.handshake_done_to_send
             || !self.pending_path_responses.is_empty();
         qframe::encode_stream(&mut wire, sid, off, &data, is_fin, want_trailer);
-        if want_trailer {
+        let wrote_hd = if want_trailer {
             let avail = max_udp.saturating_sub(wire.len() + 16);
-            self.append_quic_trailer(avail, &mut wire, &mut inflight, now);
-        }
+            self.append_quic_trailer(avail, &mut wire, &mut inflight, now)
+        } else {
+            false
+        };
         inflight.insert(0, Frame::Stream { stream_id: sid, offset: off, data });
         let mut wire_len = wire.len() + 16;
         if self.filter_allows_pkt(pn, &inflight)
@@ -498,7 +544,12 @@ impl ConnectionActor {
             self.send_slice_raw(&wire, now, true).await;
         }
         self.wire_scratch = wire;
-        self.reliability.insert_inflight(pn, now, wire_len, inflight);
+        self.reliability.insert_inflight_with_handshake_done(
+            pn,
+            now,
+            wire_len,
+            (inflight, wrote_hd),
+        );
     }
 
     /// Drains the high-priority retransmission queue through the unified `BytePacer`.
@@ -515,8 +566,7 @@ impl ConnectionActor {
         let pacing = self.pacing_params();
         let limit = budget.min(UDP_TX_BATCH_MAX);
         let mut batch_pkts: Vec<(Packet, std::ops::Range<usize>)> = Vec::new();
-        let mut tx_slab = std::mem::take(&mut self.tx_slab);
-        tx_slab.clear();
+        let mut tx_slab = take_tx_slab();
         let mut sent = 0usize;
 
         while sent < limit && self.fatal_transport_error.is_none() {
@@ -569,10 +619,10 @@ impl ConnectionActor {
                         );
                         self.pacer.on_sent(now, wire_len, pacing);
                         batch_pkts.push((pkt, start..start + wire_len));
-                        if batch_pkts.len() == UDP_TX_BATCH_MAX {
-                            self.tx_slab = tx_slab;
-                            self.flush_retx_batch(&mut batch_pkts).await;
-                            tx_slab = std::mem::take(&mut self.tx_slab);
+                        if batch_pkts.len() == UDP_TX_BATCH_MAX
+                            || tx_slab.len().saturating_add(base + 48) > TX_SLAB_BATCH_BYTE_CAP
+                        {
+                            self.flush_retx_batch(&mut batch_pkts, &tx_slab).await;
                             tx_slab.clear();
                         }
                     } else {
@@ -582,9 +632,7 @@ impl ConnectionActor {
                     self.reliability.recycle_frame_vec(pkt.frames);
                 }
             } else {
-                self.tx_slab = tx_slab;
-                self.flush_retx_batch(&mut batch_pkts).await;
-                tx_slab = std::mem::take(&mut self.tx_slab);
+                self.flush_retx_batch(&mut batch_pkts, &tx_slab).await;
                 tx_slab.clear();
                 if self.fatal_transport_error.is_some() {
                     self.reliability.recycle_frame_vec(pkt.frames);
@@ -593,21 +641,23 @@ impl ConnectionActor {
                 self.send_retransmission(pkt, now).await;
             }
         }
-        self.tx_slab = tx_slab;
-        self.flush_retx_batch(&mut batch_pkts).await;
+        self.flush_retx_batch(&mut batch_pkts, &tx_slab).await;
+        return_tx_slab(tx_slab);
     }
 
-    async fn flush_retx_batch(&mut self, batch: &mut Vec<(Packet, std::ops::Range<usize>)>) {
+    async fn flush_retx_batch(
+        &mut self,
+        batch: &mut Vec<(Packet, std::ops::Range<usize>)>,
+        tx_slab: &[u8],
+    ) {
         if batch.is_empty() {
             return;
         }
-        let tx_slab = std::mem::take(&mut self.tx_slab);
         let mut items = [BatchSendItem(&[]); UDP_TX_BATCH_MAX];
         for (slot, (_, range)) in items[..batch.len()].iter_mut().zip(batch.iter()) {
             *slot = BatchSendItem(&tx_slab[range.clone()]);
         }
         let (pkts_sent, bytes_sent) = self.send_batch_wire(&items[..batch.len()]).await;
-        self.tx_slab = tx_slab;
         if pkts_sent > 0 {
             self.metrics.pkts_sent.fetch_add(pkts_sent, Ordering::Relaxed);
             self.metrics.bytes_sent.fetch_add(bytes_sent, Ordering::Relaxed);

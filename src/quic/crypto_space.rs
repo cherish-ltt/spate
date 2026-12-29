@@ -211,7 +211,7 @@ pub(crate) struct QuicCryptoEngine {
     pub(crate) alpn: Option<Vec<u8>>,
     pub(crate) tls_alert: Option<u8>,
 
-    tls: QuicTlsConn,
+    tls: Option<Box<QuicTlsConn>>,
     /// Current encryption level for outgoing `write_hs` bytes.
     write_level: PacketType,
 
@@ -238,6 +238,9 @@ pub(crate) struct QuicCryptoEngine {
     pub(crate) last_handshake_pto: Option<Instant>,
     pub(crate) created_at: Instant,
     pub(crate) handshake_done_to_send: bool,
+    /// RFC 9000 §13.3: tracks whether `HANDSHAKE_DONE` has been acknowledged by the peer (server)
+    /// or received from the server (client).
+    pub(crate) handshake_done_acked: bool,
 }
 
 fn initial_keys_for(odcid: ConnectionId, is_server: bool) -> Keys {
@@ -276,7 +279,7 @@ impl QuicCryptoEngine {
             peer_params: None,
             alpn: None,
             tls_alert: None,
-            tls: QuicTlsConn::Client(tls_client),
+            tls: Some(Box::new(QuicTlsConn::Client(tls_client))),
             write_level: PacketType::Initial,
             initial_keys: Some(initial_keys),
             handshake_keys: None,
@@ -296,6 +299,7 @@ impl QuicCryptoEngine {
             last_handshake_pto: None,
             created_at: Instant::now(),
             handshake_done_to_send: false,
+            handshake_done_acked: false,
         };
         engine.drain_tls_write_hs();
         Ok(engine)
@@ -325,7 +329,7 @@ impl QuicCryptoEngine {
             peer_params: None,
             alpn: None,
             tls_alert: None,
-            tls: QuicTlsConn::Server(tls_server),
+            tls: Some(Box::new(QuicTlsConn::Server(tls_server))),
             write_level: PacketType::Initial,
             initial_keys: Some(initial_keys),
             handshake_keys: None,
@@ -345,6 +349,7 @@ impl QuicCryptoEngine {
             last_handshake_pto: None,
             created_at: Instant::now(),
             handshake_done_to_send: false,
+            handshake_done_acked: false,
         })
     }
 
@@ -379,10 +384,13 @@ impl QuicCryptoEngine {
     /// into the appropriate level's CRYPTO send buffer, installing Handshake and 1-RTT keys as
     /// `KeyChange` events are emitted.
     fn drain_tls_write_hs(&mut self) {
+        let Some(tls) = self.tls.as_mut() else {
+            return;
+        };
         let mut tmp = Vec::new();
         loop {
             tmp.clear();
-            let key_change = self.tls.write_hs(&mut tmp);
+            let key_change = tls.write_hs(&mut tmp);
             if !tmp.is_empty() {
                 match self.write_level {
                     PacketType::Initial => {
@@ -413,17 +421,20 @@ impl QuicCryptoEngine {
     }
 
     fn check_handshake_completion(&mut self) {
+        let Some(tls) = self.tls.as_ref() else {
+            return;
+        };
         if self.peer_params.is_none()
-            && let Some(raw) = self.tls.quic_transport_parameters()
+            && let Some(raw) = tls.quic_transport_parameters()
         {
             self.peer_params = TransportParameters::decode(raw);
         }
         if self.alpn.is_none()
-            && let Some(proto) = self.tls.alpn_protocol()
+            && let Some(proto) = tls.alpn_protocol()
         {
             self.alpn = Some(proto.to_vec());
         }
-        if !self.handshake_complete && !self.tls.is_handshaking() && self.app_keys.is_some() {
+        if !self.handshake_complete && !tls.is_handshaking() && self.app_keys.is_some() {
             self.handshake_complete = true;
             if self.is_server {
                 self.handshake_confirmed = true;
@@ -432,6 +443,26 @@ impl QuicCryptoEngine {
                 // Keep handshake keys until client Handshake ACK is sent or 1-RTT packet arrives.
             }
         }
+    }
+
+    /// Drops the rustls TLS handshake state once the handshake is confirmed, all negotiated
+    /// parameters (`alpn`, `peer_params`, `next_app_secrets`) have been extracted, and Handshake
+    /// keys are no longer needed. 1-RTT Key Updates (RFC 9001 §6) rely solely on `next_app_secrets`.
+    pub(crate) fn try_release_tls(&mut self) {
+        if self.handshake_confirmed
+            && self.handshake_complete
+            && self.app_keys.is_some()
+            && self.next_app_secrets.is_some()
+            && self.handshake_keys.is_none()
+        {
+            self.tls = None;
+            self.app_recv.chunks.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_tls_state(&self) -> bool {
+        self.tls.is_some()
     }
 
     /// Installs deterministic pre-derived 1-RTT packet keys (unit tests only) so `ConnectionActor`
@@ -444,9 +475,11 @@ impl QuicCryptoEngine {
         self.handshake_complete = true;
         self.handshake_confirmed = true;
         self.handshake_done_to_send = false;
+        self.handshake_done_acked = true;
         self.address_validated = true;
         self.discard_initial_space();
         self.discard_handshake_space();
+        self.tls = None;
     }
 
     #[cfg(test)]
@@ -467,12 +500,31 @@ impl QuicCryptoEngine {
     }
 
     /// Marks the handshake confirmed on the client upon receiving `HANDSHAKE_DONE` (RFC 9001 §4.1.2)
-    /// and immediately releases Initial/Handshake keys and buffers to minimize steady-state RSS.
+    /// and immediately releases Initial/Handshake keys and rustls handshake state to minimize RSS.
     pub(crate) fn on_handshake_done(&mut self) {
         if !self.is_server && self.handshake_complete {
             self.handshake_confirmed = true;
+            self.handshake_done_acked = true;
             self.discard_initial_space();
             self.discard_handshake_space();
+            self.try_release_tls();
+        }
+    }
+
+    /// Marks `HANDSHAKE_DONE` acknowledged by the client on the server (RFC 9000 §13.3).
+    pub(crate) fn on_handshake_done_acked(&mut self) {
+        if self.is_server {
+            self.handshake_done_acked = true;
+            self.handshake_done_to_send = false;
+            self.discard_handshake_space();
+            self.try_release_tls();
+        }
+    }
+
+    /// Re-arms `HANDSHAKE_DONE` transmission when the packet carrying it is declared lost or PTO fires.
+    pub(crate) fn on_handshake_done_lost(&mut self) {
+        if self.is_server && self.handshake_complete && !self.handshake_done_acked {
+            self.handshake_done_to_send = true;
         }
     }
 
@@ -496,6 +548,7 @@ impl QuicCryptoEngine {
                 app_keys.remote.packet.decrypt_in_place(pn, header, payload_and_tag).ok()?.len();
             if self.is_server && self.handshake_confirmed && self.handshake_keys.is_some() {
                 self.discard_handshake_space();
+                self.try_release_tls();
             }
             return Some((pn, payload_offset..payload_offset + pt_len));
         }
@@ -522,13 +575,20 @@ impl QuicCryptoEngine {
     }
 
     /// Feeds post-handshake 1-RTT CRYPTO frames (e.g. TLS 1.3 NewSessionTicket) into rustls.
+    /// Once `tls` has been released after handshake confirmation, post-handshake session tickets
+    /// are safely ignored since 0-RTT ticket storage is not used.
     pub(crate) fn on_app_crypto(&mut self, offset: u64, data: &[u8]) -> Result<(), String> {
+        if self.tls.is_none() {
+            return Ok(());
+        }
         self.app_recv.insert(offset, data);
         let mut contiguous = Vec::new();
         self.app_recv.drain_contiguous(&mut contiguous);
-        if !contiguous.is_empty() {
-            if let Err(e) = self.tls.read_hs_in_space(&contiguous, QuicSpace::ApplicationData) {
-                self.tls_alert = self.tls.alert().map(u8::from);
+        if !contiguous.is_empty()
+            && let Some(tls) = self.tls.as_mut()
+        {
+            if let Err(e) = tls.read_hs_in_space(&contiguous, QuicSpace::ApplicationData) {
+                self.tls_alert = tls.alert().map(u8::from);
                 return Err(e.to_string());
             }
             self.drain_tls_write_hs();
@@ -633,14 +693,16 @@ impl QuicCryptoEngine {
                 PacketType::Handshake => self.handshake_recv.drain_contiguous(&mut contiguous),
                 _ => {},
             }
-            if !contiguous.is_empty() {
+            if !contiguous.is_empty()
+                && let Some(tls) = self.tls.as_mut()
+            {
                 let space = match pkt_type {
                     PacketType::Initial => QuicSpace::Initial,
                     PacketType::Handshake => QuicSpace::Handshake,
                     _ => QuicSpace::ApplicationData,
                 };
-                if let Err(e) = self.tls.read_hs_in_space(&contiguous, space) {
-                    self.tls_alert = self.tls.alert().map(u8::from);
+                if let Err(e) = tls.read_hs_in_space(&contiguous, space) {
+                    self.tls_alert = tls.alert().map(u8::from);
                     return Err(e.to_string());
                 }
                 self.drain_tls_write_hs();
@@ -1461,5 +1523,149 @@ mod tests {
             }
             assert!(done, "handshake failed when dropping datagram #{drop_idx}");
         }
+    }
+
+    #[test]
+    fn tls_released_after_confirmation_and_1rtt_key_phase_rotation_works() {
+        let init_dcid = ConnectionId::from_u64(0x1111_2222_3333_4444);
+        let client_scid = ConnectionId::from_u64(0xAAAA_BBBB_CCCC_DDDD);
+        let server_scid = init_dcid;
+        let tp_cli = TransportParameters::default();
+        let tp_srv = TransportParameters {
+            original_destination_connection_id: Some(init_dcid),
+            initial_source_connection_id: Some(server_scid),
+            ..TransportParameters::default()
+        };
+        let mut cli = QuicCryptoEngine::new_client(
+            client_scid,
+            init_dcid,
+            "localhost",
+            default_client_tls_config(),
+            &tp_cli,
+        )
+        .unwrap();
+        let mut srv: Option<QuicCryptoEngine> = None;
+        let mut now = Instant::now();
+        let mut c2s = cli.build_handshake_datagrams(now);
+        let mut s2c: Vec<Vec<u8>> = Vec::new();
+
+        for _ in 0..20 {
+            now += Duration::from_millis(20);
+            for mut dg in std::mem::take(&mut c2s) {
+                let mut off = 0;
+                while off < dg.len() && dg[off] != 0 {
+                    let Some(h) = parse_packet_header(&dg[off..], LOCAL_CID_LEN) else { break };
+                    let end = off + h.total_len;
+                    if srv.is_none() && h.pkt_type == PacketType::Initial {
+                        srv = Some(
+                            QuicCryptoEngine::new_server(
+                                server_scid,
+                                h.scid,
+                                h.dcid,
+                                default_server_tls_config(),
+                                &tp_srv,
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    if let Some(s) = srv.as_mut() {
+                        if off == 0 {
+                            s.record_udp_bytes_received(dg.len());
+                        }
+                        if matches!(h.pkt_type, PacketType::Initial | PacketType::Handshake) {
+                            s.handle_handshake_packet(
+                                &mut dg[off..end],
+                                h.pkt_type,
+                                h.scid,
+                                h.pn_offset,
+                                now,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    off = end;
+                }
+                if let Some(s) = srv.as_mut() {
+                    s2c.extend(s.build_handshake_datagrams(now));
+                }
+            }
+            for mut dg in std::mem::take(&mut s2c) {
+                let mut off = 0;
+                while off < dg.len() && dg[off] != 0 {
+                    let Some(h) = parse_packet_header(&dg[off..], LOCAL_CID_LEN) else { break };
+                    let end = off + h.total_len;
+                    if matches!(h.pkt_type, PacketType::Initial | PacketType::Handshake) {
+                        cli.handle_handshake_packet(
+                            &mut dg[off..end],
+                            h.pkt_type,
+                            h.scid,
+                            h.pn_offset,
+                            now,
+                        )
+                        .unwrap();
+                    }
+                    off = end;
+                }
+                c2s.extend(cli.build_handshake_datagrams(now));
+            }
+            if cli.handshake_complete && srv.as_ref().is_some_and(|s| s.handshake_complete) {
+                break;
+            }
+        }
+        let mut srv = srv.expect("server initialized");
+        assert!(cli.handshake_complete && srv.handshake_complete);
+        assert!(srv.handshake_done_to_send);
+
+        // Confirm handshake on client (upon receiving HANDSHAKE_DONE) and on server (upon ACK).
+        cli.on_handshake_done();
+        srv.on_handshake_done_acked();
+        assert!(!cli.has_tls_state(), "client must release QuicTlsConn after confirmation");
+        assert!(!srv.has_tls_state(), "server must release QuicTlsConn after HANDSHAKE_DONE ACK");
+
+        // Rotate 1-RTT Key Phase (RFC 9001 §6) AFTER tls is None on both peers.
+        assert!(!cli.key_phase && !srv.key_phase);
+        let next_cli = cli.next_app_secrets.as_mut().expect("next_app_secrets").next_packet_keys();
+        cli.app_keys.as_mut().unwrap().local.packet = next_cli.local;
+        cli.app_keys.as_mut().unwrap().remote.packet = next_cli.remote;
+        cli.key_phase = !cli.key_phase;
+        assert!(cli.key_phase);
+
+        let mut pkt = Vec::new();
+        let keys = cli.app_keys.as_ref().unwrap();
+        packet::encrypt_short_packet(
+            &mut pkt,
+            cli.peer_cid,
+            10,
+            Some(9),
+            cli.key_phase,
+            b"phase-1-hello",
+            keys.local.packet.as_ref(),
+            keys.local.header.as_ref(),
+        );
+        let (pn, range) = srv
+            .decrypt_short_in_place(&mut pkt, 1 + LOCAL_CID_LEN, Some(9))
+            .expect("server decrypt phase 1");
+        assert_eq!(pn, 10);
+        assert_eq!(&pkt[range], b"phase-1-hello");
+        assert!(srv.key_phase, "server must rotate to remote key phase 1 without QuicTlsConn");
+
+        // Server replies under the rotated key phase and client decrypts cleanly.
+        let mut reply = Vec::new();
+        let skeys = srv.app_keys.as_ref().unwrap();
+        packet::encrypt_short_packet(
+            &mut reply,
+            srv.peer_cid,
+            20,
+            Some(19),
+            srv.key_phase,
+            b"phase-1-reply",
+            skeys.local.packet.as_ref(),
+            skeys.local.header.as_ref(),
+        );
+        let (rpn, rrange) = cli
+            .decrypt_short_in_place(&mut reply, 1 + LOCAL_CID_LEN, Some(19))
+            .expect("client decrypt phase 1 reply");
+        assert_eq!(rpn, 20);
+        assert_eq!(&reply[rrange], b"phase-1-reply");
     }
 }

@@ -199,6 +199,12 @@ impl ConnectionActor {
         };
         let probe_pn = self.pmtu.probe.map(|(pn, _, _)| pn);
         let (newly, probe_acked) = self.reliability.retire_ack_ranges(&ack, now, true, probe_pn);
+        if self.reliability.take_handshake_done_acked() {
+            self.quic.on_handshake_done_acked();
+            if self.send_buffered_bytes == 0 && self.reliability.inflight_len() == 0 {
+                self.wire_scratch = Vec::new();
+            }
+        }
         let previous = self.pmtu.chunk_size;
         let probe_timeout = self.reliability.pto_timeout(self.config.rto, self.config.ack_delay);
         let probe_pkt_thresh = self.reliability.pmtu_probe_pkt_thresh();
@@ -211,6 +217,10 @@ impl ConnectionActor {
     pub(super) async fn finish_batch_acks(&mut self, now: Instant) {
         self.release_acked_send_budget();
         let pkts = self.reliability.collect_fast_retx_queued(now, true);
+        if self.reliability.take_handshake_done_lost() {
+            self.quic.on_handshake_done_lost();
+            self.flush_pending_acks(now).await;
+        }
         if !pkts.is_empty() {
             self.retx_queue.extend(pkts);
             self.drain_retx_queue(now, 64, false).await;
@@ -482,25 +492,18 @@ impl ConnectionActor {
         };
         let is_uni = (stream_id & 0x02) != 0;
         if !self.streams.contains_key(&stream_id) {
-            if self.closed_streams.contains_key(&stream_id) {
+            if self.is_stream_closed(stream_id) {
                 self.credit_discarded_data(stream_id, end);
                 return (false, false, true);
             }
             if self.streams.len() >= self.config.max_concurrent_streams {
                 return (false, true, false);
             }
-            let stream = self.add_stream(stream_id);
             if is_uni {
-                let (recv, send) = stream.into_split();
-                // Peer-initiated unidirectional stream has no local send side; forget `send`
-                // without running its Drop (which would set `fin_pending` and emit a bogus
-                // zero-length STREAM FIN frame on a peer-initiated uni stream!).
-                std::mem::forget(send);
-                if let Some(st) = self.streams.get_mut(&stream_id) {
-                    st.fin_sent = true;
-                }
+                let recv = self.add_recv_uni_stream(stream_id);
                 let _ = self.accept_uni_tx.send(recv);
             } else {
+                let stream = self.add_stream(stream_id);
                 let _ = self.accept_stream_tx.send(stream);
             }
         }

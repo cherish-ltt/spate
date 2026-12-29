@@ -1100,7 +1100,11 @@ pub(crate) fn drain_slab_burst(
     src_addr: SocketAddr,
     mut on_datagram: impl FnMut(SocketAddr, BytesMut),
 ) {
-    on_datagram(src_addr, rx.slab.split());
+    let first = rx.slab.split();
+    if first.len() > crate::udp_batch::RX_DEFAULT_STRIDE {
+        rx.ensure_stride(MAX_DATAGRAM_SIZE);
+    }
+    on_datagram(src_addr, first);
     let mut rem = 127usize;
     while rem > 0 {
         match try_recv_batch(socket, rx, connected_peer, rem, &mut on_datagram) {

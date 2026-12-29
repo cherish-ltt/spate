@@ -146,7 +146,7 @@ async fn peer_stop_after_recv_drop_retires_without_another_fin() {
     assert!(!h.actor.streams[&1].shared.budget.is_closed());
     assert!(h.actor.handle_stop_sending(1));
     assert!(h.actor.streams.is_empty());
-    assert!(h.actor.closed_streams.contains_key(&1));
+    assert!(h.actor.is_stream_closed(1));
 }
 
 #[tokio::test]

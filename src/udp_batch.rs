@@ -8,8 +8,8 @@ use bytes::{Bytes, BytesMut};
 use socket2::SockAddr;
 use tokio::net::UdpSocket;
 
-pub(crate) const UDP_TX_BATCH_MAX: usize = 32;
-pub(crate) const UDP_RX_BATCH_MAX: usize = 32;
+pub(crate) const UDP_TX_BATCH_MAX: usize = 64;
+pub(crate) const UDP_RX_BATCH_MAX: usize = 64;
 
 /// Reusable slab + batch scratch buffer for UDP receives so unread slices never pin oversized
 /// stride-padded slabs in memory (avoids up to 6.7x memory amplification on 1337B MTU).
@@ -63,12 +63,9 @@ impl RxSlab {
     }
 }
 
-/// One outbound packet represented by a fixed 35-byte header + payload slice.
+/// One outbound packet represented by a contiguous encrypted QUIC datagram slice.
 #[derive(Clone, Copy)]
-pub(crate) struct BatchSendItem<'a> {
-    pub(crate) header: [u8; 35],
-    pub(crate) payload: &'a [u8],
-}
+pub(crate) struct BatchSendItem<'a>(pub(crate) &'a [u8]);
 
 /// Sends a batch of packets over `socket` using the fastest available platform primitive.
 /// Returns the number of packets successfully handed to the kernel (stops on first error/WouldBlock).
@@ -153,7 +150,7 @@ fn fallback_try_send_batch(
 
     let mut sent = 0usize;
     for item in items {
-        let iov = [IoSlice::new(&item.header), IoSlice::new(item.payload)];
+        let iov = [IoSlice::new(item.0)];
         let res = socket.try_io(Interest::WRITABLE, || {
             let sr = SockRef::from(socket);
             if is_connected { sr.send_vectored(&iov) } else { sr.send_to_vectored(&iov, peer_sa) }
@@ -297,7 +294,7 @@ mod unix_batch {
     ) -> io::Result<usize> {
         let count = items.len().min(UDP_TX_BATCH_MAX);
         let mut iovs =
-            [[libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; 2]; UDP_TX_BATCH_MAX];
+            [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; UDP_TX_BATCH_MAX];
         let mut msgs: [MaybeUninit<MsghdrX>; UDP_TX_BATCH_MAX] =
             [const { MaybeUninit::uninit() }; UDP_TX_BATCH_MAX];
         let (name_ptr, name_len) = if is_connected {
@@ -306,19 +303,15 @@ mod unix_batch {
             (peer_sa.as_ptr() as *mut libc::c_void, peer_sa.len())
         };
         for (i, item) in items[..count].iter().enumerate() {
-            iovs[i][0] = libc::iovec {
-                iov_base: item.header.as_ptr() as *mut libc::c_void,
-                iov_len: item.header.len(),
-            };
-            iovs[i][1] = libc::iovec {
-                iov_base: item.payload.as_ptr() as *mut libc::c_void,
-                iov_len: item.payload.len(),
+            iovs[i] = libc::iovec {
+                iov_base: item.0.as_ptr() as *mut libc::c_void,
+                iov_len: item.0.len(),
             };
             msgs[i].write(MsghdrX {
                 msg_name: name_ptr,
                 msg_namelen: name_len,
-                msg_iov: iovs[i].as_mut_ptr(),
-                msg_iovlen: if item.payload.is_empty() { 1 } else { 2 },
+                msg_iov: &mut iovs[i] as *mut libc::iovec,
+                msg_iovlen: 1,
                 msg_control: std::ptr::null_mut(),
                 msg_controllen: 0,
                 msg_flags: 0,
@@ -409,7 +402,7 @@ mod unix_batch {
     ) -> io::Result<usize> {
         let count = items.len().min(UDP_TX_BATCH_MAX);
         let mut iovs =
-            [[libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; 2]; UDP_TX_BATCH_MAX];
+            [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; UDP_TX_BATCH_MAX];
         let mut msgs: [libc::mmsghdr; UDP_TX_BATCH_MAX] = unsafe { std::mem::zeroed() };
         let (name_ptr, name_len) = if is_connected {
             (std::ptr::null_mut(), 0)
@@ -417,18 +410,14 @@ mod unix_batch {
             (peer_sa.as_ptr() as *mut libc::c_void, peer_sa.len())
         };
         for (i, item) in items[..count].iter().enumerate() {
-            iovs[i][0] = libc::iovec {
-                iov_base: item.header.as_ptr() as *mut libc::c_void,
-                iov_len: item.header.len(),
-            };
-            iovs[i][1] = libc::iovec {
-                iov_base: item.payload.as_ptr() as *mut libc::c_void,
-                iov_len: item.payload.len(),
+            iovs[i] = libc::iovec {
+                iov_base: item.0.as_ptr() as *mut libc::c_void,
+                iov_len: item.0.len(),
             };
             msgs[i].msg_hdr.msg_name = name_ptr;
             msgs[i].msg_hdr.msg_namelen = name_len;
-            msgs[i].msg_hdr.msg_iov = iovs[i].as_mut_ptr();
-            msgs[i].msg_hdr.msg_iovlen = if item.payload.is_empty() { 1 } else { 2 };
+            msgs[i].msg_hdr.msg_iov = &mut iovs[i] as *mut libc::iovec;
+            msgs[i].msg_hdr.msg_iovlen = 1;
         }
         let fd = socket.as_raw_fd();
         socket.try_io(Interest::WRITABLE, || {

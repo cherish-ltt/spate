@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use spate_udp::{Endpoint, EndpointConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -46,7 +45,7 @@ async fn peer_endpoint_drop_closes_connected_client_with_periodic_writes() {
 
         let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
         let conn = client.connect(addr, 1).await.unwrap();
-        let mut stream = conn.open_stream(1).await.unwrap();
+        let mut stream = conn.open_stream(0).await.unwrap();
         stream.write_all(b"hi").await.unwrap();
         conn.flush().await.unwrap();
         timeout(Duration::from_secs(2), ready_rx).await.expect("server ready").unwrap();
@@ -55,7 +54,7 @@ async fn peer_endpoint_drop_closes_connected_client_with_periodic_writes() {
         srv_task.abort();
         let _ = srv_task.await;
 
-        let mut writer_stream = conn.open_stream(2).await.unwrap();
+        let mut writer_stream = conn.open_stream(4).await.unwrap();
         let writer = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(100));
             loop {
@@ -87,22 +86,34 @@ async fn peer_endpoint_drop_closes_connected_client_with_periodic_writes() {
 
 #[tokio::test]
 async fn retransmissions_do_not_refresh_idle_timeout_for_silent_peer() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     timeout(Duration::from_secs(15), async {
         let idle_timeout = Duration::from_millis(300);
-        let cfg = EndpointConfig { rto: Duration::from_millis(30), ..quiet_config(idle_timeout) };
-        // 端口仍绑定但从不回包，模拟对端静默不可达（无 ICMP）。
-        let silent_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let peer_addr = silent_peer.local_addr().unwrap();
+        let silence = Arc::new(AtomicBool::new(false));
+        let silence_flag = silence.clone();
+        let cfg = EndpointConfig {
+            rto: Duration::from_millis(30),
+            outbound_filter: Some(Arc::new(move |_, _| !silence_flag.load(Ordering::Relaxed))),
+            ..quiet_config(idle_timeout)
+        };
+        let server = Endpoint::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = server.local_addr().unwrap();
         let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
 
         let conn = client.connect(peer_addr, 23).await.unwrap();
-        let mut stream = conn.open_stream(1).await.unwrap();
+        let _srv_conn = server.accept().await.unwrap();
+        // 握手完成后静默丢弃后续出站包，模拟对端静默不可达（无 ICMP）。
+        silence.store(true, Ordering::Relaxed);
+
+        let mut stream = conn.open_stream(0).await.unwrap();
         stream.write_all(b"hello").await.unwrap();
 
         timeout(Duration::from_secs(1), async {
             loop {
                 let stats = conn.stats();
-                if stats.packets_sent > 0 && stats.packets_retransmitted > 0 {
+                if stats.packets_retransmitted > 0 {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -122,7 +133,7 @@ async fn retransmissions_do_not_refresh_idle_timeout_for_silent_peer() {
             .await
             .expect("reader must observe termination");
         assert!(matches!(read_res, Ok(0) | Err(_)), "unexpected read result: {read_res:?}");
-        drop(silent_peer);
+        server.close().await;
     })
     .await
     .expect("retransmission idle-timeout repro timed out");

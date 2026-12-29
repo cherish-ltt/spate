@@ -162,7 +162,7 @@ fn boundary_protocol_roundtrip_extreme_fields() {
                 offset: u64::MAX,
                 data: Bytes::from(vec![0xAB; u16::MAX as usize]),
             },
-            Frame::Ack { largest_acked: u64::MAX, acked_pns: vec![0, 1, u64::MAX] },
+            Frame::ack_from_pns(u64::MAX, 123, &[0, 1, u64::MAX]),
             Frame::ConnectionClose {
                 error_code: u16::MAX,
                 reason: Bytes::from(vec![b'r'; u16::MAX as usize]),
@@ -192,7 +192,7 @@ fn boundary_protocol_roundtrip_extreme_fields() {
     let control_only = Packet {
         header: PacketHeader { cid: 1, pn: 2 },
         frames: vec![
-            Frame::Ack { largest_acked: 0, acked_pns: vec![] },
+            Frame::ack_from_pns(0, 0, &[]),
             Frame::ConnectionClose { error_code: 0, reason: Bytes::new() },
         ],
     };
@@ -237,7 +237,7 @@ fn boundary_protocol_rejects_truncation_and_oversized_frames() {
 
     let mut truncated_ack = vec![0u8; PACKET_HEADER_LEN];
     truncated_ack.push(FRAME_TYPE_ACK);
-    truncated_ack.extend_from_slice(&[0u8; 9]);
+    truncated_ack.extend_from_slice(&[0u8; 3]);
     assert_eq!(Packet::decode(&truncated_ack), Err(ProtocolError::TruncatedFrame));
 
     let mut truncated_close = vec![0u8; PACKET_HEADER_LEN];
@@ -271,11 +271,18 @@ fn boundary_protocol_rejects_truncation_and_oversized_frames() {
 
     let oversized_acks = Packet {
         header: PacketHeader { cid: 1, pn: 1 },
-        frames: vec![Frame::Ack { largest_acked: 0, acked_pns: vec![0; u16::MAX as usize + 1] }],
+        frames: vec![Frame::Ack {
+            largest_acked: 1000,
+            ack_delay_us: 0,
+            first_range: 0,
+            ranges: vec![spate_udp::protocol::AckRange { gap: 0, len: 0 }; u8::MAX as usize + 1],
+            bitmap: None,
+            truncated: false,
+        }],
     };
     assert_eq!(
         oversized_acks.encode(&mut BytesMut::new()),
-        Err(ProtocolError::TooManyAckedPns(u16::MAX as usize + 1))
+        Err(ProtocolError::TooManyAckedPns(u8::MAX as usize + 1))
     );
 
     let oversized_close = Packet {
@@ -319,7 +326,7 @@ fn boundary_protocol_fuzz_decode_never_panics_and_roundtrips() {
         header: PacketHeader { cid: 7, pn: 1 },
         frames: vec![
             Frame::Stream { stream_id: 1, offset: 0, data: Bytes::from_static(b"fuzz") },
-            Frame::Ack { largest_acked: 1, acked_pns: vec![1] },
+            Frame::ack_from_pns(1, 0, &[1]),
         ],
     };
     let mut encoded = BytesMut::new();
@@ -346,7 +353,7 @@ async fn boundary_invalid_udp_datagrams_do_not_disturb_live_connection() {
         let cid = 0xB001_u64;
 
         let conn = client.connect(addr, cid).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"ok").await.expect("write ok");
         conn.flush().await.expect("flush ok");
 
@@ -397,9 +404,9 @@ async fn boundary_extreme_stream_ids_and_duplicate_stream_errors() {
         let conn = client.connect(addr, 0xB002).await.expect("client connect");
 
         let mut low = conn.open_stream(0).await.expect("open stream id 0");
-        let mut high = conn.open_stream(u64::MAX).await.expect("open stream id u64::MAX");
+        let mut high = conn.open_stream((1u64 << 62) - 4).await.expect("open stream id u64::MAX");
         assert_eq!(low.stream_id(), 0);
-        assert_eq!(high.stream_id(), u64::MAX);
+        assert_eq!(high.stream_id(), (1u64 << 62) - 4);
         let duplicate = conn.open_stream(0).await.expect_err("duplicate stream id must fail");
         assert_eq!(duplicate.kind(), ErrorKind::AlreadyExists);
 
@@ -411,7 +418,7 @@ async fn boundary_extreme_stream_ids_and_duplicate_stream_errors() {
                 streams.insert(stream.stream_id(), stream);
             }
             let mut low = streams.remove(&0).expect("stream id 0 arrived");
-            let mut high = streams.remove(&u64::MAX).expect("stream id u64::MAX arrived");
+            let mut high = streams.remove(&((1u64 << 62) - 4)).expect("stream id u64::MAX arrived");
             let (mut low_data, mut high_data) = (Vec::new(), Vec::new());
             let (a, b) =
                 tokio::join!(low.read_to_end(&mut low_data), high.read_to_end(&mut high_data));
@@ -456,7 +463,7 @@ async fn boundary_stream_read_write_and_eof_edges() {
             (server, data, empty_data)
         });
 
-        let mut stream = conn.open_stream(1).await.expect("open stream 1");
+        let mut stream = conn.open_stream(0).await.expect("open stream 1");
         assert_eq!(stream.write(&[]).await.expect("empty write"), 0);
         let mut zero_buf = [];
         assert_eq!(stream.read(&mut zero_buf).await.expect("zero-length read"), 0);
@@ -474,7 +481,7 @@ async fn boundary_stream_read_write_and_eof_edges() {
         let mut eof_buf = [0u8; 4];
         assert_eq!(stream.read(&mut eof_buf).await.expect("read after EOF"), 0);
 
-        let mut empty_stream = conn.open_stream(2).await.expect("open stream 2");
+        let mut empty_stream = conn.open_stream(4).await.expect("open stream 2");
         empty_stream.finish().await.expect("finish empty stream 2");
         conn.flush().await.expect("flush stream 2");
         let mut empty_reply = Vec::new();
@@ -508,7 +515,7 @@ async fn boundary_large_payload_and_backpressure_integrity() {
         });
 
         let conn = client.connect(addr, 0xB004).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(&payload).await.expect("write 1 MiB");
         stream.finish().await.expect("finish");
         conn.flush().await.expect("flush 1 MiB");

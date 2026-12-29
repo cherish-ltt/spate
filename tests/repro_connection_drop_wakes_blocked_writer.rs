@@ -5,11 +5,12 @@
 //! 缺陷跟踪：https://github.com/cherish-ltt/spate/issues/25
 
 use std::io::ErrorKind;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use spate_udp::{Connection, Endpoint, EndpointConfig, Stream};
 use tokio::io::AsyncWriteExt;
-use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -28,7 +29,7 @@ async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
     }
 }
 
-fn small_budget_config() -> EndpointConfig {
+fn small_budget_config_with_blackhole(blackhole: Arc<AtomicBool>) -> EndpointConfig {
     EndpointConfig {
         global_buffer_bytes: 128 * 1024,
         send_budget_ratio: 50,
@@ -37,8 +38,26 @@ fn small_budget_config() -> EndpointConfig {
         max_conn_recv_bytes: Some(SEND_BUDGET),
         idle_timeout: Some(Duration::from_secs(30)),
         log_migrations: false,
+        outbound_filter: Some(Arc::new(move |_, _| !blackhole.load(Ordering::Relaxed))),
         ..EndpointConfig::default()
     }
+}
+
+async fn connect_then_blackhole(cid: u64) -> (Endpoint, Endpoint, Connection, Connection) {
+    let blackhole = Arc::new(AtomicBool::new(false));
+    let server = Endpoint::bind("127.0.0.1:0").await.expect("bind server");
+    let server_addr = server.local_addr().expect("server addr");
+    let client = Endpoint::bind_with_config(
+        "127.0.0.1:0",
+        small_budget_config_with_blackhole(blackhole.clone()),
+    )
+    .await
+    .expect("bind client");
+    let conn = client.connect(server_addr, cid).await.expect("connect");
+    let srv_conn = server.accept().await.expect("accept");
+    // Silence all outbound 1-RTT data packets so the send budget fills and never receives ACKs.
+    blackhole.store(true, Ordering::Relaxed);
+    (server, client, conn, srv_conn)
 }
 
 fn spawn_blocked_writer(stream: Stream) -> JoinHandle<std::io::Result<()>> {
@@ -74,19 +93,15 @@ async fn expect_broken_pipe(mut task: JoinHandle<std::io::Result<()>>, what: &st
 #[tokio::test]
 async fn dropping_connection_wakes_writer_blocked_on_send_budget() {
     timeout(Duration::from_secs(10), async {
-        let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");
-        let raw_addr = raw.local_addr().expect("raw addr");
-        let client =
-            Endpoint::bind_with_config("127.0.0.1:0", small_budget_config()).await.expect("bind");
-        let conn = client.connect(raw_addr, 0xE301).await.expect("connect");
-        let stream = conn.open_stream(1).await.expect("open stream");
+        let (server, client, conn, _srv_conn) = connect_then_blackhole(0xE301).await;
+        let stream = conn.open_stream(0).await.expect("open stream");
         let task = spawn_blocked_writer(stream);
         wait_writer_blocked(&conn, &task).await;
 
         drop(conn);
         expect_broken_pipe(task, "dropping Connection").await;
         client.close().await;
-        drop(raw);
+        server.close().await;
     })
     .await
     .expect("connection drop blocked writer repro timed out");
@@ -95,13 +110,9 @@ async fn dropping_connection_wakes_writer_blocked_on_send_budget() {
 #[tokio::test]
 async fn dropping_one_connection_clone_keeps_blocked_writer_alive_until_last_handle() {
     timeout(Duration::from_secs(10), async {
-        let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");
-        let raw_addr = raw.local_addr().expect("raw addr");
-        let client =
-            Endpoint::bind_with_config("127.0.0.1:0", small_budget_config()).await.expect("bind");
-        let conn = client.connect(raw_addr, 0xE302).await.expect("connect");
+        let (server, client, conn, _srv_conn) = connect_then_blackhole(0xE302).await;
         let conn_keep = conn.clone();
-        let stream = conn.open_stream(1).await.expect("open stream");
+        let stream = conn.open_stream(0).await.expect("open stream");
         let task = spawn_blocked_writer(stream);
         wait_writer_blocked(&conn, &task).await;
 
@@ -114,7 +125,7 @@ async fn dropping_one_connection_clone_keeps_blocked_writer_alive_until_last_han
         drop(conn_keep);
         expect_broken_pipe(task, "dropping last Connection clone").await;
         client.close().await;
-        drop(raw);
+        server.close().await;
     })
     .await
     .expect("connection clone drop blocked writer test timed out");
@@ -123,13 +134,9 @@ async fn dropping_one_connection_clone_keeps_blocked_writer_alive_until_last_han
 #[tokio::test]
 async fn dropping_connection_wakes_multiple_streams_blocked_on_send_budget() {
     timeout(Duration::from_secs(10), async {
-        let raw = UdpSocket::bind("127.0.0.1:0").await.expect("bind raw peer");
-        let raw_addr = raw.local_addr().expect("raw addr");
-        let client =
-            Endpoint::bind_with_config("127.0.0.1:0", small_budget_config()).await.expect("bind");
-        let conn = client.connect(raw_addr, 0xE303).await.expect("connect");
-        let stream1 = conn.open_stream(1).await.expect("open stream 1");
-        let stream2 = conn.open_stream(2).await.expect("open stream 2");
+        let (server, client, conn, _srv_conn) = connect_then_blackhole(0xE303).await;
+        let stream1 = conn.open_stream(0).await.expect("open stream 1");
+        let stream2 = conn.open_stream(4).await.expect("open stream 2");
         let task1 = spawn_blocked_writer(stream1);
         wait_writer_blocked(&conn, &task1).await;
         let task2 = spawn_blocked_writer(stream2);
@@ -142,7 +149,7 @@ async fn dropping_connection_wakes_multiple_streams_blocked_on_send_budget() {
         expect_broken_pipe(task1, "dropping Connection with two blocked streams").await;
         expect_broken_pipe(task2, "dropping Connection with two blocked streams").await;
         client.close().await;
-        drop(raw);
+        server.close().await;
     })
     .await
     .expect("connection drop multi-stream blocked writer test timed out");

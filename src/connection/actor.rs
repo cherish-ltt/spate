@@ -199,6 +199,7 @@ struct ConnectionActor {
     local_ack_delay_exp: u8,
     local_initial_stream_data: u64,
     peer_ack_delay_exp: u8,
+    peer_max_ack_delay: Duration,
     peer_initial_stream_data_bidi_local: u64,
     peer_initial_stream_data_bidi_remote: u64,
     peer_initial_stream_data_uni: u64,
@@ -385,12 +386,14 @@ impl ConnectionActor {
             },
         };
         let initial_max_cwnd = config.max_inflight_bytes.unwrap_or(AUTO_TUNE_BASE_BYTES);
-        let reliability = ReliabilityState::new(
+        let mut reliability = ReliabilityState::new(
             config.initial_cwnd_bytes,
             config.min_cwnd_bytes,
             initial_max_cwnd,
             config.fast_loss_threshold,
         );
+        let initial_peer_max_ack_delay = config.ack_delay;
+        reliability.set_peer_max_ack_delay(initial_peer_max_ack_delay);
         let pmtu = PmtuState::new(config.max_chunk_size);
         metrics.cwnd_bytes.store(reliability.cwnd_bytes(), Ordering::Relaxed);
         metrics.pmtu_chunk_size.store(pmtu.chunk_size, Ordering::Relaxed);
@@ -407,6 +410,7 @@ impl ConnectionActor {
             local_ack_delay_exp,
             local_initial_stream_data: initial_recv_window,
             peer_ack_delay_exp: 3,
+            peer_max_ack_delay: initial_peer_max_ack_delay,
             peer_initial_stream_data_bidi_local: INITIAL_PEER_STREAM_WINDOW,
             peer_initial_stream_data_bidi_remote: INITIAL_PEER_STREAM_WINDOW,
             peer_initial_stream_data_uni: INITIAL_PEER_STREAM_WINDOW,
@@ -515,6 +519,8 @@ impl ConnectionActor {
                 self.peer_initial_stream_data_bidi_remote = tp.initial_max_stream_data_bidi_remote;
                 self.peer_initial_stream_data_uni = tp.initial_max_stream_data_uni;
                 self.peer_ack_delay_exp = tp.ack_delay_exponent;
+                self.peer_max_ack_delay = Duration::from_millis(tp.max_ack_delay_ms.min(16_383));
+                self.reliability.set_peer_max_ack_delay(self.peer_max_ack_delay);
                 if tp.initial_max_streams_bidi > 0 {
                     self.peer_max_streams_bidi = tp.initial_max_streams_bidi;
                 }
@@ -620,8 +626,8 @@ impl ConnectionActor {
             return true;
         }
         if self.reliability.inflight_len() > 0 {
-            let ack_delay = self.config.ack_delay;
-            let pto = self.reliability.pto_timeout(self.config.rto, ack_delay);
+            let peer_ack_delay = self.peer_max_ack_delay;
+            let pto = self.reliability.pto_timeout(self.config.rto, peer_ack_delay);
             self.pmtu.check_timeout(now, pto);
             let has_srtt = self.reliability.srtt().is_some();
             // 1. Standard RFC 9002 RACK time-based loss detection for pn < largest_acked.
@@ -657,7 +663,7 @@ impl ConnectionActor {
                 }
             } else if has_srtt {
                 // 3. TLP single tail probe when idle at tail before PTO expires.
-                let tlp_probe = self.reliability.collect_tail_probe_queued(now, ack_delay);
+                let tlp_probe = self.reliability.collect_tail_probe_queued(now, peer_ack_delay);
                 if self.reliability.take_handshake_done_lost() {
                     self.quic.on_handshake_done_lost();
                     self.flush_pending_acks(now).await;
@@ -790,7 +796,7 @@ impl ConnectionActor {
                 ack_timer_armed = true;
             }
 
-            let ack_delay = self.config.ack_delay;
+            let peer_ack_delay = self.peer_max_ack_delay;
             let pacing_deadline = self.pacing_deadline(now);
             let loss_time_deadline = self.reliability.next_loss_time();
             let pto_anchor = if self.reliability.srtt().is_some() {
@@ -798,12 +804,12 @@ impl ConnectionActor {
             } else {
                 self.reliability.inflight_packets.first_key_value().map(|(_, e)| e.sent_at)
             };
-            let pto_deadline =
-                pto_anchor.map(|t| t + self.reliability.pto_timeout(self.config.rto, ack_delay));
+            let pto_deadline = pto_anchor
+                .map(|t| t + self.reliability.pto_timeout(self.config.rto, peer_ack_delay));
             let tlp_deadline = if self.reliability.tlp_probe_done {
                 None
             } else {
-                self.reliability.tlp_timeout(ack_delay).and_then(|tlp| {
+                self.reliability.tlp_timeout(peer_ack_delay).and_then(|tlp| {
                     self.reliability.inflight_packets.last_key_value().map(|(_, e)| e.sent_at + tlp)
                 })
             };

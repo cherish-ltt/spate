@@ -13,8 +13,10 @@ use crate::protocol::{
 
 pub(super) const MAX_ACK_RANGES: usize = 128;
 const MAX_QUIC_ACK_RANGES: usize = 512;
-const RECV_WINDOW_WORDS: usize = 64;
-const RECV_WINDOW_BITS: usize = RECV_WINDOW_WORDS * 64; // 4096 PNs
+const RECV_WINDOW_WORDS: usize = 256;
+const RECV_WINDOW_BITS: usize = RECV_WINDOW_WORDS * 64; // 16384 PNs
+const DEFAULT_PEER_MAX_ACK_DELAY: Duration = Duration::from_millis(25);
+const MAX_PEER_MAX_ACK_DELAY: Duration = Duration::from_millis(16_383);
 const MAX_RETX_ALIASES: usize = 4096;
 const DEFAULT_PKT_THRESH: u64 = 3;
 const MAX_REORDER_PKT_THRESH: u64 = 4096;
@@ -150,8 +152,8 @@ pub(super) enum PtoMode {
     InitialProbe,
 }
 
-/// Fixed-size 4096-bit sliding reception window (zero heap allocation).
-/// Bit `i` (`0..4096`) represents packet number `largest - i`.
+/// Fixed-size 16384-bit sliding reception window (zero heap allocation, 2 KiB inline).
+/// Bit `i` (`0..16384`) represents packet number `largest - i`.
 #[derive(Debug)]
 struct RecvPnWindow {
     largest: u64,
@@ -176,6 +178,15 @@ struct AckSnapshot {
 impl RecvPnWindow {
     #[inline]
     fn shift_left(&mut self, shift: u64) {
+        if shift == 1 {
+            let mut carry = 0u64;
+            for w in &mut self.words {
+                let next_carry = *w >> 63;
+                *w = (*w << 1) | carry;
+                carry = next_carry;
+            }
+            return;
+        }
         if shift >= RECV_WINDOW_BITS as u64 {
             self.words = [0; RECV_WINDOW_WORDS];
             return;
@@ -332,14 +343,13 @@ impl RecvPnWindow {
 
     /// Extracts a non-destructive RFC 9000 §19.3 `ACK (0x02)` snapshot using exact QUIC VarInt
     /// length accounting (`crate::quic::varint::encoded_len`), filling up to `MAX_QUIC_ACK_RANGES`
-    /// ranges within `max_bytes` so heavy reordering (e.g. 15% across a large cwnd) is not
-    /// prematurely truncated at 128 ranges.
+    /// ranges within `max_bytes`. Returns `(largest, first_range, range_cnt, truncated)`.
     fn build_quic_snapshot(
         &self,
         max_bytes: usize,
         ack_delay_encoded: u64,
         ranges_out: &mut [AckRange; MAX_QUIC_ACK_RANGES],
-    ) -> Option<(u64, u64, usize)> {
+    ) -> Option<(u64, u64, usize, bool)> {
         if !self.has_any {
             return None;
         }
@@ -357,10 +367,15 @@ impl RecvPnWindow {
         let mut used = base_header;
         let mut pos = ones;
         let mut range_cnt = 0usize;
+        let mut truncated = false;
 
-        while pos < RECV_WINDOW_BITS && range_cnt < MAX_QUIC_ACK_RANGES {
+        while pos < RECV_WINDOW_BITS {
             let zeros = self.count_zeros_from(pos);
             if pos + zeros >= RECV_WINDOW_BITS {
+                break;
+            }
+            if range_cnt >= MAX_QUIC_ACK_RANGES {
+                truncated = true;
                 break;
             }
             let gap = (zeros - 1) as u64;
@@ -376,10 +391,11 @@ impl RecvPnWindow {
                 used += pair_len;
                 pos = next_pos + run;
             } else {
+                truncated = true;
                 break;
             }
         }
-        Some((largest, first_range, range_cnt))
+        Some((largest, first_range, range_cnt, truncated))
     }
 }
 
@@ -424,6 +440,8 @@ pub struct ReliabilityState {
     largest_acked_sent_at: Option<Instant>,
     largest_acked_at: Option<Instant>,
     peer_ack_delay_est: Duration,
+    peer_max_ack_delay: Duration,
+    fast_lane_ack_pending: bool,
     clean_acks_since_reorder: u64,
     spurious_losses: u64,
     srtt: Option<Duration>,
@@ -487,9 +505,22 @@ impl ReliabilityState {
             fast_loss_threshold,
             pkt_thresh,
             reo_wnd_num: INITIAL_REO_WND_NUM,
+            peer_max_ack_delay: DEFAULT_PEER_MAX_ACK_DELAY,
             bbr: BbrState::new(cwnd_bytes),
             ..Self::default()
         }
+    }
+
+    /// Updates the peer's advertised `max_ack_delay` transport parameter (RFC 9000 §18.2).
+    #[inline]
+    pub(crate) fn set_peer_max_ack_delay(&mut self, max_ack_delay: Duration) {
+        self.peer_max_ack_delay = max_ack_delay.min(MAX_PEER_MAX_ACK_DELAY);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn peer_max_ack_delay(&self) -> Duration {
+        self.peer_max_ack_delay
     }
 
     pub fn alloc_pn(&mut self) -> u64 {
@@ -923,7 +954,9 @@ impl ReliabilityState {
         let mut ranges = [AckRange { gap: 0, len: 0 }; MAX_ACK_RANGES];
         let AckSnapshot { largest, first_range, range_cnt, bitmap, truncated } =
             self.recv_window.build_snapshot(MAX_ACK_RANGES, budget, ack_delay_us, &mut ranges)?;
-        self.ack_needed = false;
+        if !truncated {
+            self.ack_needed = false;
+        }
         self.ack_eliciting_since_ack = 0;
 
         let mut flags = 0u8;
@@ -953,8 +986,10 @@ impl ReliabilityState {
         Some(pos)
     }
 
-    /// Encodes a standard RFC 9000 §19.3 `ACK (0x02)` frame directly into `out` from the 4096-bit
+    /// Encodes a standard RFC 9000 §19.3 `ACK (0x02)` frame directly into `out` from the 16384-bit
     /// receive window without heap allocation. Returns `true` if an ACK frame was written.
+    /// If the ACK ranges were truncated by `max_bytes` or `MAX_QUIC_ACK_RANGES`, `ack_needed` is
+    /// preserved so subsequent ACKs continue confirming uncovered gaps.
     pub(crate) fn encode_quic_ack(
         &mut self,
         now: Instant,
@@ -970,12 +1005,14 @@ impl ReliabilityState {
         });
         let ack_delay_encoded = ack_delay_us >> ack_delay_exponent.min(20);
         let mut ranges = [AckRange { gap: 0, len: 0 }; MAX_QUIC_ACK_RANGES];
-        let Some((largest, first_range, range_cnt)) =
+        let Some((largest, first_range, range_cnt, truncated)) =
             self.recv_window.build_quic_snapshot(max_bytes, ack_delay_encoded, &mut ranges)
         else {
             return false;
         };
-        self.ack_needed = false;
+        if !truncated {
+            self.ack_needed = false;
+        }
         self.ack_eliciting_since_ack = 0;
         crate::quic::frame::encode_ack(
             out,
@@ -1004,7 +1041,9 @@ impl ReliabilityState {
         let mut ranges = [AckRange { gap: 0, len: 0 }; MAX_ACK_RANGES];
         let AckSnapshot { largest: largest_acked, first_range, range_cnt, bitmap, truncated } =
             self.recv_window.build_snapshot(max_ranges, usize::MAX, ack_delay_us, &mut ranges)?;
-        self.ack_needed = false;
+        if !truncated {
+            self.ack_needed = false;
+        }
         self.ack_eliciting_since_ack = 0;
         Some(Frame::Ack {
             largest_acked,
@@ -1265,8 +1304,14 @@ impl ReliabilityState {
         let (low, high) = (*range.start(), *range.end());
         let mut scratch = std::mem::take(&mut self.scan_scratch);
         scratch.clear();
-        scratch.extend(self.inflight_packets.range(low..=high).map(|(&pn, _)| pn));
-        if !self.retx_aliases.is_empty() {
+        if let Some((&first_in, _)) = self.inflight_packets.first_key_value()
+            && high >= first_in
+        {
+            scratch.extend(self.inflight_packets.range(low..=high).map(|(&pn, _)| pn));
+        }
+        if let Some((&first_al, _)) = self.retx_aliases.first_key_value()
+            && high >= first_al
+        {
             scratch.extend(self.retx_aliases.range(low..=high).map(|(&pn, _)| pn));
         }
         for pn in scratch.drain(..) {
@@ -1304,8 +1349,7 @@ impl ReliabilityState {
         let is_new_largest = largest_acked >= prev_largest_pn;
         self.largest_acked_pn = prev_largest_pn.max(largest_acked);
         if ack.ack_delay_us > 0 {
-            let sample_delay =
-                Duration::from_micros(ack.ack_delay_us).min(Duration::from_millis(25));
+            let sample_delay = Duration::from_micros(ack.ack_delay_us).min(self.peer_max_ack_delay);
             self.peer_ack_delay_est = if self.peer_ack_delay_est.is_zero() {
                 sample_delay
             } else {
@@ -1316,16 +1360,26 @@ impl ReliabilityState {
         let mut acc = AckRetireAcc::default();
         let mut probe_acked = false;
 
+        let min_tracked_pn = match (
+            self.inflight_packets.first_key_value().map(|(&pn, _)| pn),
+            self.retx_aliases.first_key_value().map(|(&pn, _)| pn),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+
         let mut low = largest_acked.saturating_sub(ack.first_range);
         if probe_pn.is_some_and(|p| p >= low && p <= largest_acked) {
             probe_acked = true;
         }
-        self.retire_pn_range(
-            low..=largest_acked,
-            (largest_acked, adaptive, now, prev_floor),
-            prev_largest,
-            &mut acc,
-        );
+        if min_tracked_pn.is_some_and(|min_pn| largest_acked >= min_pn) {
+            self.retire_pn_range(
+                low..=largest_acked,
+                (largest_acked, adaptive, now, prev_floor),
+                prev_largest,
+                &mut acc,
+            );
+        }
 
         for r in ack.ranges {
             let Some(high) = low.checked_sub(r.gap.saturating_add(2)) else {
@@ -1335,12 +1389,16 @@ impl ReliabilityState {
             if probe_pn.is_some_and(|p| p >= low && p <= high) {
                 probe_acked = true;
             }
-            self.retire_pn_range(
-                low..=high,
-                (largest_acked, adaptive, now, prev_floor),
-                prev_largest,
-                &mut acc,
-            );
+            if min_tracked_pn.is_some_and(|min_pn| high >= min_pn) {
+                self.retire_pn_range(
+                    low..=high,
+                    (largest_acked, adaptive, now, prev_floor),
+                    prev_largest,
+                    &mut acc,
+                );
+            } else if !ack.truncated && probe_pn.is_none() {
+                break;
+            }
         }
 
         let mut lowest_covered = low;
@@ -1384,7 +1442,19 @@ impl ReliabilityState {
         // Strict RFC 9002: only update RTT when `largest_acked` itself was newly acknowledged.
         if let Some(sent_at) = acc.largest_sent_at {
             let raw_rtt = now.saturating_duration_since(sent_at);
-            self.update_rtt(raw_rtt, Duration::from_micros(ack.ack_delay_us));
+            // Detect a genuine bimodal reorder fast-lane arrival: `raw_rtt` plunging well below
+            // the previously established physical propagation `min_rtt` cannot happen from queue
+            // draining on an ordered link (where `raw_rtt >= min_rtt`).
+            if adaptive
+                && self
+                    .min_rtt
+                    .is_some_and(|prev_min| raw_rtt.saturating_mul(4) < prev_min.saturating_mul(3))
+            {
+                self.fast_lane_ack_pending = true;
+            }
+            let capped_ack_delay =
+                Duration::from_micros(ack.ack_delay_us).min(self.peer_max_ack_delay);
+            self.update_rtt(raw_rtt, capped_ack_delay);
             if is_new_largest {
                 self.largest_acked_sent_at = Some(sent_at);
                 self.largest_acked_at = Some(now);
@@ -1614,28 +1684,26 @@ impl ReliabilityState {
         now: Instant,
         adaptive: bool,
     ) -> Vec<QueuedRetx> {
+        let fast_lane_ack = adaptive && std::mem::take(&mut self.fast_lane_ack_pending);
+        if self.largest_acked_pn == 0
+            || self
+                .inflight_packets
+                .first_key_value()
+                .is_none_or(|(&first_pn, _)| first_pn >= self.largest_acked_pn)
+        {
+            return Vec::new();
+        }
         let loss_delay = if adaptive { self.loss_delay() } else { None };
         let floor = self.ack_coverage_floor;
-        // RFC 8985 §6.1: once real path reordering is observed and RACK `loss_delay` is available,
-        // switch to bandwidth-invariant time-based loss detection instead of a packet-count gap
-        // threshold (which scales linearly with cwnd * bandwidth and triggers storms under reorder).
-        // Ordered links (no reordering observed) keep the fast 3-packet threshold intact.
-        // Even before `reordering_active()` is armed, if `largest_acked` arrived in ~RTT/2 due to
-        // a bimodal reorder fast-lane (or handshake RTT was seeded from a fast-lane sample), any
-        // packet declared lost solely by packet-count threshold must still be older than
-        // `srtt * 3 / 4` (when `srtt` is known) so an entire first-RTT burst cannot be spuriously
-        // retransmitted at T = 0.5 RTT before the normal-lane packets arrive at T = 1.0 RTT.
+        // RFC 8985 §6.1 / RFC 9002 §6.1:
+        // - Ordered links (no reordering observed) use standard 3-packet fast retransmit.
+        //   Guard only against sub-propagation fast-lane arrivals (`min_rtt * 5 / 8`) rather than
+        //   `0.75 * srtt`, which falsely stalls ordered-link fast retx whenever queuing inflates `srtt`.
+        // - Once real path reordering is observed (or a genuine sub-`min_rtt` fast-lane sample just
+        //   arrived) and RACK `loss_delay` is available, switch to bandwidth-invariant time-based
+        //   loss detection to prevent reordering storms.
         let min_age_for_pkt_loss =
-            if adaptive { self.srtt.map(|s| s.saturating_mul(3) / 4) } else { None };
-        // Also when `largest_acked` was just sampled with an RTT significantly below `srtt`
-        // (e.g. a fast-lane reordered packet arriving in RTT/2 while normal packets take RTT),
-        // defer packet-threshold loss until `loss_delay` expires so the entire initial burst is
-        // not falsely declared lost on the very first bimodal reorder wave.
-        let fast_lane_ack = adaptive
-            && matches!(
-                (self.latest_rtt, self.srtt),
-                (Some(l), Some(s)) if l.saturating_mul(4) < s.saturating_mul(3)
-            );
+            if adaptive { self.min_rtt.map(|m| m.saturating_mul(5) / 8) } else { None };
         let pkt_thresh =
             if adaptive && (self.reordering_active() || fast_lane_ack) && loss_delay.is_some() {
                 None
@@ -1660,11 +1728,11 @@ impl ReliabilityState {
         };
         let mut lost_pns = std::mem::take(&mut self.scan_scratch);
         lost_pns.clear();
-        // `inflight_packets` is a BTreeMap keyed by PN, so `lost_pns` is naturally ordered
-        // oldest-first (earliest stream gap first) to minimize HoL blocking.
+        // `inflight_packets` is a BTreeMap keyed by PN, so scanning `..largest_acked_pn` naturally
+        // visits only eligible packets oldest-first (skipping all newer in-flight packets >= largest_acked_pn).
         lost_pns.extend(
             self.inflight_packets
-                .iter()
+                .range(..self.largest_acked_pn)
                 .filter(|&(&pn, e)| is_lost(pn, e.sent_at))
                 .map(|(&pn, _)| pn),
         );
@@ -1717,8 +1785,12 @@ impl ReliabilityState {
             srtt
         };
         // RFC 9002 §6.2.1: PTO = smoothed_rtt + max(4 * rttvar, kGranularity) + max_ack_delay
+        // Also respect `peer_max_ack_delay` floored by our own estimate so a peer advertising a
+        // very small `max_ack_delay` (e.g. 2ms under scheduling jitter) does not trigger spurious
+        // PTOs on 0%-loss links.
+        let eff_ack_delay = ack_delay.max(self.peer_ack_delay_est);
         let base =
-            eff_srtt + self.rttvar.saturating_mul(4).max(Duration::from_millis(1)) + ack_delay;
+            eff_srtt + self.rttvar.saturating_mul(4).max(Duration::from_millis(1)) + eff_ack_delay;
         let shift = self.pto_backoff.min(6);
         let min_pto = Duration::from_micros(300).min(configured_rto);
         let max_pto = Duration::from_secs(10).max(configured_rto).max(base);
@@ -1732,7 +1804,8 @@ impl ReliabilityState {
         } else {
             srtt
         };
-        Some(eff_srtt + self.rttvar.saturating_mul(2) + ack_delay + Duration::from_micros(200))
+        let eff_ack_delay = ack_delay.max(self.peer_ack_delay_est);
+        Some(eff_srtt + self.rttvar.saturating_mul(2) + eff_ack_delay + Duration::from_micros(200))
     }
 
     pub(super) fn collect_tail_probe_queued(
@@ -1798,24 +1871,25 @@ impl ReliabilityState {
         timeout: Duration,
         mode: PtoMode,
     ) -> Vec<QueuedRetx> {
+        let limit = match mode {
+            PtoMode::InitialProbe => 1,
+            // RFC 9002 §6.2.4: PTO emits at most 1-2 probe packets (oldest gaps first),
+            // never bulk-retransmitting the entire in-flight window.
+            PtoMode::Adaptive => MAX_PTO_PROBES,
+            PtoMode::Rto => usize::MAX,
+        };
         let mut expired = std::mem::take(&mut self.scan_scratch);
         expired.clear();
         expired.extend(
             self.inflight_packets
                 .iter()
                 .filter(|(_, e)| now.saturating_duration_since(e.sent_at) >= timeout)
-                .map(|(&pn, _)| pn),
+                .map(|(&pn, _)| pn)
+                .take(limit),
         );
         if expired.is_empty() {
             self.scan_scratch = expired;
             return Vec::new();
-        }
-        match mode {
-            PtoMode::InitialProbe => expired.truncate(1),
-            // RFC 9002 §6.2.4: PTO emits at most 1-2 probe packets (oldest gaps first),
-            // never bulk-retransmitting the entire in-flight window.
-            PtoMode::Adaptive => expired.truncate(MAX_PTO_PROBES),
-            PtoMode::Rto => {},
         }
         let adaptive_pto = !matches!(mode, PtoMode::Rto);
         if adaptive_pto {

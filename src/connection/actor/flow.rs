@@ -562,7 +562,7 @@ impl ConnectionActor {
         } else if reset || self.flow_probe_at.is_none() {
             let initial = self
                 .reliability
-                .pto_timeout(self.config.rto, self.config.ack_delay)
+                .pto_timeout(self.config.rto, self.peer_max_ack_delay)
                 .min(FLOW_PROBE_MAX_BACKOFF);
             self.flow_probe_backoff = initial;
             self.flow_probe_at = Some(now.unwrap_or_else(Instant::now) + initial);

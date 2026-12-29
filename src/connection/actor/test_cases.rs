@@ -203,10 +203,10 @@ async fn feed_datagram(
         datagram: BytesMut::from(datagram.as_ref()),
     };
     let mut peer_close = None;
-    let (ooo, saw_ack, valid, _tls_err) =
+    let (dup, saw_ack, _pn_ooo, valid, _tls_err) =
         actor.handle_incoming_datagram(inbound, eof_streams, &mut peer_close, now);
     if saw_ack && peer_close.is_none() {
         actor.finish_batch_acks(now).await;
     }
-    (ooo, peer_close.is_some(), valid)
+    (dup, peer_close.is_some(), valid)
 }

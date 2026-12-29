@@ -25,8 +25,8 @@ impl ConnectionActor {
         let mut eof_streams = std::mem::take(&mut self.eof_scratch);
         eof_streams.clear();
         let prev_conn_ooo = self.conn_ooo_bytes;
-        let (mut saw_dup_data, mut saw_ack, mut pending, mut handled) =
-            (false, false, Some(batch), 0usize);
+        let (mut saw_dup_data, mut saw_ack, mut saw_pn_ooo, mut pending, mut handled) =
+            (false, false, false, Some(batch), 0usize);
         let mut peer_close = None;
         let mut tls_fail: Option<(u64, String)> = None;
         let (mut recv_pkts, mut recv_bytes) = (0u64, 0u64);
@@ -35,12 +35,13 @@ impl ConnectionActor {
             && let Some(mut batch) = pending.take().or_else(|| self.pkt_rx.try_recv().ok())
         {
             for inbound in batch.drain(..) {
-                let (dup_data, ack, valid, tls_err) =
+                let (dup_data, ack, pn_ooo, valid, tls_err) =
                     self.handle_incoming_datagram(inbound, &mut eof_streams, &mut peer_close, now);
                 recv_pkts += u64::from(valid > 0);
                 recv_bytes += valid as u64;
                 saw_dup_data |= dup_data;
                 saw_ack |= ack;
+                saw_pn_ooo |= pn_ooo;
                 handled += 1;
                 if let Some(err) = tls_err {
                     tls_fail = Some(err);
@@ -56,7 +57,6 @@ impl ConnectionActor {
             }
         }
         if recv_pkts > 0 {
-            self.last_activity = now;
             self.metrics.pkts_recv.fetch_add(recv_pkts, Ordering::Relaxed);
             self.metrics.bytes_recv.fetch_add(recv_bytes, Ordering::Relaxed);
         }
@@ -100,7 +100,10 @@ impl ConnectionActor {
         }
         let ooo_opened = prev_conn_ooo == 0 && self.conn_ooo_bytes > 0;
         let ooo_closed = prev_conn_ooo > 0 && self.conn_ooo_bytes == 0;
-        let ack_thresh = self.effective_ack_batch_threshold();
+        let ack_thresh = self.effective_ack_batch_threshold(saw_pn_ooo);
+        // Note: `conn_bytes_recvd` is only used to lower the initial ACK threshold during
+        // active data reception, so pure handshake packets without stream data still respect
+        // `ack_delay`.
         if !eof_streams.is_empty()
             || ooo_opened
             || ooo_closed
@@ -124,8 +127,17 @@ impl ConnectionActor {
     }
 
     #[inline]
-    fn effective_ack_batch_threshold(&self) -> usize {
+    fn effective_ack_batch_threshold(&self, saw_pn_ooo: bool) -> usize {
         let base = self.config.ack_batch_threshold.max(1);
+        if saw_pn_ooo {
+            return base.min(2);
+        }
+        if self.conn_ooo_bytes > 0 {
+            return base;
+        }
+        if self.conn_bytes_recvd > 0 && self.conn_bytes_recvd < 256 * 1024 {
+            return base.min(2);
+        }
         if self.recv_conn_window >= 8 * 1024 * 1024 { base.max(16) } else { base }
     }
 
@@ -206,7 +218,7 @@ impl ConnectionActor {
             }
         }
         let previous = self.pmtu.chunk_size;
-        let probe_timeout = self.reliability.pto_timeout(self.config.rto, self.config.ack_delay);
+        let probe_timeout = self.reliability.pto_timeout(self.config.rto, self.peer_max_ack_delay);
         let probe_pkt_thresh = self.reliability.pmtu_probe_pkt_thresh();
         self.pmtu.on_ack(largest_acked, probe_acked, newly, (now, probe_timeout, probe_pkt_thresh));
         if self.pmtu.chunk_size != previous {
@@ -242,17 +254,18 @@ impl ConnectionActor {
         eof_streams: &mut Vec<u64>,
         peer_close: &mut Option<CloseInfo>,
         now: Instant,
-    ) -> (bool, bool, usize, Option<(u64, String)>) {
+    ) -> (bool, bool, bool, usize, Option<(u64, String)>) {
         let InboundDatagram { src_addr, socket_idx, connected, datagram: mut work } = inbound;
         let dg_len = work.len();
         if dg_len == 0 {
-            return (false, false, 0, None);
+            return (false, false, false, 0, None);
         }
         self.quic.record_udp_bytes_received(dg_len);
 
         let mut offset = 0usize;
         let mut saw_dup = false;
         let mut saw_ack = false;
+        let mut saw_pn_ooo = false;
         let mut any_valid = false;
 
         while offset < work.len() {
@@ -285,13 +298,13 @@ impl ConnectionActor {
                                     error_code: code.min(u64::from(u16::MAX)) as u16,
                                     reason: Bytes::from(reason),
                                 });
-                                return (saw_dup, saw_ack, dg_len, None);
+                                return (saw_dup, saw_ack, saw_pn_ooo, dg_len, None);
                             }
                         },
                         Err(msg) => {
                             // RFC 9001 §4.8: TLS alert code mapped into CRYPTO_ERROR (0x0100 + alert).
                             let code = 0x0100u64 + u64::from(self.quic.tls_alert.unwrap_or(80));
-                            return (saw_dup, saw_ack, dg_len, Some((code, msg)));
+                            return (saw_dup, saw_ack, saw_pn_ooo, dg_len, Some((code, msg)));
                         },
                     }
                 },
@@ -305,7 +318,6 @@ impl ConnectionActor {
                         break;
                     };
                     any_valid = true;
-                    self.last_activity = now;
                     // Short Header packets extend to the end of the UDP datagram (RFC 9000 §12.2);
                     // freeze `work` directly on the common offset==0 path to skip atomic refcount split.
                     let (frozen, pt_abs) = if offset == 0 && pkt_end == work.len() {
@@ -320,6 +332,8 @@ impl ConnectionActor {
                     let mut data_dropped = false;
                     let mut ack_only = true;
                     let mut saw_path_challenge = false;
+                    let mut saw_non_dup_handshake_done = false;
+                    let already_confirmed = self.quic.handshake_confirmed;
 
                     while let Ok(Some(frame)) = qframe::decode_next_frame(&frozen, &mut cursor) {
                         if frame.is_ack_eliciting() {
@@ -330,6 +344,13 @@ impl ConnectionActor {
                             qframe::DecodedFrame::Ack { .. } | qframe::DecodedFrame::Padding
                         ) {
                             ack_only = false;
+                        }
+                        if !matches!(
+                            frame,
+                            qframe::DecodedFrame::HandshakeDone | qframe::DecodedFrame::Padding
+                        ) || !already_confirmed
+                        {
+                            saw_non_dup_handshake_done = true;
                         }
                         match frame {
                             qframe::DecodedFrame::Padding
@@ -429,7 +450,13 @@ impl ConnectionActor {
                                 if let Err(msg) = self.quic.on_app_crypto(coff, data) {
                                     let code =
                                         0x0100u64 + u64::from(self.quic.tls_alert.unwrap_or(80));
-                                    return (saw_dup, saw_ack, dg_len, Some((code, msg)));
+                                    return (
+                                        saw_dup,
+                                        saw_ack,
+                                        saw_pn_ooo,
+                                        dg_len,
+                                        Some((code, msg)),
+                                    );
                                 }
                             },
                             qframe::DecodedFrame::PathChallenge(token) => {
@@ -455,6 +482,9 @@ impl ConnectionActor {
                         }
                     }
 
+                    if saw_non_dup_handshake_done {
+                        self.last_activity = now;
+                    }
                     if (!ack_only || saw_path_challenge)
                         && pn >= self.reliability.largest_received_pn
                     {
@@ -462,7 +492,7 @@ impl ConnectionActor {
                     }
                     if peer_close.is_none() && !data_dropped {
                         if is_ack_eliciting {
-                            self.reliability.on_ack_eliciting_received_at(pn, now);
+                            saw_pn_ooo |= self.reliability.on_ack_eliciting_received_at(pn, now);
                         } else {
                             self.reliability.on_non_ack_eliciting_received_at(pn, now);
                         }
@@ -475,7 +505,7 @@ impl ConnectionActor {
             offset = pkt_end;
         }
 
-        (saw_dup, saw_ack, if any_valid { dg_len } else { 0 }, None)
+        (saw_dup, saw_ack, saw_pn_ooo, if any_valid { dg_len } else { 0 }, None)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1145,3 +1145,195 @@ fn spurious_loss_rolls_back_bbr_loss_ewma_and_inflight_hi() {
     assert!(bbr.inflight_hi().is_none(), "spurious loss rollback must clear false inflight_hi");
     assert_eq!(bbr.mode(), mode_before, "spurious loss rollback must restore prior BBR mode");
 }
+
+#[test]
+fn recv_window_16384_tracks_high_bdp_reordering_beyond_4096() {
+    let t0 = Instant::now();
+    let mut rx = ReliabilityState::new(1024 * 1024, 16 * 1024, 8 * 1024 * 1024, Some(3));
+    // Simulate a 500Mbps/100ms BDP window (~6000 packets) with a single hole 5500 PNs behind largest.
+    for pn in 1..=6000u64 {
+        if pn == 500 {
+            continue;
+        }
+        rx.on_ack_eliciting_received_at(pn, t0);
+    }
+    let mut wire = Vec::new();
+    assert!(rx.encode_quic_ack(t0, 1200, 3, &mut wire));
+    assert!(!rx.has_pending_acks(), "untruncated ACK should clear ack_needed");
+
+    let wire_bytes = Bytes::from(wire);
+    let mut slice = wire_bytes.as_ref();
+    let frame = crate::quic::frame::decode_next_frame(&wire_bytes, &mut slice)
+        .expect("decode ack")
+        .expect("ack frame present");
+    match frame {
+        crate::quic::frame::DecodedFrame::Ack { largest_acked, first_range, ranges, .. } => {
+            assert_eq!(largest_acked, 6000);
+            // first_range covers 501..=6000 -> length 5499
+            assert_eq!(first_range, 5499);
+            // one range after the single-packet gap at PN 500 covering 1..=499
+            assert_eq!(ranges.len(), 1);
+            assert_eq!(ranges[0].gap, 0);
+            assert_eq!(ranges[0].len, 498);
+        },
+        other => panic!("expected ACK frame, got {other:?}"),
+    }
+}
+
+#[test]
+fn truncated_quic_ack_preserves_ack_needed_for_followup_confirmation() {
+    let t0 = Instant::now();
+    let mut rx = ReliabilityState::new(1024 * 1024, 16 * 1024, 8 * 1024 * 1024, Some(3));
+    // Every even PN received across 600 PNs -> 300 disjoint ranges, which cannot fit into 64 bytes.
+    for pn in (2..=600u64).step_by(2) {
+        rx.on_ack_eliciting_received_at(pn, t0);
+    }
+    let mut small_wire = Vec::new();
+    assert!(rx.encode_quic_ack(t0, 64, 3, &mut small_wire));
+    assert!(
+        rx.has_pending_acks(),
+        "truncated QUIC ACK must preserve ack_needed so uncovered gaps keep getting confirmed"
+    );
+
+    // Once sufficient budget is available to cover all ranges without truncation, ack_needed clears.
+    let mut full_wire = Vec::new();
+    assert!(rx.encode_quic_ack(t0, 1200, 3, &mut full_wire));
+    assert!(!rx.has_pending_acks(), "untruncated QUIC ACK must clear ack_needed");
+}
+
+fn test_stream_frame(stream_id: u64, offset: u64, data: &'static [u8]) -> Frame {
+    Frame::Stream { stream_id, offset, data: Bytes::from_static(data) }
+}
+
+#[test]
+fn ordered_link_3pkt_fast_retx_triggers_even_under_inflated_srtt_while_reorder_adapts() {
+    let t0 = Instant::now();
+    let mut rel = ReliabilityState::new(1024 * 1024, 16 * 1024, 8 * 1024 * 1024, Some(3));
+    // Establish min_rtt = 100ms, then inflate srtt with a 220ms queued sample so 0.75 * srtt > 100ms.
+    rel.on_packet_sent(1, t0, vec![test_stream_frame(1, 0, b"a")]);
+    let ack1 = AckInput {
+        largest_acked: 1,
+        ack_delay_us: 0,
+        first_range: 0,
+        ranges: &[],
+        bitmap: None,
+        truncated: false,
+    };
+    rel.retire_ack_ranges(&ack1, t0 + Duration::from_millis(100), true, None);
+    for step in 0..4u64 {
+        let pn = 2 + step;
+        let sent = t0 + Duration::from_millis(100 + step * 10);
+        rel.on_packet_sent(pn, sent, vec![test_stream_frame(1, pn * 10, b"q")]);
+        let ack = AckInput {
+            largest_acked: pn,
+            ack_delay_us: 0,
+            first_range: 0,
+            ranges: &[],
+            bitmap: None,
+            truncated: false,
+        };
+        rel.retire_ack_ranges(&ack, sent + Duration::from_millis(220), true, None);
+    }
+    assert!(
+        rel.srtt().unwrap() > Duration::from_millis(140),
+        "srtt should be inflated well above min_rtt=100ms"
+    );
+
+    // Send PNs 10..=14; PN 10 is lost, PNs 11..=13 are acked at +100ms (age = 100ms < 0.75*srtt).
+    // On an ordered link (reordering_active == false), 3-pkt fast retx must fire immediately.
+    let base_t = t0 + Duration::from_millis(500);
+    for pn in 10..=13u64 {
+        rel.on_packet_sent(pn, base_t, vec![test_stream_frame(1, pn * 10, b"d")]);
+    }
+    let ack_gap = AckInput {
+        largest_acked: 13,
+        ack_delay_us: 0,
+        first_range: 2, // acks 11, 12, 13; leaves 10 unacked (gap = 3)
+        ranges: &[],
+        bitmap: None,
+        truncated: false,
+    };
+    rel.retire_ack_ranges(&ack_gap, base_t + Duration::from_millis(100), true, None);
+    let retx = rel.collect_fast_retx_queued(base_t + Duration::from_millis(100), true);
+    assert_eq!(
+        retx.len(),
+        1,
+        "ordered link must trigger 3-pkt fast retransmit at 1.0*min_rtt even when srtt is inflated"
+    );
+
+    // Now inject real reordering (PN 10 arrives late) and verify packet-count threshold defers
+    // to time-based RACK loss detection instead of spuriously retransmitting on a 3-pkt gap.
+    let late_ack = AckInput {
+        largest_acked: 13,
+        ack_delay_us: 0,
+        first_range: 3, // retroactively acks 10 -> triggers reordering detection
+        ranges: &[],
+        bitmap: None,
+        truncated: false,
+    };
+    rel.retire_ack_ranges(&late_ack, base_t + Duration::from_millis(115), true, None);
+    let t2 = base_t + Duration::from_millis(200);
+    for pn in 20..=23u64 {
+        rel.on_packet_sent(pn, t2, vec![test_stream_frame(1, pn * 10, b"r")]);
+    }
+    let ack_reo = AckInput {
+        largest_acked: 23,
+        ack_delay_us: 0,
+        first_range: 2, // acks 21..=23; 20 still in flight
+        ranges: &[],
+        bitmap: None,
+        truncated: false,
+    };
+    rel.retire_ack_ranges(&ack_reo, t2 + Duration::from_millis(100), true, None);
+    let retx_reo = rel.collect_fast_retx_queued(t2 + Duration::from_millis(100), true);
+    assert!(
+        retx_reo.is_empty(),
+        "reordered link must suppress 3-pkt spurious retx until RACK loss_delay expires"
+    );
+}
+
+#[test]
+fn peer_max_ack_delay_caps_rtt_subtraction_and_aligns_pto() {
+    let t0 = Instant::now();
+    let mut rel = ReliabilityState::new(1024 * 1024, 16 * 1024, 8 * 1024 * 1024, Some(3));
+    rel.set_peer_max_ack_delay(Duration::from_millis(12));
+    assert_eq!(rel.peer_max_ack_delay(), Duration::from_millis(12));
+
+    // Seed min_rtt = 100ms.
+    rel.on_packet_sent(1, t0, vec![test_stream_frame(1, 0, b"a")]);
+    let ack1 = AckInput {
+        largest_acked: 1,
+        ack_delay_us: 0,
+        first_range: 0,
+        ranges: &[],
+        bitmap: None,
+        truncated: false,
+    };
+    rel.retire_ack_ranges(&ack1, t0 + Duration::from_millis(100), true, None);
+
+    // Peer reports ack_delay = 50ms on a 140ms RTT sample, but negotiated peer_max_ack_delay = 12ms.
+    // RFC 9002 §5.3: ack_delay must be capped to 12ms -> adjusted_rtt = 128ms (not 100ms).
+    let t1 = t0 + Duration::from_millis(110);
+    rel.on_packet_sent(2, t1, vec![test_stream_frame(1, 1, b"b")]);
+    let ack2 = AckInput {
+        largest_acked: 2,
+        ack_delay_us: 50_000,
+        first_range: 0,
+        ranges: &[],
+        bitmap: None,
+        truncated: false,
+    };
+    rel.retire_ack_ranges(&ack2, t1 + Duration::from_millis(140), true, None);
+    assert!(
+        rel.srtt().unwrap() > Duration::from_millis(100),
+        "ack_delay subtraction must be capped by negotiated peer_max_ack_delay"
+    );
+
+    // PTO must include the passed peer max_ack_delay cleanly.
+    let pto_small = rel.pto_timeout(Duration::from_millis(300), Duration::from_millis(5));
+    let pto_large = rel.pto_timeout(Duration::from_millis(300), Duration::from_millis(40));
+    assert!(
+        pto_large > pto_small + Duration::from_millis(20),
+        "PTO should scale with peer max_ack_delay: small={pto_small:?}, large={pto_large:?}"
+    );
+}

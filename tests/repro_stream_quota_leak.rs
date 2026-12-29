@@ -21,7 +21,7 @@ async fn pair_after_completed_stream(cid: u64) -> (Endpoint, Endpoint, Connectio
     let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
     let conn = client.connect(addr, cid).await.expect("client connect");
 
-    let mut first = conn.open_stream(1).await.expect("open stream 1");
+    let mut first = conn.open_stream(0).await.expect("open stream 1");
     first.write_all(b"one").await.expect("write one");
     first.finish().await.expect("finish stream 1");
     conn.flush().await.expect("flush stream 1");
@@ -47,7 +47,7 @@ async fn completed_stream_should_allow_next_peer_stream_to_be_accepted() {
     timeout(Duration::from_secs(15), async {
         let (_server, _client, conn, srv_conn) = pair_after_completed_stream(0xDE01).await;
 
-        let mut second = conn.open_stream(2).await.expect("client open stream 2");
+        let mut second = conn.open_stream(4).await.expect("client open stream 2");
         second.write_all(b"two").await.expect("write two");
         second.finish().await.expect("finish stream 2");
         timeout(Duration::from_secs(2), conn.flush())
@@ -71,10 +71,10 @@ async fn completed_stream_should_release_server_side_open_stream_quota() {
     timeout(Duration::from_secs(15), async {
         let (_server, _client, _conn, srv_conn) = pair_after_completed_stream(0xDE02).await;
 
-        let result = srv_conn.open_stream(2).await;
+        let result = srv_conn.open_stream(1).await;
         assert!(
             result.is_ok(),
-            "server open_stream(2) after stream 1 completed both directions: {:?}",
+            "server open_stream(1) after stream 0 completed both directions: {:?}",
             result.err()
         );
     })
@@ -103,7 +103,7 @@ async fn default_limit_sequential_streams_exhaust_quota() {
             }
         });
 
-        for id in 1..=256u64 {
+        for id in (0..256u64).map(|i| i * 4) {
             let mut stream = conn.open_stream(id).await.expect("client open sequential stream");
             stream.write_all(b"x").await.expect("write x");
             stream.finish().await.expect("finish sequential stream");
@@ -115,7 +115,7 @@ async fn default_limit_sequential_streams_exhaust_quota() {
             assert_eq!(accepted_id, id);
         }
 
-        let mut extra = conn.open_stream(257).await.expect("client open stream 257");
+        let mut extra = conn.open_stream(256 * 4).await.expect("client open stream 257");
         extra.write_all(b"x").await.expect("write 257");
         extra.finish().await.expect("finish 257");
         timeout(Duration::from_secs(2), conn.flush())
@@ -129,7 +129,7 @@ async fn default_limit_sequential_streams_exhaust_quota() {
         assert_eq!(
             accepted
                 .expect("server did not accept stream 257 within 1s after 256 completed streams"),
-            Some(257)
+            Some(256 * 4)
         );
     })
     .await
@@ -148,7 +148,7 @@ async fn max_concurrent_streams_two_allows_new_stream_alongside_active_after_one
         let conn = client.connect(addr, 0xDE04).await.expect("client connect");
 
         // Stream 1 stays open (only client wrote data, neither side finished).
-        let mut active = conn.open_stream(1).await.expect("open active stream 1");
+        let mut active = conn.open_stream(0).await.expect("open active stream 1");
         active.write_all(b"keep-open").await.expect("write stream 1");
         conn.flush().await.expect("flush stream 1");
 
@@ -159,7 +159,7 @@ async fn max_concurrent_streams_two_allows_new_stream_alongside_active_after_one
         assert_eq!(&buf, b"keep-open");
 
         // Stream 2 completes both directions while stream 1 remains active.
-        let mut s2 = conn.open_stream(2).await.expect("open stream 2");
+        let mut s2 = conn.open_stream(4).await.expect("open stream 2");
         s2.write_all(b"req2").await.expect("write stream 2");
         s2.finish().await.expect("finish stream 2");
         conn.flush().await.expect("flush stream 2");
@@ -177,7 +177,7 @@ async fn max_concurrent_streams_two_allows_new_stream_alongside_active_after_one
         assert_eq!(rsp2, b"rsp2");
 
         // Quota slot freed by stream 2 allows opening stream 3 while stream 1 is still active.
-        let mut s3 = conn.open_stream(3).await.expect("open stream 3 while stream 1 active");
+        let mut s3 = conn.open_stream(8).await.expect("open stream 3 while stream 1 active");
         s3.write_all(b"three").await.expect("write stream 3");
         s3.finish().await.expect("finish stream 3");
         conn.flush().await.expect("flush stream 3");
@@ -209,7 +209,7 @@ async fn reversed_fin_order_releases_client_side_quota() {
         let (server, client, addr) = common::bind_pair(cfg.clone(), cfg).await;
         let conn = client.connect(addr, 0xDE05).await.expect("client connect");
 
-        let mut s1 = conn.open_stream(1).await.expect("client open stream 1");
+        let mut s1 = conn.open_stream(0).await.expect("client open stream 1");
         s1.write_all(b"ping").await.expect("client write ping");
         conn.flush().await.expect("client flush ping");
 
@@ -232,7 +232,7 @@ async fn reversed_fin_order_releases_client_side_quota() {
         conn.flush().await.expect("client flush fin");
 
         // Client finished last, so client's local open_stream quota must now be free.
-        let mut s2 = conn.open_stream(2).await.expect("client open stream 2 after reversed FIN");
+        let mut s2 = conn.open_stream(4).await.expect("client open stream 2 after reversed FIN");
         s2.write_all(b"ok").await.expect("client write stream 2");
         s2.finish().await.expect("client finish stream 2");
         conn.flush().await.expect("client flush stream 2");
@@ -250,7 +250,7 @@ async fn reversed_fin_order_releases_client_side_quota() {
 
         // Server can also open a new stream toward the client.
         let mut srv_s3 =
-            srv_conn.open_stream(3).await.expect("server open stream 3 after stream 2");
+            srv_conn.open_stream(1).await.expect("server open stream 1 after stream 4");
         srv_s3.write_all(b"srv").await.expect("server write stream 3");
         srv_s3.finish().await.expect("server finish stream 3");
         srv_conn.flush().await.expect("server flush stream 3");
@@ -282,7 +282,7 @@ async fn over_limit_inbound_stream_is_not_silently_acked_and_recovers_on_slot_re
         let (server, client, addr) = common::bind_pair(server_cfg, client_cfg).await;
         let conn = client.connect(addr, 0xDE06).await.expect("client connect");
 
-        let mut s1 = conn.open_stream(1).await.expect("client open stream 1");
+        let mut s1 = conn.open_stream(0).await.expect("client open stream 1");
         s1.write_all(b"hold-slot").await.expect("write stream 1");
         conn.flush().await.expect("flush stream 1");
 
@@ -293,7 +293,7 @@ async fn over_limit_inbound_stream_is_not_silently_acked_and_recovers_on_slot_re
         assert_eq!(&req1, b"hold-slot");
 
         // Server still holds stream 1 (max_concurrent_streams = 1). Client opens and sends stream 2.
-        let mut s2 = conn.open_stream(2).await.expect("client open stream 2");
+        let mut s2 = conn.open_stream(4).await.expect("client open stream 2");
         s2.write_all(b"queued-two").await.expect("write stream 2");
         s2.finish().await.expect("finish stream 2");
 

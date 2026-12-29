@@ -200,7 +200,7 @@ async fn feed_datagram(
         src_addr,
         socket_idx: actor.cur_socket_idx,
         connected: actor.is_connected,
-        datagram,
+        datagram: BytesMut::from(datagram.as_ref()),
     };
     let mut peer_close = None;
     let (ooo, saw_ack, valid, _tls_err) =

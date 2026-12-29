@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use rustc_hash::FxHashMap;
 
 use super::wire::max_1rtt_frames_budget;
@@ -682,6 +683,18 @@ impl ConnectionActor {
         if send_tr.0 != send_tr.1 || recv_tr.0 != recv_tr.1 {
             self.budget_pool.set_tiers(send_tr, recv_tr);
             self.apply_budget_snapshot();
+            if send_tr.1 == ActivityTier::Idle
+                && self.send_buffered_bytes == 0
+                && self.reliability.inflight_len() == 0
+            {
+                self.tx_slab = Vec::new();
+                self.merge_slab = BytesMut::new();
+                self.wire_scratch = Vec::new();
+                self.tx_batch = Vec::new();
+            }
+            if recv_tr.1 == ActivityTier::Idle && self.conn_unread_bytes == 0 {
+                self.eof_scratch = Vec::new();
+            }
         }
     }
 }

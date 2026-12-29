@@ -59,6 +59,12 @@ static DEFAULT_TLS: LazyLock<DefaultCertMaterial> = LazyLock::new(|| {
     DefaultCertMaterial { cert_der, key_der, server_config, client_config }
 });
 
+/// Returns the DER-encoded self-signed development certificate used by
+/// [`default_server_tls_config`] and [`default_client_tls_config`] in this process.
+pub fn default_dev_cert_der() -> CertificateDer<'static> {
+    DEFAULT_TLS.cert_der.clone()
+}
+
 /// Returns the process-wide default development [`ServerConfig`] (self-signed, ALPN `["spate", "h3"]`).
 pub fn default_server_tls_config() -> Arc<ServerConfig> {
     DEFAULT_TLS.server_config.clone()

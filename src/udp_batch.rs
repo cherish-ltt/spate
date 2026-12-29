@@ -4,7 +4,7 @@
 use std::io;
 use std::net::SocketAddr;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use socket2::SockAddr;
 use tokio::net::UdpSocket;
 
@@ -105,7 +105,7 @@ pub(crate) fn try_recv_batch(
     rx: &mut RxSlab,
     connected_peer: Option<SocketAddr>,
     max_pkts: usize,
-    on_datagram: impl FnMut(SocketAddr, Bytes),
+    on_datagram: impl FnMut(SocketAddr, BytesMut),
 ) -> io::Result<usize> {
     let cap = max_pkts.min(UDP_RX_BATCH_MAX);
     if cap == 0 {
@@ -176,7 +176,7 @@ fn fallback_try_recv_batch(
     slab: &mut BytesMut,
     connected_peer: Option<SocketAddr>,
     cap: usize,
-    mut on_datagram: impl FnMut(SocketAddr, Bytes),
+    mut on_datagram: impl FnMut(SocketAddr, BytesMut),
 ) -> io::Result<usize> {
     let mut recvd = 0usize;
     for _ in 0..cap {
@@ -189,7 +189,7 @@ fn fallback_try_recv_batch(
         };
         match res {
             Ok(addr) => {
-                on_datagram(addr, slab.split().freeze());
+                on_datagram(addr, slab.split());
                 recvd += 1;
             },
             Err(e) if recvd == 0 => return Err(e),
@@ -212,7 +212,7 @@ mod unix_batch {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use std::os::fd::AsRawFd;
 
-    use bytes::{Bytes, BytesMut};
+    use bytes::BytesMut;
     use socket2::SockAddr;
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
@@ -223,12 +223,12 @@ mod unix_batch {
     const COMPACT_SLAB_CAP: usize = 256 * 1024;
 
     #[inline]
-    pub(crate) fn copy_compact(slab: &mut BytesMut, src: &[u8]) -> Bytes {
+    pub(crate) fn copy_compact(slab: &mut BytesMut, src: &[u8]) -> BytesMut {
         if slab.capacity() < src.len() {
             *slab = BytesMut::with_capacity(COMPACT_SLAB_CAP.max(src.len()));
         }
         slab.extend_from_slice(src);
-        slab.split().freeze()
+        slab.split()
     }
 
     /// Converts a raw `sockaddr_storage` filled by the kernel into a Rust `SocketAddr`.
@@ -332,7 +332,7 @@ mod unix_batch {
         rx: &mut RxSlab,
         connected_peer: Option<SocketAddr>,
         cap: usize,
-        mut on_datagram: impl FnMut(SocketAddr, Bytes),
+        mut on_datagram: impl FnMut(SocketAddr, BytesMut),
     ) -> io::Result<usize> {
         let count = cap.min(UDP_RX_BATCH_MAX);
         let (slab, raw) = rx.scratch_mut(count);
@@ -434,7 +434,7 @@ mod unix_batch {
         rx: &mut RxSlab,
         connected_peer: Option<SocketAddr>,
         cap: usize,
-        mut on_datagram: impl FnMut(SocketAddr, Bytes),
+        mut on_datagram: impl FnMut(SocketAddr, BytesMut),
     ) -> io::Result<usize> {
         let count = cap.min(UDP_RX_BATCH_MAX);
         let (slab, raw) = rx.scratch_mut(count);

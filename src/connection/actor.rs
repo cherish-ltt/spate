@@ -233,7 +233,6 @@ struct ConnectionActor {
     // 已退役 ID → 已归还连接信用的末偏移。已见 FIN 时无需再结算迟到数据。
     closed_streams: FxHashMap<u64, u64>,
     wire_scratch: Vec<u8>,
-    decrypt_slab: BytesMut,
     tx_slab: Vec<u8>,
     merge_slab: BytesMut,
     tx_batch: Vec<PendingTx>,
@@ -428,9 +427,8 @@ impl ConnectionActor {
             reliability,
             streams: FxHashMap::default(),
             closed_streams: FxHashMap::default(),
-            wire_scratch: Vec::with_capacity(2048),
-            decrypt_slab: BytesMut::new(),
-            tx_slab: Vec::with_capacity(32 * 1024),
+            wire_scratch: Vec::new(),
+            tx_slab: Vec::new(),
             merge_slab: BytesMut::new(),
             tx_batch: Vec::new(),
             eof_scratch: Vec::new(),
@@ -742,7 +740,7 @@ impl ConnectionActor {
                 && self.can_send_more()
                 && self.can_pace_send(send_now)
             {
-                self.drain_ready_streams(send_now, 64).await;
+                self.drain_ready_streams(send_now, 128).await;
                 self.sync_reliability_metrics();
                 self.maybe_notify_flush_waiters();
             }

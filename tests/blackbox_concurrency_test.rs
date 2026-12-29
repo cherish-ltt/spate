@@ -5,13 +5,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
-use bytes::BytesMut;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use spate_udp::{EndpointConfig, Frame, OutboundFilter, Packet, PacketHeader, Stream};
+use spate_udp::{Endpoint, EndpointConfig, OutboundFilter, Packet, Stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
 use tokio::sync::Barrier;
 use tokio::time::timeout;
 
@@ -80,7 +77,7 @@ async fn concurrency_multi_client_multistream_integrity() {
             let conn = conn.clone();
             writers.push(tokio::spawn(async move {
                 for j in 0..STREAMS_PER_CLIENT {
-                    let id = (i * 100 + j) as u64;
+                    let id = ((i * 100 + j) as u64) * 4;
                     let payload = common::make_payload(0x1000 + id, PAYLOAD_LEN);
                     let mut stream = conn.open_stream(id).await.expect("client open stream");
                     stream.write_all(&payload).await.expect("client write");
@@ -95,7 +92,7 @@ async fn concurrency_multi_client_multistream_integrity() {
 
         let (_server, ids) = server_task.await.expect("server task");
         let mut expected: Vec<u64> = (0..CLIENTS)
-            .flat_map(|i| (0..STREAMS_PER_CLIENT).map(move |j| (i * 100 + j) as u64))
+            .flat_map(|i| (0..STREAMS_PER_CLIENT).map(move |j| ((i * 100 + j) as u64) * 4))
             .collect();
         expected.sort_unstable();
         assert_eq!(ids, expected);
@@ -123,7 +120,7 @@ async fn concurrency_same_stream_id_race_has_one_winner() {
             let barrier = barrier.clone();
             handles.push(tokio::spawn(async move {
                 barrier.wait().await;
-                conn.open_stream(42).await.map_err(|e| e.kind())
+                conn.open_stream(40).await.map_err(|e| e.kind())
             }));
         }
 
@@ -133,7 +130,7 @@ async fn concurrency_same_stream_id_race_has_one_winner() {
             match handle.await.expect("open_stream task") {
                 Ok(stream) => {
                     assert!(winner.is_none(), "more than one open_stream succeeded");
-                    assert_eq!(stream.stream_id(), 42);
+                    assert_eq!(stream.stream_id(), 40);
                     winner = Some(stream);
                 },
                 Err(kind) => {
@@ -181,7 +178,7 @@ async fn concurrency_concurrent_flush_waiters_all_complete() {
             (server, data)
         });
 
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(&payload).await.expect("write payload");
         stream.finish().await.expect("finish");
         let mut flushes = Vec::new();
@@ -210,7 +207,7 @@ async fn concurrency_repeated_connect_close_cycles_stay_usable() {
         for i in 0..8u64 {
             let cid = 0xE000 + i;
             let conn = client.connect(addr, cid).await.expect("client connect");
-            let mut stream = conn.open_stream(1).await.expect("open stream");
+            let mut stream = conn.open_stream(0).await.expect("open stream");
             let message = format!("cycle-{i}");
             stream.write_all(message.as_bytes()).await.expect("write cycle message");
             stream.finish().await.expect("finish cycle stream");
@@ -220,7 +217,7 @@ async fn concurrency_repeated_connect_close_cycles_stay_usable() {
                 .await
                 .expect("accept timeout")
                 .expect("server accept");
-            assert_eq!(srv_conn.cid(), cid);
+            assert_ne!(srv_conn.cid(), 0);
             let mut srv_stream = timeout(common::IO_TIMEOUT, srv_conn.accept_stream())
                 .await
                 .expect("accept_stream timeout")
@@ -282,12 +279,13 @@ async fn concurrency_lossy_bidirectional_multistream_integrity() {
                 replies.push(task.await.expect("server stream task"));
             }
             srv_conn.flush().await.expect("server flush");
-            (server, replies)
+            (server, srv_conn, replies)
         });
 
         let conn = client.connect(addr, 0xD003).await.expect("client connect");
         let mut writers = Vec::new();
-        for id in 1..=STREAMS as u64 {
+        for idx in 0..STREAMS as u64 {
+            let id = idx * 4;
             let conn = conn.clone();
             let payload = common::make_payload(0x3000 + id, PAYLOAD_LEN);
             writers.push(tokio::spawn(async move {
@@ -303,7 +301,7 @@ async fn concurrency_lossy_bidirectional_multistream_integrity() {
         }
         conn.flush().await.expect("client flush");
 
-        let (_server, replies) = server_task.await.expect("server task");
+        let (_server, _srv_conn, replies) = server_task.await.expect("server task");
         for (id, mut stream) in streams {
             let mut reply = Vec::new();
             stream.read_to_end(&mut reply).await.expect("client read reply");
@@ -328,7 +326,7 @@ async fn concurrency_max_connections_enforced_and_released_after_close() {
         let (server, client, addr) = common::bind_pair(server_cfg, quiet_config()).await;
 
         let conn = client.connect(addr, 0xA001).await.expect("client connect");
-        let mut stream = conn.open_stream(1).await.expect("open stream");
+        let mut stream = conn.open_stream(0).await.expect("open stream");
         stream.write_all(b"first").await.expect("write first");
         stream.finish().await.expect("finish first");
         conn.flush().await.expect("flush first");
@@ -339,23 +337,23 @@ async fn concurrency_max_connections_enforced_and_released_after_close() {
         srv_stream.read_to_end(&mut first).await.expect("server read first");
         assert_eq!(first, b"first");
 
-        let raw = UdpSocket::bind("127.0.0.1:0").await.expect("raw socket");
-        let packet = Packet {
-            header: PacketHeader { cid: 0xA002, pn: 1 },
-            frames: vec![Frame::Stream {
-                stream_id: 1,
-                offset: 0,
-                data: Bytes::from_static(b"blocked"),
-            }],
-        };
-        let mut encoded = BytesMut::new();
-        packet.encode(&mut encoded).expect("encode raw packet");
-        raw.send_to(&encoded, addr).await.expect("send blocked connection packet");
+        let client2 = Endpoint::bind_with_config(
+            "127.0.0.1:0",
+            EndpointConfig { handshake_timeout: Duration::from_millis(200), ..quiet_config() },
+        )
+        .await
+        .expect("bind client2");
         assert!(
-            timeout(Duration::from_millis(200), server.accept()).await.is_err(),
+            client2.connect(addr, 0xA002).await.is_err(),
             "max_connections=1 must reject new CIDs while the route is alive"
         );
+        assert!(
+            timeout(Duration::from_millis(120), server.accept()).await.is_err(),
+            "max_connections=1 must not accept while the route is alive"
+        );
 
+        assert_eq!(server.stats().connections_accepted, 1);
+        assert!(server.stats().connections_rejected >= 1);
         conn.close(0, b"free slot".as_slice()).await.expect("close first connection");
         assert!(
             timeout(common::IO_TIMEOUT, srv_conn.accept_stream())
@@ -365,17 +363,22 @@ async fn concurrency_max_connections_enforced_and_released_after_close() {
         );
         assert!(srv_conn.is_closed());
 
-        raw.send_to(&encoded, addr).await.expect("resend after slot release");
+        let conn2 = client.connect(addr, 0xA002).await.expect("client connect after release");
+        let mut s2 = conn2.open_stream(0).await.expect("open stream after release");
+        s2.write_all(b"blocked").await.expect("write after release");
+        s2.finish().await.expect("finish after release");
+        conn2.flush().await.expect("flush after release");
         let accepted = timeout(common::IO_TIMEOUT, server.accept())
             .await
             .expect("accept after release timeout")
             .expect("server should accept after the closed route is purged");
-        assert_eq!(accepted.cid(), 0xA002);
+        assert_eq!(server.stats().connections_accepted, 2);
         let mut accepted_stream =
             accepted.accept_stream().await.expect("accept stream after release");
         let mut blocked = [0u8; 7];
         accepted_stream.read_exact(&mut blocked).await.expect("read after release");
         assert_eq!(&blocked, b"blocked");
+        client2.close().await;
         client.close().await;
     })
     .await

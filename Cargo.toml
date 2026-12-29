@@ -1,8 +1,8 @@
 [package]
 name = "spate-udp"
-version = "0.3.2026122406"
+version = "0.4.2026122716"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 authors = ["All spate Contributor"]
 description = "High-throughput, zero-copy reliable UDP stream transport library inspired by QUIC, built on Tokio"
 license = "MIT OR Apache-2.0"
@@ -21,6 +21,12 @@ rustc-hash = "2.1.5"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 # 绑定前设置 IPv6 socket 选项（IPV6_V6ONLY）
 socket2 = "0.6.6"
+# 标准 QUIC v1 TLS 1.3 状态机与硬件加速 AEAD / Header Protection 原语
+rustls = { version = "0.23.20", default-features = false, features = ["aws_lc_rs", "std"] }
+# TLS 证书与私钥标准类型
+rustls-pki-types = "1.10.0"
+# 开箱即用默认开发自签名证书生成
+rcgen = "0.13.2"
 # Unix 平台批量 UDP 收发系统调用（macOS sendmsg_x/recvmsg_x、Linux sendmmsg/recvmmsg）
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.155"
@@ -35,6 +41,8 @@ criterion = { version = "0.5.1", features = ["async_tokio"] }
 rand = "0.8.8"
 # 端到端测试 SHA-256 完整性校验
 sha2 = "0.10.9"
+# 标准 QUIC v1 跨库双向互通验证
+quinn = { version = "0.11.6", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 
 [[bench]]
 name = "spate_bench"

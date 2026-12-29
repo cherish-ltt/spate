@@ -1,137 +1,234 @@
 # 性能基准与验证报告
 
-> **验收口径**：性能优化与验收以**带 RTT 链路场景（`10 / 50 / 100 / 200 / 300ms`）**为主要依据；0 RTT 本地回环吞吐仅作参考记录（详见 `AGENTS.md` 11.7、11.9）。历史版本的阶段性对比数据已归档至各 `docs/update/v*.md` 更新日志，本文仅保留**当前默认配置下的最新实测成绩、核心方法与复现命令**。
+> **验收口径与留存规则**：以隔离 Linux（OrbStack Debian 13、`ip netns` + veth `MTU 1500B` + `tc netem`）**四层正交真实弱网矩阵**与带 RTT 延迟代理实测为主，**0ms RTT / 0 抖动极限矩阵**仅作非主要参考。本文实行**双版本滚动对照窗口**（仅保留 `Previous` + `Latest` 共 2 版完整实测结果；结构化瘦身基线落库于 [`docs/bench_results/previous.json`](bench_results/previous.json) 与 [`docs/bench_results/latest.json`](bench_results/latest.json)）；长周期版本演进记录见 [docs/update/](update/unreleased.md)。
+
+## 0. 双版本元信息对照（Previous vs Latest）
+
+| 槽位 | Git SHA（实测代码） | 采集时间 (UTC) | Linux 内核 | Rust 工具链 | 硬件 / 隔离环境 | 矩阵模式 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Previous** | `cd2d127`（升级前明文协议基线） | `2026-12-28T06:10:01Z` | `7.3.7-orbstack` (arm64) | `rustc 1.101.0 (4fe83d837 2026-12-22)` | Apple M1 Pro · OrbStack Debian 13 (4 vCPU) · `ip netns` | `--profile standard`（97 档 · 219 轮 · 墙钟 `1137.47s`） |
+| **Latest** | `66ecec6`（标准 QUIC v1 + TLS 1.3 + Stage 2 热路径/内存优化） | `2026-12-29T04:08:02Z` | `7.3.7-orbstack` (arm64) | `rustc 1.101.0 (4fe83d837 2026-12-22)` | Apple M1 Pro · OrbStack Debian 13 (4 vCPU) · `ip netns` | `--profile standard`（97 档 · 219 轮 · 墙钟 `1100.30s`） |
+
+> **口径与升级说明**：`Latest (66ecec6)` 将默认线协议全面升级为标准 **QUIC v1（RFC 9000 / RFC 9001 / RFC 9002，TLS 1.3 全加密，`rustls::quic` + `aws-lc-rs` 硬件加速）** 并实现与 `quinn` 双向真实互通。Layer A 26 档 GeoMean **`9.126 MiB/s`**（vs 明文基线 `9.140 MiB/s`：**`-0.15%`**，远高于 `-5%` 红线 `8.683 MiB/s`），原 12 档 GeoMean **`8.919 MiB/s`**（**`+0.46%`** 反超明文基线）；Layer B1 冷启动因标准 TLS 1.3 1-RTT 握手物理下界（`≥ 2×RTT`）按诚实冷连口径如实记录，0% 丢包假重传率降至 `0.00%`，5% 丢包冷启动 Max 尾延迟由 `~5002ms` 降至 `501–1197ms`，`warm_same`/`warm_new` 稳态 P50 与明文持平（`101ms / 201ms`）。
 
 ## 1. 测试环境与当前默认配置
 
-- **本机环境**：Apple M1 Pro（arm64）、macOS、`rustc 1.100.1`、Tokio 多线程运行时、`release` / `bench` profile。
+- **隔离 Linux 实测环境**：Apple M1 Pro 上的 OrbStack Debian 13（`7.3.7-orbstack` arm64、4 vCPU、`ip netns` + veth `MTU 1500B` + `tc clsact u32` 静默丢弃 IPv4 `MF=1` 分片 + 双向 `tc netem` / `tbf` + 静态 ARP + 按 CID 逐连接全量 SHA-256 校验）。
+- **统计口径**：`orb_wan_bench.sh --profile standard` 对 Layer A / B2 / C / D 每档 3 轮串行取中位数与 min–max；Layer B1 短流单进程连续迭代 `N = 20` 轮报 `P50 / P95 / Max (ms)`；`1 MiB/s = 8.388608 Mbps`，`ΔRTT = srtt_ms - rtt_ms`。
 - **默认传输配置**：
-  - `max_chunk_size = 1337`（安全起步）+ RFC 8899 DPLPMTUD（支持巨帧路径自动升至 `4096 / 9181B`）；
-  - 按字节拥塞窗口：`initial_cwnd_bytes = 128 KiB`、`min_cwnd_bytes = 16 KiB` + 轻量 `BytePacer`（`32 KiB` 突发，`srtt < 1ms` 自动绕过）；
-  - 全局动态弹性预算：`global_buffer_bytes = 256 MiB` 按 `send_budget_ratio = 50%` 拆分收发池，`single_conn_budget_ratio = 60%` 单连封顶（留 `40%` 突发热备），`max_send_buffer_bytes` / `max_conn_recv_bytes` / `max_inflight_bytes` 默认均为 `None`（`2 MiB` 起步，双向按需快扩慢缩，保底 `64 KiB`）；
-  - 激进快速恢复：默认 `rto = 70ms`，RTT 自适应失活宽限 `clamp(10ms, 1.5s, 2 × srtt)`。
-- **延迟代理**：`tests/common/rtt_proxy.rs` 保序 FIFO 本地 UDP 延迟代理，按 `RTT / 2` 双向注入延迟；公网 MTU 场景强制限制 UDP 载荷 ≤ `1472B`（对应标准 1500B IPv4 MTU）。
+  - **标准 QUIC v1 线引擎**：RFC 9000 / RFC 9001 Long/Short Header、TLS 1.3（`aws-lc-rs` AES-128-GCM 硬件加速）、1-RTT `BytesMut` 零拷贝原地解密、握手后自动释放 Handshake 密钥、`CONNECTION_CLOSE` 3× 冗余发包；
+  - **拥塞控制与发送调度**：BBRv2 + 统一 `BytePacer` + 128 包发送批预算 + DF 位隔离与 DPLPMTUD（`1337B → 1437B`）；
+  - **可靠恢复**：512 ranges QUIC ACK（精确 QUIC VarInt 长度预算）+ RACK-TLP / Spurious Loss 自适应乱序容忍 + 首波双峰乱序保护；
+  - **有界弹性内存池**：`global_buffer_bytes = 256 MiB`（Light/Heavy 两级防饥饿池 + 空闲连接临时缓冲自动回收 + `fec_mode = FecMode::Off`）。
 
-## 2. 带 RTT Criterion 基准实测（10–300ms，release，10 samples）
+## 2. 标准真实弱网四层正交矩阵与 0ms 极限双版本对照（OrbStack Debian 13，MTU 1500B）
 
-### 2.1 公网 1500B MTU 大载荷持续传输（`spate_rtt_large_throughput`，16 MiB 单流）
+通过 `./scripts/orb_wan_bench.sh --profile standard --rotate docs/bench_results` 完整采集全部 97 档、219 轮（全量 SHA-256 零错误，墙钟 `1100.3s`），以下为 `scripts/orb_wan_bench.sh --render-md` 自动生成的完整双版本对照表：
 
-单客户端单流传输 `16 MiB`，延迟代理限制 `1472B` UDP 载荷，直观体现按字节窗口 + 轻量 Pacing + 双向弹性扩容突破旧 `2 MiB` 上限的持续吞吐：
+- **Layer A 26 档全矩阵几何平均有效吞吐**：**`9.126 MiB/s`**（`76.56 Mbps`；vs Previous `9.140 MiB/s`：**`-0.15%`**）；
+- **原 12 档兼容几何平均**：**`8.919 MiB/s`**（vs Previous `8.879 MiB/s`：**`+0.46%`**）；
+- **发包效率**：Layer A 26 档均值重传率 **`6.35%`**（vs Previous `6.35%` 持平），均值双向字节放大 **`1.114x`**（vs Previous `1.108x`）。
 
-| RTT | 中位耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
-| ---: | ---: | ---: | ---: |
-| 10ms | 246.75 ms | **64.84 MiB/s** | ~519 Mbps |
-| 50ms | 629.54 ms | **25.42 MiB/s** | ~203 Mbps |
-| 100ms | 1.2120 s | **13.20 MiB/s** | ~106 Mbps |
-| 200ms | 2.3365 s | **6.85 MiB/s** | ~54.8 Mbps |
-| 300ms | 3.4471 s | **4.64 MiB/s** | ~37.1 Mbps |
+### Spate 基准测试双版本对照（Latest: `66ecec6` vs Previous: `cd2d127`）
 
-### 2.2 短流延迟、冷启动吞吐与公网 MTU 4 MiB（`spate_rtt_latency` / `spate_rtt_throughput` / `spate_rtt_internet_mtu_throughput`）
+| 槽位 | Git SHA | 时间 (UTC) | 内核 | Rust | 模式 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Previous** | `cd2d127` | 2026-12-28T06:10:01Z | `7.3.7-orbstack` | `rustc 1.101.0 (4fe83d837 2026-12-22)` | `standard` |
+| **Latest** | `66ecec6` | 2026-12-29T04:08:02Z | `7.3.7-orbstack` | `rustc 1.101.0 (4fe83d837 2026-12-22)` | `standard` |
 
-| RTT | `spate_rtt_latency` 中位耗时（3×1KB 回显） | `spate_rtt_throughput` 中位耗时（128 KiB 单向） | `spate_rtt_throughput` 吞吐 | `spate_rtt_internet_mtu_throughput`（4 MiB，1472B 载荷） |
-| ---: | ---: | ---: | ---: | ---: |
-| 10ms | 17.47 ms | 39.04 ms | 3.20 MiB/s | — |
-| 50ms | 61.68 ms | 123.62 ms | 1.01 MiB/s | **9.48 MiB/s**（`421.79 ms`） |
-| 100ms | 107.81 ms | 232.55 ms | 550.4 KiB/s | **5.08 MiB/s**（`786.95 ms`） |
-| 200ms | 207.98 ms | 439.28 ms | 291.4 KiB/s | — |
-| 300ms | 309.20 ms | 649.61 ms | 197.0 KiB/s | — |
+- **全矩阵几何平均有效吞吐 (`full_geomean_goodput_mib_s`)**：**9.126 MiB/s**（vs Previous: `-0.15%`）
+- **原 12 档兼容几何平均 (`legacy_12_geomean_goodput_mib_s`)**：**8.919 MiB/s**（vs Previous: `+0.46%`）
 
-> 注：每次迭代均包含本地端点创建/关闭与冷启动慢开始；`128 KiB` 短流受初始 `128 KiB` 窗口 + 包头产生的 `~2 × RTT` 物理下限约束（实测达理论 2 RTT 极限的 `89%–94%`），不触达 `2 MiB` 弹性扩容阈值。
+#### `layer_a_wan` (26 档)
 
-### 2.3 Linux 公网 1500B MTU 环境对照（OrbStack Debian13 arm64，默认 `rmem_default = 224 KiB`）
+| 场景 | 拓扑 / 速率 | Goodput 中位数 (min–max) | 折合 Mbps | 重传率 (倍数) | 双向 `wire/app` | 双向 `kpps` | CPU (C/S %) | `ΔRTT` | JFI / 最慢流 | RSS (C/S) | 吞吐 vs Prev | 重传 vs Prev |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `10ms/0%/data` | `netem_rate` / 100M | **10.475 MiB/s** (10.460–10.707) | 87.87 | 0.00% (N/A) | 1.025x | 8.1 | 19% / 17% | +6.7ms | 1.000 / — | 12.2/8.6 MiB | -3.7% | +0.00pp |
+| `10ms/1%/data` | `netem_rate` / 100M | **10.620 MiB/s** (10.350–10.748) | 89.09 | 1.05% (1.05x) | 1.039x | 8.3 | 20% / 18% | +8.7ms | 1.000 / — | 12.6/9.2 MiB | -1.9% | +0.10pp |
+| `10ms/10%/data` | `netem_rate` / 100M | **9.652 MiB/s** (9.638–10.401) | 80.97 | 9.78% (0.98x) | 1.164x | 8.3 | 23% / 18% | +6.3ms | 1.000 / — | 13.9/10.8 MiB | -7.9% | +0.10pp |
+| `50ms/0%/data` | `netem_rate` / 100M | **10.770 MiB/s** (10.663–10.847) | 90.35 | 0.00% (N/A) | 1.024x | 8.3 | 21% / 18% | +5.9ms | 1.000 / — | 15.5/9.1 MiB | +2.3% | +0.00pp |
+| `50ms/1%/data` | `netem_rate` / 100M | **10.268 MiB/s** (9.946–10.380) | 86.13 | 1.06% (1.06x) | 1.038x | 7.9 | 21% / 16% | +9.5ms | 1.000 / — | 17.4/10.8 MiB | -1.1% | +0.03pp |
+| `50ms/10%/data` | `netem_rate` / 100M | **10.081 MiB/s** (9.875–10.190) | 84.57 | 10.03% (1.00x) | 1.162x | 8.5 | 24% / 18% | +8.9ms | 1.000 / — | 18.8/13.2 MiB | +0.1% | +0.12pp |
+| `100ms/0%/data` | `netem_rate` / 100M | **10.143 MiB/s** (9.824–10.380) | 85.09 | 0.00% (N/A) | 1.024x | 7.8 | 24% / 20% | +20.8ms | 1.000 / — | 23.0/9.3 MiB | -2.3% | +0.00pp |
+| `100ms/0.1%/data` | `netem_rate` / 100M | **9.998 MiB/s** (9.726–10.108) | 83.87 | 0.11% (1.07x) | 1.026x | 7.6 | 25% / 19% | +6.8ms | 1.000 / — | 21.8/11.1 MiB | -0.9% | +0.03pp |
+| `100ms/1%/data` | `netem_rate` / 100M | **10.107 MiB/s** (9.303–10.110) | 84.78 | 1.01% (1.01x) | 1.038x | 7.8 | 26% / 20% | +2.9ms | 1.000 / — | 24.9/12.8 MiB | +0.0% | +0.03pp |
+| `100ms/5%/data` | `netem_rate` / 100M | **9.337 MiB/s** (9.336–9.721) | 78.32 | 4.96% (0.99x) | 1.090x | 7.5 | 25% / 19% | +2.6ms | 1.000 / — | 27.8/16.5 MiB | -7.2% | +0.03pp |
+| `100ms/10%/data` | `netem_rate` / 100M | **9.550 MiB/s** (9.273–9.646) | 80.11 | 9.97% (1.00x) | 1.161x | 8.1 | 27% / 18% | +3.8ms | 1.000 / — | 20.2/16.0 MiB | -4.1% | -0.07pp |
+| `100ms/20%/data` | `netem_rate` / 100M | **8.999 MiB/s** (8.835–9.069) | 75.49 | 19.79% (0.99x) | 1.310x | 8.5 | 27% / 18% | +3.5ms | 1.000 / — | 20.7/17.2 MiB | -1.3% | -0.26pp |
+| `200ms/0%/data` | `netem_rate` / 100M | **9.378 MiB/s** (9.165–9.584) | 78.67 | 0.00% (N/A) | 1.024x | 7.1 | 24% / 18% | +8.0ms | 1.000 / — | 22.9/9.4 MiB | -3.4% | -0.01pp |
+| `200ms/0.1%/data` | `netem_rate` / 100M | **9.085 MiB/s** (8.706–9.781) | 76.21 | 0.14% (1.36x) | 1.026x | 7.0 | 24% / 17% | +5.2ms | 1.000 / — | 35.8/14.6 MiB | -2.9% | +0.06pp |
+| `200ms/1%/data` | `netem_rate` / 100M | **9.027 MiB/s** (8.709–9.047) | 75.72 | 1.07% (1.07x) | 1.039x | 7.0 | 25% / 18% | +2.0ms | 1.000 / — | 24.1/15.2 MiB | -0.5% | +0.03pp |
+| `200ms/5%/data` | `netem_rate` / 100M | **8.847 MiB/s** (8.569–8.897) | 74.21 | 4.87% (0.97x) | 1.089x | 7.1 | 25% / 17% | +2.1ms | 1.000 / — | 28.8/18.8 MiB | +3.8% | -0.14pp |
+| `200ms/10%/data` | `netem_rate` / 100M | **7.979 MiB/s** (7.885–8.099) | 66.93 | 9.88% (0.99x) | 1.160x | 6.8 | 23% / 15% | +2.6ms | 1.000 / — | 28.9/24.3 MiB | +6.9% | -0.11pp |
+| `200ms/20%/data` | `netem_rate` / 100M | **7.726 MiB/s** (7.697–7.736) | 64.81 | 20.05% (1.00x) | 1.314x | 7.3 | 26% / 15% | +2.5ms | 1.000 / — | 34.8/26.7 MiB | +6.1% | -0.06pp |
+| `300ms/0%/data` | `netem_rate` / 100M | **8.899 MiB/s** (8.616–9.089) | 74.65 | 0.00% (N/A) | 1.024x | 6.8 | 23% / 17% | +23.3ms | 1.000 / — | 37.2/9.1 MiB | +2.5% | -0.01pp |
+| `300ms/1%/data` | `netem_rate` / 100M | **8.170 MiB/s** (8.100–8.446) | 68.53 | 1.03% (1.03x) | 1.039x | 6.3 | 23% / 15% | +3.5ms | 1.000 / — | 41.0/20.6 MiB | +3.2% | +0.00pp |
+| `300ms/10%/data` | `netem_rate` / 100M | **7.293 MiB/s** (7.288–7.526) | 61.18 | 10.12% (1.01x) | 1.165x | 6.2 | 25% / 14% | +3.8ms | 1.000 / — | 44.3/28.9 MiB | +0.9% | -0.07pp |
+| `300ms/20%/data` | `netem_rate` / 100M | **6.677 MiB/s** (6.564–6.718) | 56.01 | 19.95% (1.00x) | 1.316x | 6.4 | 23% / 13% | +3.3ms | 1.000 / — | 45.7/39.8 MiB | +6.6% | -0.21pp |
+| `100ms/5%/bidir` | `netem_rate` / 100M | **9.921 MiB/s** (9.811–9.963) | 83.22 | 5.02% (1.00x) | 1.091x | 8.0 | 30% / 20% | +3.2ms | 1.000 / — | 25.0/14.5 MiB | +1.0% | +0.06pp |
+| `100ms/20%/bidir` | `netem_rate` / 100M | **9.070 MiB/s** (6.842–9.438) | 76.08 | 20.05% (1.00x) | 1.314x | 8.6 | 27% / 17% | +2.7ms | 1.000 / — | 29.1/18.9 MiB | +1.7% | +0.08pp |
+| `200ms/5%/bidir` | `netem_rate` / 100M | **8.642 MiB/s** (8.581–8.660) | 72.49 | 5.10% (1.02x) | 1.092x | 7.0 | 26% / 17% | +2.9ms | 1.000 / — | 29.4/21.2 MiB | +1.2% | +0.14pp |
+| `200ms/10%/bidir` | `netem_rate` / 100M | **8.165 MiB/s** (8.001–8.327) | 68.49 | 10.04% (1.00x) | 1.163x | 6.9 | 26% / 16% | +4.5ms | 1.000 / — | 29.0/26.1 MiB | -1.3% | +0.07pp |
 
-用于验证内核 UDP 缓冲远小于 macOS 时的公网 MTU 表现（同保序 FIFO 代理 + `1472B` 载荷上限，release 构建）：
+#### `layer_b1_short_msg` (36 档)
 
-| 场景 | 旧版（按包上限 `max_cwnd=256` ≈ `334 KiB`） | 新版（按字节窗口 + 32 KiB Pacing + 2 MiB 套接字缓冲） | 提升幅度 |
-| :--- | ---: | ---: | :--- |
-| 公网 1500B MTU 4 MiB @ 50ms RTT | `3.94 MiB/s`（重传 `13.96%`） | **`7.74–8.45 MiB/s`**（重传 **`0.76%–3.42%`**） | 吞吐 **`+96% ~ +114%`** |
-| 公网 1500B MTU 4 MiB @ 100ms RTT | `2.12 MiB/s`（重传 `15.17%`） | **`5.01–5.20 MiB/s`**（重传 **`0.66%–3.12%`**） | 吞吐 **`+136% ~ +145%`** |
+| 场景 | 迭代 | P50 (ms) | P95 (ms) | Max (ms) | 重传率 | RSS (C/S MiB) | P50 vs Prev |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1KiB/100ms/0%/cold` | 20 | **206.82** | 227.08 | 265.15 | 0.00% | 7.1 / 7.0 | +103.8% |
+| `1KiB/100ms/0%/warm_same` | 20 | **101.38** | 104.17 | 104.59 | 0.00% | 6.6 / 6.5 | -0.0% |
+| `1KiB/100ms/0%/warm_new` | 20 | **101.07** | 106.99 | 107.00 | 0.00% | 6.6 / 6.6 | -0.7% |
+| `1KiB/100ms/5%/cold` | 20 | **212.54** | 571.59 | 663.43 | 2.19% | 7.0 / 7.1 | +105.9% |
+| `1KiB/100ms/5%/warm_same` | 20 | **101.48** | 220.36 | 360.78 | 9.38% | 6.6 / 6.5 | -0.5% |
+| `1KiB/100ms/5%/warm_new` | 20 | **101.22** | 106.65 | 110.28 | 0.00% | 6.6 / 6.6 | -0.3% |
+| `1KiB/200ms/0%/cold` | 20 | **406.47** | 422.83 | 476.00 | 0.00% | 7.2 / 7.1 | +101.4% |
+| `1KiB/200ms/0%/warm_same` | 20 | **201.73** | 207.12 | 208.71 | 0.00% | 6.6 / 6.5 | -0.0% |
+| `1KiB/200ms/0%/warm_new` | 20 | **201.51** | 207.48 | 213.72 | 0.00% | 6.5 / 6.6 | -0.0% |
+| `1KiB/200ms/5%/cold` | 20 | **406.41** | 479.15 | 613.05 | 0.00% | 7.2 / 7.1 | +101.4% |
+| `1KiB/200ms/5%/warm_same` | 20 | **201.46** | 236.75 | 481.77 | 6.25% | 6.6 / 6.5 | -0.3% |
+| `1KiB/200ms/5%/warm_new` | 20 | **202.43** | 480.21 | 804.02 | 7.69% | 6.6 / 6.5 | -0.1% |
+| `4KiB/100ms/0%/cold` | 20 | **207.09** | 234.40 | 264.40 | 0.00% | 7.1 / 7.1 | +102.5% |
+| `4KiB/100ms/0%/warm_same` | 20 | **101.54** | 109.72 | 113.90 | 0.00% | 6.5 / 6.6 | -0.0% |
+| `4KiB/100ms/0%/warm_new` | 20 | **101.62** | 106.71 | 116.22 | 0.00% | 6.6 / 6.6 | -0.2% |
+| `4KiB/100ms/5%/cold` | 20 | **213.93** | 494.28 | 514.20 | 4.17% | 6.9 / 7.1 | +110.1% |
+| `4KiB/100ms/5%/warm_same` | 20 | **101.49** | 229.01 | 235.42 | 8.08% | 6.5 / 6.6 | -1.1% |
+| `4KiB/100ms/5%/warm_new` | 20 | **101.82** | 222.09 | 248.30 | 3.19% | 6.6 / 6.6 | -1.1% |
+| `4KiB/200ms/0%/cold` | 20 | **405.27** | 416.62 | 464.18 | 0.00% | 7.2 / 7.1 | +98.7% |
+| `4KiB/200ms/0%/warm_same` | 20 | **201.74** | 206.48 | 211.19 | 0.00% | 6.6 / 6.6 | -0.3% |
+| `4KiB/200ms/0%/warm_new` | 20 | **201.21** | 204.48 | 208.37 | 0.00% | 6.6 / 6.6 | -1.1% |
+| `4KiB/200ms/5%/cold` | 20 | **409.70** | 923.72 | 1196.98 | 0.40% | 7.1 / 7.1 | +102.4% |
+| `4KiB/200ms/5%/warm_same` | 20 | **202.92** | 424.01 | 643.85 | 5.94% | 6.6 / 6.6 | +0.2% |
+| `4KiB/200ms/5%/warm_new` | 20 | **201.78** | 231.01 | 460.46 | 1.04% | 6.5 / 6.7 | -1.0% |
+| `64KiB/100ms/0%/cold` | 20 | **240.18** | 257.83 | 335.76 | 0.00% | 7.3 / 7.5 | +122.2% |
+| `64KiB/100ms/0%/warm_same` | 20 | **115.02** | 122.66 | 124.59 | 0.00% | 6.8 / 7.2 | +0.7% |
+| `64KiB/100ms/0%/warm_new` | 20 | **112.20** | 119.15 | 119.66 | 0.00% | 6.7 / 7.3 | -1.1% |
+| `64KiB/100ms/5%/cold` | 20 | **340.98** | 491.12 | 501.10 | 3.53% | 7.1 / 7.7 | +59.9% |
+| `64KiB/100ms/5%/warm_same` | 20 | **221.34** | 318.32 | 336.10 | 5.47% | 6.8 / 7.4 | +4.2% |
+| `64KiB/100ms/5%/warm_new` | 20 | **216.34** | 322.72 | 331.20 | 4.28% | 6.8 / 7.5 | +2.9% |
+| `64KiB/200ms/0%/cold` | 20 | **468.41** | 496.65 | 528.97 | 0.00% | 7.2 / 7.9 | +125.5% |
+| `64KiB/200ms/0%/warm_same` | 20 | **223.98** | 231.46 | 232.90 | 0.10% | 6.7 / 7.2 | -0.2% |
+| `64KiB/200ms/0%/warm_new` | 20 | **223.04** | 233.95 | 237.68 | 0.00% | 6.7 / 7.5 | +0.2% |
+| `64KiB/200ms/5%/cold` | 20 | **669.22** | 884.49 | 989.61 | 3.66% | 7.3 / 7.9 | +63.5% |
+| `64KiB/200ms/5%/warm_same` | 20 | **420.20** | 636.22 | 645.49 | 5.36% | 6.8 / 7.1 | -3.4% |
+| `64KiB/200ms/5%/warm_new` | 20 | **421.95** | 469.99 | 647.32 | 4.56% | 6.8 / 7.5 | +0.1% |
 
-## 3. 带 RTT 黑盒测试实测（`tests/blackbox_rtt_test.rs`，7/7 通过，2.14s）
+#### `layer_b2_payload` (12 档)
 
-默认配置、`cargo test --test blackbox_rtt_test -- --nocapture` 实测数据：
+| 场景 | 拓扑 / 速率 | Goodput 中位数 (min–max) | 折合 Mbps | 重传率 (倍数) | 双向 `wire/app` | 双向 `kpps` | CPU (C/S %) | `ΔRTT` | JFI / 最慢流 | RSS (C/S) | 吞吐 vs Prev | 重传 vs Prev |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1MiB/100M/100ms/0%` | `netem_rate` / 100M | **2.491 MiB/s** (2.491–2.709) | 20.90 | 0.00% (N/A) | 1.034x | 2.1 | 8% / 7% | +4.7ms | 1.000 / — | 7.6/7.1 MiB | -3.6% | -0.13pp |
+| `1MiB/100M/100ms/1%` | `netem_rate` / 100M | **1.963 MiB/s** (1.950–2.137) | 16.47 | 0.78% (0.78x) | 1.043x | 1.6 | 6% / 5% | +4.8ms | 1.000 / — | 7.6/7.1 MiB | -10.1% | -0.14pp |
+| `1MiB/100M/100ms/5%` | `netem_rate` / 100M | **1.854 MiB/s** (1.292–2.112) | 15.55 | 5.11% (1.02x) | 1.091x | 1.6 | 7% / 6% | +3.7ms | 1.000 / — | 8.0/7.3 MiB | +5.8% | -0.05pp |
+| `1MiB/100M/100ms/10%` | `netem_rate` / 100M | **1.396 MiB/s** (0.923–1.629) | 11.71 | 10.87% (1.09x) | 1.171x | 1.3 | 5% / 5% | +2.0ms | 1.000 / — | 8.1/7.2 MiB | -18.4% | -0.08pp |
+| `16MiB/100M/100ms/0%` | `netem_rate` / 100M | **9.045 MiB/s** (9.001–9.145) | 75.87 | 0.00% (N/A) | 1.025x | 7.0 | 22% / 19% | +27.6ms | 1.000 / — | 14.9/8.9 MiB | -0.6% | -0.01pp |
+| `16MiB/100M/100ms/1%` | `netem_rate` / 100M | **8.716 MiB/s** (8.541–8.954) | 73.12 | 0.98% (0.98x) | 1.038x | 6.8 | 20% / 17% | +11.2ms | 1.000 / — | 19.7/12.2 MiB | +5.8% | -0.07pp |
+| `16MiB/100M/100ms/5%` | `netem_rate` / 100M | **7.979 MiB/s** (7.972–8.328) | 66.93 | 4.99% (1.00x) | 1.089x | 6.5 | 21% / 16% | +7.1ms | 1.000 / — | 20.3/12.7 MiB | +3.2% | -0.03pp |
+| `16MiB/100M/100ms/10%` | `netem_rate` / 100M | **7.377 MiB/s** (7.319–7.932) | 61.88 | 9.84% (0.98x) | 1.159x | 6.3 | 20% / 15% | +4.5ms | 1.000 / — | 20.0/14.1 MiB | -0.7% | -0.10pp |
+| `64MiB/500M/100ms/0%` | `netem_rate` / 500M | **37.922 MiB/s** (37.653–38.158) | 318.11 | 0.00% (N/A) | 1.024x | 28.5 | 37% / 31% | +33.9ms | 1.000 / — | 34.6/9.8 MiB | +3.0% | +0.00pp |
+| `64MiB/500M/100ms/5%` | `netem_rate` / 500M | **30.235 MiB/s** (29.872–30.513) | 253.63 | 7.68% (1.54x) | 1.116x | 24.8 | 30% / 22% | +3.5ms | 1.000 / — | 48.6/43.9 MiB | -0.5% | +1.50pp |
+| `64MiB/500M/200ms/0%` | `netem_rate` / 500M | **26.331 MiB/s** (26.250–26.343) | 220.88 | 0.00% (N/A) | 1.024x | 19.7 | 29% / 23% | +5.5ms | 1.000 / — | 52.9/9.1 MiB | +6.3% | +0.00pp |
+| `64MiB/500M/200ms/5%` | `netem_rate` / 500M | **19.536 MiB/s** (19.499–20.207) | 163.88 | 6.38% (1.28x) | 1.099x | 15.7 | 25% / 18% | +3.3ms | 1.000 / — | 67.0/51.5 MiB | +3.8% | +0.38pp |
 
-| RTT | 3×1KB 回显耗时（重传包） | 128 KiB 批量耗时（重传包） | 256 KiB 流控窗口更新耗时 | 专项场景实测 |
-| ---: | :--- | :--- | :--- | :--- |
-| 10ms | 13.77 ms（0） | 28.28 ms（0） | 41.73 ms | PMTU 预热合并 ≤ `chunk_size + 35`，探测升至 `4096B` |
-| 50ms | 54.27 ms（0） | 110.96 ms（0） | 167.53 ms | 4 MiB 公网 MTU：`10.46 MiB/s`（`0.63%` 重传）；16 MiB 单连弹性：`24.72 MiB/s`（`cwnd = 4.66 MiB`） |
-| 100ms | 104.37 ms（1） | 217.59 ms（1） | 323.08 ms | 4 MiB 公网 MTU：`5.24 MiB/s`（`0.92%` 重传） |
-| 200ms | 203.91 ms（3） | 431.31 ms（3） | 636.60 ms | 尾包丢失 TLP 恢复：`631.56 ms`（上限 `750 ms`） |
-| 300ms | 306.11 ms（5） | 650.45 ms（5） | 957.92 ms | — |
+#### `layer_c1_impairment` (8 档)
 
-## 4. 0 RTT 本地回环吞吐（参考，非主要验收）
+| 场景 | 拓扑 / 速率 | Goodput 中位数 (min–max) | 折合 Mbps | 重传率 (倍数) | 双向 `wire/app` | 双向 `kpps` | CPU (C/S %) | `ΔRTT` | JFI / 最慢流 | RSS (C/S) | 吞吐 vs Prev | 重传 vs Prev |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `100ms/0%/tbf_ctrl` | `tbf_netem` / 100M | **10.517 MiB/s** (10.176–10.591) | 88.22 | 0.00% (N/A) | 1.024x | 8.1 | 27% / 19% | +11.2ms | 1.000 / — | 22.7/8.6 MiB | -0.9% | +0.00pp |
+| `50ms/0%/j±5ms` | `tbf_netem` / 100M | **11.003 MiB/s** (10.887–11.020) | 92.30 | 0.03% (N/A) | 1.027x | 8.5 | 26% / 23% | -0.7ms | 1.000 / — | 15.8/9.6 MiB | +0.1% | -0.02pp |
+| `100ms/0%/j±10ms` | `tbf_netem` / 100M | **10.647 MiB/s** (10.531–10.732) | 89.31 | 0.02% (N/A) | 1.028x | 8.2 | 27% / 23% | +30.0ms | 1.000 / — | 24.4/10.3 MiB | -0.5% | -0.02pp |
+| `100ms/1%/j±10ms` | `tbf_netem` / 100M | **10.154 MiB/s** (9.951–10.295) | 85.18 | 1.00% (1.00x) | 1.041x | 7.9 | 26% / 19% | -3.2ms | 1.000 / — | 19.2/17.3 MiB | +0.6% | -0.03pp |
+| `200ms/0%/j±20ms` | `tbf_netem` / 100M | **9.752 MiB/s** (9.656–9.899) | 81.81 | 0.00% (N/A) | 1.031x | 7.5 | 24% / 19% | -20.7ms | 1.000 / — | 24.8/12.4 MiB | +4.1% | -0.11pp |
+| `100ms/0%/ro5%` | `tbf_netem` / 100M | **10.258 MiB/s** (9.890–10.486) | 86.05 | 0.01% (N/A) | 1.027x | 7.9 | 26% / 21% | -29.3ms | 1.000 / — | 15.4/11.3 MiB | -3.6% | -0.10pp |
+| `100ms/0%/ro15%` | `tbf_netem` / 100M | **10.575 MiB/s** (10.183–10.591) | 88.71 | 0.13% (N/A) | 1.031x | 8.3 | 28% / 22% | -40.1ms | 1.000 / — | 13.2/11.2 MiB | -0.5% | +0.04pp |
+| `100ms/5%/corr25%` | `netem_rate` / 100M | **10.033 MiB/s** (9.855–10.340) | 84.16 | 0.17% (0.04x) | 1.027x | 7.7 | 23% / 18% | +10.5ms | 1.000 / — | 24.7/12.1 MiB | -1.9% | -0.03pp |
 
-`cargo bench --bench spate_bench -- "spate_throughput|spate_loss_throughput" --sample-size 10`（10 samples，Apple M1 Pro macOS release，无锁 `AtomicU64` xorshift64* 确定性丢包过滤，跨平台批量 UDP 收发 + 热路径零分配优化后）：
+#### `layer_c2_shallow_queue` (4 档)
 
-| 场景 | 传输量 | 中位耗时 | 吞吐量 (`MiB/s`) | 折合速率 (`Mbps`) |
-| :--- | :--- | :--- | :--- | :--- |
-| 无丢包基准 | 50 MiB | 24.49 ms | **2,041.3 MiB/s (`1.99 GiB/s`)** | ~16,331 Mbps |
-| `0.1%` 丢包 | 10 MiB | 5.85 ms | **1,708.5 MiB/s (`1.67 GiB/s`)** | ~13,668 Mbps |
-| `1%` 丢包 | 10 MiB | 6.34 ms | **1,577.8 MiB/s (`1.54 GiB/s`)** | ~12,622 Mbps |
-| `5%` 丢包 | 10 MiB | 7.30 ms | **1,369.6 MiB/s (`1.34 GiB/s`)** | ~10,957 Mbps |
-| `10%` 丢包 | 10 MiB | 8.20 ms | **1,219.7 MiB/s (`1.19 GiB/s`)** | ~9,757 Mbps |
-| `30%` 丢包 | 10 MiB | 12.30 ms | **813.2 MiB/s** | ~6,505 Mbps |
-| `50%` 丢包 | 10 MiB | 12.22 ms | **818.2 MiB/s** | ~6,546 Mbps |
-| `70%` 丢包 | 10 MiB | 16.70 ms | **599.0 MiB/s** | ~4,792 Mbps |
+| 场景 | 拓扑 / 速率 | Goodput 中位数 (min–max) | 折合 Mbps | 重传率 (倍数) | 双向 `wire/app` | 双向 `kpps` | CPU (C/S %) | `ΔRTT` | JFI / 最慢流 | RSS (C/S) | 吞吐 vs Prev | 重传 vs Prev |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `100M/100ms/lim850` | `netem_rate` / 100M | **10.314 MiB/s** (10.126–10.395) | 86.52 | 3.46% (N/A) | 1.062x | 8.2 | 28% / 21% | +28.1ms | 1.000 / — | 16.5/11.7 MiB | -0.7% | +1.46pp |
+| `100M/100ms/lim250` | `netem_rate` / 100M | **5.310 MiB/s** (5.248–5.517) | 44.54 | 9.31% (N/A) | 1.135x | 4.5 | 18% / 14% | +3.6ms | 1.000 / — | 13.0/10.4 MiB | +2.5% | +1.21pp |
+| `100M/100ms/lim150` | `netem_rate` / 100M | **3.438 MiB/s** (3.213–3.503) | 28.84 | 11.59% (N/A) | 1.168x | 3.2 | 16% / 12% | +3.8ms | 1.000 / — | 12.9/9.4 MiB | -0.1% | +1.03pp |
+| `500M/100ms/lim2000` | `netem_rate` / 500M | **42.563 MiB/s** (40.565–42.971) | 357.04 | 10.05% (N/A) | 1.139x | 35.3 | 39% / 29% | +1.9ms | 1.000 / — | 47.2/43.9 MiB | +15.7% | +1.00pp |
 
-> 相比 `v0.3.2026122406` 基线，引入跨平台批量 UDP 收发（macOS `sendmsg_x`/`recvmsg_x`、Linux `sendmmsg`/`recvmmsg`）、单帧 `Stream` 单遍零重扫直通解析、批量重传及写/合包 slab 复用后，0 RTT 无丢包与 0.1%–70% 丢包吞吐整体提升 **`+22% ~ +55%`**（无丢包 `1.30 → 1.99 GiB/s`，5% 丢包 `0.86 → 1.34 GiB/s`，50% 丢包 `656 → 818 MiB/s`，70% 丢包 `491 → 599 MiB/s`）；2 万次 64B 小包写入分配次数下降 **`69.5%`**。
+#### `layer_c3_multiconn` (3 档)
 
-## 5. 每连接内存开销实测（`examples/inflight_mem_probe.rs`，64 连接，release）
+| 场景 | 拓扑 / 速率 | Goodput 中位数 (min–max) | 折合 Mbps | 重传率 (倍数) | 双向 `wire/app` | 双向 `kpps` | CPU (C/S %) | `ΔRTT` | JFI / 最慢流 | RSS (C/S) | 吞吐 vs Prev | 重传 vs Prev |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `500M/100ms/1%/1c` | `netem_rate` / 500M | **49.028 MiB/s** (48.660–49.088) | 411.28 | 1.92% (1.92x) | 1.045x | 37.4 | 41% / 32% | +4.1ms | 1.000 / — | 79.6/43.1 MiB | +4.4% | -0.09pp |
+| `500M/100ms/1%/4c` | `netem_rate` / 500M | **51.510 MiB/s** (48.492–51.655) | 432.10 | 1.09% (1.09x) | 1.038x | 39.6 | 58% / 41% | +11.0ms | 0.992 / 10.91 | 63.9/31.6 MiB | +1.2% | -0.16pp |
+| `500M/100ms/1%/8c` | `netem_rate` / 500M | **51.734 MiB/s** (51.672–52.345) | 433.98 | 1.04% (1.04x) | 1.040x | 40.6 | 60% / 43% | +27.4ms | 0.989 / 5.80 | 59.3/36.5 MiB | +1.8% | +0.00pp |
 
-通过独立子进程观测 RSS 增量（`base = 2.6 MiB`，64 条并发连接）：
+#### `layer_d_loopback_limit` (8 档)
 
-| 场景 | 峰值 RSS | 总增量 | 每连接内存 |
-| :--- | ---: | ---: | ---: |
-| 空闲连接基线（`idle baseline`） | 5.9 MiB | 3.3 MiB | **0.05 MiB** |
-| 默认配置正常实时收发（`default config live`） | 236.1 MiB | 233.5 MiB | **3.65 MiB** |
-| 默认配置单向发送 1 流（`default send 1 stream`） | 233.9 MiB | 231.4 MiB | **3.61 MiB** |
-| 默认配置单向发送 4 流（`default send 4 streams`） | 358.4 MiB | 355.8 MiB | **5.56 MiB** |
-| 默认配置单向接收 1 流 / 4 流（`default recv`） | 138.3 / 138.6 MiB | 135.7 / 136.0 MiB | **2.12 / 2.13 MiB** |
-| 黑洞在途限额 512 KiB / 2 MiB（`blackhole`） | 193.1 / 194.1 MiB | 190.5 / 191.6 MiB | **2.98 / 2.99 MiB** |
+| 场景 | 拓扑 / 速率 | Goodput 中位数 (min–max) | 折合 Mbps | 重传率 (倍数) | 双向 `wire/app` | 双向 `kpps` | CPU (C/S %) | `ΔRTT` | JFI / 最慢流 | RSS (C/S) | 吞吐 vs Prev | 重传 vs Prev |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0ms/0%/1c` | `veth_raw` / unlim | **179.065 MiB/s** (170.592–210.560) | 1502.11 | 0.02% (N/A) | 1.024x | 132.8 | 108% / 88% | +3.1ms | 1.000 / — | 48.9/41.7 MiB | -25.4% | -2.11pp |
+| `0ms/0.1%/1c` | `netem_unlimited` / unlim | **176.363 MiB/s** (167.035–176.582) | 1479.44 | 0.19% (1.87x) | 1.025x | 130.4 | 104% / 82% | +2.0ms | 1.000 / — | 49.7/33.0 MiB | -23.9% | -1.36pp |
+| `0ms/1%/1c` | `netem_unlimited` / unlim | **187.317 MiB/s** (149.670–187.672) | 1571.33 | 1.02% (1.02x) | 1.035x | 140.7 | 105% / 86% | +1.1ms | 1.000 / — | 53.0/44.5 MiB | -15.5% | -0.98pp |
+| `0ms/5%/1c` | `netem_unlimited` / unlim | **144.945 MiB/s** (143.410–164.176) | 1215.89 | 5.08% (1.02x) | 1.081x | 113.0 | 95% / 76% | +2.9ms | 1.000 / — | 52.7/33.3 MiB | -31.6% | -1.38pp |
+| `0ms/10%/1c` | `netem_unlimited` / unlim | **160.154 MiB/s** (148.495–176.661) | 1343.47 | 10.02% (1.00x) | 1.143x | 131.4 | 94% / 75% | +2.1ms | 1.000 / — | 61.3/33.7 MiB | -24.0% | -0.43pp |
+| `0ms/20%/1c` | `netem_unlimited` / unlim | **116.346 MiB/s** (89.806–116.773) | 975.98 | 20.00% (1.00x) | 1.292x | 107.8 | 64% / 50% | +0.8ms | 1.000 / — | 31.6/17.8 MiB | -29.9% | -0.01pp |
+| `0ms/0%/4c` | `veth_raw` / unlim | **225.389 MiB/s** (195.474–226.103) | 1890.70 | 0.08% (N/A) | 1.024x | 167.0 | 110% / 92% | +4.1ms | 1.000 / 55.93 | 50.9/26.1 MiB | -7.2% | -0.27pp |
+| `0ms/5%/4c` | `netem_unlimited` / unlim | **171.432 MiB/s** (147.765–185.941) | 1438.08 | 5.09% (1.02x) | 1.081x | 133.4 | 111% / 90% | +3.5ms | 0.992 / 35.98 | 57.3/25.7 MiB | -21.7% | -0.42pp |
 
-## 6. 测试套件与代码覆盖率
+## 3. 每连接内存开销实测（`examples/inflight_mem_probe.rs`，64 连接，release）
 
-- **全量默认测试**：`cargo test --workspace --all-features` 共 **195 passed, 0 failed, 1 ignored**（另含 **3/3 doctest**）。
-- **行覆盖率**：`cargo llvm-cov --fail-under-lines 80 --summary-only` 实测 **98.22%**（区域 `97.99%`、函数 `98.91%`）。
+通过独立子进程观测 64 条并发连接的 RSS 增量，整体严格受 `global_buffer_bytes = 256 MiB` 有界约束。
 
-| 测试套件 | 用例数 | 默认运行 | 覆盖重点 |
-| :--- | ---: | :--- | :--- |
-| 单元测试（`src/`） | 71 | 是 | 协议编解码、重组缓冲、预算池分配/宽限期、可靠状态机、`AutoTuneWindow`、双栈绑定 |
-| `tests/smoke_test.rs` | 2 | 是 | 基础收发与优雅关闭、非法配置与畸形包容错 |
-| `tests/blackbox_functional_test.rs` | 10 | 是 | 双向半关闭、多流独立、统计与迁移、空闲超时、自定义分片与在途上限 |
-| `tests/blackbox_boundary_test.rs` | 12 | 是 | 配置校验边界矩阵、协议极端字段与 2500 轮确定性 fuzz、缓冲重叠模型校验 |
-| `tests/blackbox_concurrency_test.rs` | 6 | 是 | 多客户端多流并发、同 stream ID 竞态、并发 flush、连接上限与丢包并发 |
-| `tests/blackbox_flow_control_test.rs` | 12 | 是 | 不读内存有界、丢弃流、多流与连接总窗口、共享收发池重平衡、accept 队列 |
-| `tests/blackbox_rtt_test.rs` | 7 | 是 | 10–300ms RTT 回显/批量/流控、PMTU 预热、200ms TLP、公网 MTU 4 MiB、50ms 单连 16 MiB 弹性突破 |
-| `tests/blackbox_elastic_budget_test.rs` | 10 | 是 | 单连 60% 封顶、多连均分与突发新连平滑收缩、收发双向快扩与折半衰减、慢读护栏、显式 `Some` 覆盖、200ms 高 RTT 稳定、竞争防陈旧目标瞬跳 |
-| `tests/blackbox_dualstack_test.rs` | 14 | 是 | IPv4+IPv6 双栈绑定/回滚、`IPV6_V6ONLY`、跨族迁移、同 CID 并发首包、共享连接限额 |
-| `tests/blackbox_brutal_test.rs` | 6 | 是 | PMTU 黑洞回退、极小窗口、配置 RTO、连续 TLP、淘汰 PN 延迟 ACK、超窗丢弃恢复 |
-| `tests/blackbox_budget_brutal_test.rs` | 5 | 是 | 4 连接/4 流动态份额重平衡、关闭/drop 唤醒阻塞写、未知 CID 纯 ACK 过滤 |
-| `tests/blackbox_lifecycle_test.rs` | 13 | 是 | `Endpoint`/`Connection` 关闭与 drop 传播、致命接收错误终止、迁移失败恢复、帧全变体往返 |
-| `tests/blackbox_idle_timeout_test.rs` | 4 | 是 | 持续流量续期、畸形包不续期、连接间隔离、迁移后空闲关闭 |
-| `tests/e2e_test.rs` + 6 个专项 `repro_*.rs` | 20 | 是 | 30%–70% 丢包+迁移 SHA-256、150ms WAN RTT 及 Issue #1/#2/#11/#23/#25 回归 |
-| `tests/performance_stress_test.rs` | 1 | `#[ignore]` | 100s 限时 64B 回显阶梯压测（1→4→16→64→128→1 并发，完整说明见 [blackbox-testing.md](blackbox-testing.md)） |
+### OrbStack Debian 13 Linux（arm64，4 vCPU，Latest `66ecec6` `base = 4.8 MiB` vs Previous `cd2d127` 明文 `base = 2.8 MiB`）
 
-## 7. 复现命令
+| 场景 | 峰值 RSS | 总增量 | 每连接内存 (Latest QUIC v1) | Previous (明文 `cd2d127`) | 备注 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| 空闲连接基线（`idle baseline`） | 9.5 MiB | 4.7 MiB | **0.07 MiB** | 0.05 MiB | 含 TLS 1.3 1-RTT 密钥状态 |
+| 默认配置正常实时收发（`default config live`） | 271.8 MiB | 267.0 MiB | **4.17 MiB** | 3.57 MiB | 较 Stage 1 (`4.39 MiB`) 下降 `-5.0%` |
+| 默认配置单向发送 1 流（`default send 1 stream`） | 267.0 MiB | 262.2 MiB | **4.10 MiB** | 3.66 MiB | 较 Stage 1 (`4.25 MiB`) 下降 `-3.5%` |
+| 默认配置单向发送 4 流（`default send 4 streams`） | 337.3 MiB | 332.5 MiB | **5.19 MiB** | 4.55 MiB | 含 64 连接加密上下文与流队列 |
+| 默认配置单向接收 1 流 / 4 流（`default recv`） | 143.7 / 144.0 MiB | 138.9 / 139.2 MiB | **2.17 / 2.17 MiB** | 2.16 / 2.16 MiB | 与明文基线基本持平（`+0.5%`） |
+| 黑洞在途限额 512 KiB / 2 MiB（`blackhole`） | 197.7 / 216.7 MiB | 192.9 / 211.9 MiB | **3.01 / 3.31 MiB** | 2.66 / 2.86 MiB | — |
+| 实时收发 512 KiB / 2 MiB（`live cwnd=512 chunk=9181`） | 256.8 / 265.1 MiB | 252.0 / 260.3 MiB | **3.94 / 4.07 MiB** | 3.57 / 3.56 MiB | — |
+| 实时收发 2 MiB（`live cwnd=128 chunk=9181 / 1337`） | 252.4 / 241.1 MiB | 247.6 / 236.3 MiB | **3.87 / 3.69 MiB** | 3.51 / 3.46 MiB | — |
+
+## 4. 测试套件与标准 QUIC v1 / `quinn` 互通验证
+
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`：0 警告通过；
+- `cargo test --test quic_quinn_interop_test -- --nocapture`：**6/6 通过**（`Spate Client ↔ quinn Server` 4 MiB 多流 SHA-256、`quinn Client ↔ Spate Server` 双向、TLS 证书与 ALPN 负向拒连、50ms/5% 丢包/1472B MTU 弱网代理互通、NAT 迁移 `PATH_CHALLENGE`/`PATH_RESPONSE`、默认路径 Wire Sniffer 校验 `Version = 0x00000001` ≥ 1200B + 1-RTT 密文熵 > 7.8）；
+- `cargo test --workspace --all-features`（含 118 项单元测试与全部集成/黑盒测试，1 项限时压测默认忽略）与 `cargo test --doc --all-features`（5/5）全部通过，GitHub Actions Rust CI 全绿。
+
+## 5. 复现命令（与 `AGENTS.md` §11.10 / §11.11 一致）
 
 ```bash
-# 全量测试（含所有默认黑盒与回归测试）与覆盖率检查
+# 全量测试、QUIC/quinn 互通与静态检查
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --test quic_quinn_interop_test -- --nocapture
 cargo test --workspace --all-features
 cargo test --doc --all-features
-cargo llvm-cov --fail-under-lines 80 --summary-only
 
-# 带 RTT 黑盒测试（10–300ms）与动态弹性扩缩容黑盒测试
+# 带 RTT 与动态弹性扩缩容黑盒测试
 cargo test --test blackbox_rtt_test -- --nocapture
 cargo test --test blackbox_elastic_budget_test -- --nocapture
+cargo test --test blackbox_elastic_scale_test -- --nocapture
 
-# Criterion 基准：16 MiB 公网 MTU 大载荷（10–300ms）、短流 RTT、0 RTT 吞吐与丢包
-cargo bench --bench spate_bench -- "spate_rtt_large_throughput" --sample-size 10
-cargo bench --bench spate_bench -- "spate_rtt" --sample-size 10
-cargo bench --bench spate_bench -- "spate_throughput|spate_loss_throughput" --sample-size 10
+# OrbStack Debian 13 标准四层正交 + 0ms 极限 Bench 矩阵
+# 日常 PR 快速回归（~2–3 分钟，1 轮，禁止 --rotate）
+./scripts/orb_wan_bench.sh --profile quick
+# 全量标准矩阵实测并自动轮转双槽位瘦身 JSON（3 轮中位数，全量 SHA-256）
+./scripts/orb_wan_bench.sh --profile standard --rotate docs/bench_results
+# 独立 0ms RTT / 0 抖动极限矩阵（8 档）
+./scripts/orb_wan_bench.sh --mode loopback-limit
+# 离线渲染双版本对照 Markdown
+./scripts/orb_wan_bench.sh --render-md docs/bench_results/previous.json docs/bench_results/latest.json
 
-# 每连接内存探针（release，独立子进程测量 RSS；支持 PROBE_CONNS / PROBE_FILTER）
-cargo run --release --example inflight_mem_probe
-
-# 限时阶梯压力测试（约 100 秒，需显式开启）
-cargo test --test performance_stress_test -- --ignored --nocapture --test-threads=1
+# 64 连接内存上限探针（release，独立子进程测量 RSS）
+cargo run --release --example inflight_mem_probe -- --conns 64
 ```
+
+---
+
+<details>
+<summary>上一次完整基准快照索引（Previous: `cd2d127` 明文基线 · 2026-12-28 · OrbStack Debian 13 `7.3.7-orbstack`）</summary>
+
+- 结构化完整 97 档摘要已保存在 [`docs/bench_results/previous.json`](bench_results/previous.json)（`26.1 KB`），并与当前 `Latest (66ecec6)` 在 §2 各表中逐档内联对照。
+- 核心汇总：Layer A 26 档 GeoMean **`9.140 MiB/s`**（`76.67 Mbps`）、原 12 档 GeoMean **`8.879 MiB/s`**、均值重传率 **`6.35%`**、均值双向字节放大 **`1.108x`**；Layer D `0ms/0%/1c` **`240.07 MiB/s`**、`0ms/0%/4c` **`242.81 MiB/s`**；64 连接内存探针（Linux `base = 2.8 MiB`）：`idle 0.05 MiB/conn`、`default live 3.57 MiB/conn`、`default send 4 streams 4.55 MiB/conn`、`default recv 2.16 MiB/conn`。
+
+</details>

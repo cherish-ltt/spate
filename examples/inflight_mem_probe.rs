@@ -3,9 +3,32 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustls_pki_types::CertificateDer;
+use spate_udp::quic::{
+    DEFAULT_ALPN_H3, DEFAULT_ALPN_SPATE, build_client_config_with_roots, default_dev_cert_der,
+};
 use spate_udp::{Endpoint, EndpointConfig, Frame, OutboundFilter};
 use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_hex(hex: &str) -> Vec<u8> {
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).unwrap();
+        out.push(u8::from_str_radix(s, 16).unwrap());
+    }
+    out
+}
 
 fn drop_large_stream_frames() -> OutboundFilter {
     Arc::new(|pkt, _addr| {
@@ -39,7 +62,8 @@ async fn run_server(inflight: usize, max_cwnd: usize, chunk: usize, mode: &str, 
     };
     let server = Endpoint::bind_with_config("127.0.0.1:0", config).await.unwrap();
     let addr = server.local_addr().unwrap();
-    println!("PORT {}", addr.port());
+    let cert_hex = encode_hex(default_dev_cert_der().as_ref());
+    println!("PORT {} CERT {}", addr.port(), cert_hex);
     use std::io::Write;
     std::io::stdout().flush().unwrap();
     let mut kept = Vec::new();
@@ -115,7 +139,16 @@ async fn measure(scenario: &Scenario, conns: usize) -> (u64, u64) {
         let mut reader = std::io::BufReader::new(stdout);
         reader.read_line(&mut port_line).unwrap();
     }
-    let port: u16 = port_line.trim().strip_prefix("PORT ").unwrap().parse().unwrap();
+    let mut parts = port_line.split_whitespace();
+    assert_eq!(parts.next(), Some("PORT"));
+    let port: u16 = parts.next().unwrap().parse().unwrap();
+    assert_eq!(parts.next(), Some("CERT"));
+    let cert_der = CertificateDer::from(decode_hex(parts.next().unwrap()));
+    let client_tls = build_client_config_with_roots(
+        std::slice::from_ref(&cert_der),
+        vec![DEFAULT_ALPN_SPATE.to_vec(), DEFAULT_ALPN_H3.to_vec()],
+    )
+    .unwrap();
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let base = rss_bytes(pid);
 
@@ -123,6 +156,7 @@ async fn measure(scenario: &Scenario, conns: usize) -> (u64, u64) {
         max_chunk_size: scenario.chunk,
         idle_timeout: None,
         log_migrations: false,
+        client_tls: Some(client_tls),
         ..EndpointConfig::default()
     };
     let client = Endpoint::bind_with_config("127.0.0.1:0", client_cfg).await.unwrap();
@@ -135,8 +169,8 @@ async fn measure(scenario: &Scenario, conns: usize) -> (u64, u64) {
         let conn = client.connect(addr, 0xA000 + i as u64).await.unwrap();
         handles.push(tokio::spawn(async move {
             let mut held = Vec::new();
-            for stream_id in 1..=stream_count as u64 {
-                let mut stream = conn.open_stream(stream_id).await.unwrap();
+            for _ in 0..stream_count {
+                let mut stream = conn.open_bi().await.unwrap();
                 stream.write_all(b"x").await.unwrap();
                 if recv_flood {
                     let buf = vec![0xCDu8; 256 * 1024];

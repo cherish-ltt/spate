@@ -8,6 +8,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use rustc_hash::FxHashMap;
 use rustls::{ClientConfig, ServerConfig};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
@@ -20,7 +21,8 @@ use crate::quic::packet::{
     self as qpkt, ConnectionId, LOCAL_CID_LEN, MIN_INITIAL_DATAGRAM_LEN, PacketType,
 };
 use crate::quic::tls::{
-    DEFAULT_ALPN_H3, DEFAULT_ALPN_SPATE, default_client_tls_with_alpn, default_server_tls_with_alpn,
+    DEFAULT_ALPN_H3, DEFAULT_ALPN_SPATE, build_client_config_with_roots,
+    build_server_config_from_der, default_client_tls_with_alpn, default_server_tls_with_alpn,
 };
 use crate::udp_batch::{RxSlab, try_recv_batch};
 
@@ -250,10 +252,78 @@ impl Default for EndpointConfig {
 }
 
 impl EndpointConfig {
-    /// Sets the ALPN protocol list advertised when using the built-in development TLS configs.
+    /// Standard balanced preset for general WAN and Internet workloads (equivalent to [`Default::default`]).
+    ///
+    /// Keeps the bounded `256 MiB` global send/receive memory pool, standard QUIC v1 + TLS 1.3,
+    /// and BBRv2 congestion control.
+    pub fn wan_default() -> Self {
+        Self::default()
+    }
+
+    /// Low-latency preset tuned for short streams, RPC, and interactive workloads.
+    ///
+    /// Tightens `ack_delay` (`1 ms`), `ack_batch_threshold` (`2`), and base `rto` (`50 ms`) while
+    /// enabling a `10 s` keep-alive interval within the `30 s` idle timeout. Retains standard
+    /// `fast_loss_threshold = Some(3)` and the bounded `256 MiB` global memory pool to avoid
+    /// spurious retransmissions and unbounded memory growth.
+    pub fn low_latency() -> Self {
+        Self {
+            rto: Duration::from_millis(50),
+            ack_delay: Duration::from_millis(1),
+            ack_batch_threshold: 2,
+            keep_alive_interval: Some(Duration::from_secs(10)),
+            ..Self::default()
+        }
+    }
+
+    /// High-throughput preset tuned for high-BDP bulk transfers and dedicated links.
+    ///
+    /// Raises `initial_cwnd_bytes` (`256 KiB`), `global_buffer_bytes` (`512 MiB` bounded cap),
+    /// `single_conn_budget_ratio` (`80%`), and ACK coalescing (`ack_batch_threshold = 16`,
+    /// `ack_delay = 10 ms`) while preserving strict global memory bounds.
+    pub fn high_throughput() -> Self {
+        Self {
+            ack_delay: Duration::from_millis(10),
+            ack_batch_threshold: 16,
+            initial_cwnd_bytes: 256 * 1024,
+            global_buffer_bytes: 512 * 1024 * 1024,
+            single_conn_budget_ratio: 80,
+            ..Self::default()
+        }
+    }
+
+    /// Memory-constrained preset capping the shared send + receive pool to `global_buffer_bytes`.
+    ///
+    /// Automatically derives a safe `max_connections` ceiling (up to `256`) that fits within
+    /// `global_buffer_bytes` (each connection requires at least `64 KiB` per direction, so any
+    /// budget `>= 128 KiB` passes [`Self::validate`] out of the box), trims `max_accept_backlog`,
+    /// `max_concurrent_streams` (`64`), `initial_cwnd_bytes` (`64 KiB`), and
+    /// `single_conn_budget_ratio` (`50%`).
+    pub fn memory_constrained(global_buffer_bytes: usize) -> Self {
+        let half = global_buffer_bytes / 2;
+        let max_by_budget = (half / SEND_CONN_FLOOR).min(half / RECV_CONN_FLOOR);
+        let max_connections = max_by_budget.clamp(1, 256);
+        Self {
+            initial_cwnd_bytes: 64 * 1024,
+            max_connections,
+            max_concurrent_streams: 64,
+            global_buffer_bytes,
+            single_conn_budget_ratio: 50,
+            max_accept_backlog: max_connections.min(128),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the ALPN protocol list advertised when using the built-in development TLS configs or
+    /// the [`Self::with_server_cert_der`] / [`Self::with_client_root_certs_der`] helpers.
     pub fn with_alpn(mut self, alpn: impl IntoIterator<Item = impl Into<Vec<u8>>>) -> Self {
         self.alpn_protocols = alpn.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Alias for [`Self::with_alpn`], matching the [`Self::alpn_protocols`] field name.
+    pub fn with_alpn_protocols(self, alpn: impl IntoIterator<Item = impl Into<Vec<u8>>>) -> Self {
+        self.with_alpn(alpn)
     }
 
     /// Configures a custom TLS 1.3 [`ServerConfig`] for inbound QUIC v1 connections.
@@ -266,6 +336,26 @@ impl EndpointConfig {
     pub fn with_client_tls(mut self, tls: Arc<ClientConfig>) -> Self {
         self.client_tls = Some(tls);
         self
+    }
+
+    /// Builds and installs a TLS 1.3 QUIC [`ServerConfig`] directly from a DER certificate chain
+    /// and private key, inheriting this config's current [`Self::alpn_protocols`].
+    pub fn with_server_cert_der(
+        mut self,
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> io::Result<Self> {
+        let tls = build_server_config_from_der(certs, key, self.alpn_protocols.clone())?;
+        self.server_tls = Some(tls);
+        Ok(self)
+    }
+
+    /// Builds and installs a TLS 1.3 QUIC [`ClientConfig`] trusting the provided DER root CA or
+    /// self-signed certificates, inheriting this config's current [`Self::alpn_protocols`].
+    pub fn with_client_root_certs_der(mut self, roots: &[CertificateDer<'_>]) -> io::Result<Self> {
+        let tls = build_client_config_with_roots(roots, self.alpn_protocols.clone())?;
+        self.client_tls = Some(tls);
+        Ok(self)
     }
 
     /// Sets the default TLS SNI server name used by [`Endpoint::connect`] and
@@ -281,6 +371,42 @@ impl EndpointConfig {
         self
     }
 
+    /// Sets the maximum number of concurrent active connections accepted by the endpoint.
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections;
+        self
+    }
+
+    /// Sets the maximum number of concurrent streams permitted per connection.
+    pub fn with_max_concurrent_streams(mut self, max_concurrent_streams: usize) -> Self {
+        self.max_concurrent_streams = max_concurrent_streams;
+        self
+    }
+
+    /// Sets the capacity of the endpoint's inbound `accept()` queue.
+    pub fn with_max_accept_backlog(mut self, max_accept_backlog: usize) -> Self {
+        self.max_accept_backlog = max_accept_backlog;
+        self
+    }
+
+    /// Sets an explicit per-connection receive buffer cap (`None` enables dynamic pool sharing).
+    pub fn with_max_conn_recv_bytes(mut self, cap: Option<usize>) -> Self {
+        self.max_conn_recv_bytes = cap;
+        self
+    }
+
+    /// Sets an explicit per-connection send buffer cap (`None` enables dynamic pool sharing).
+    pub fn with_max_send_buffer_bytes(mut self, cap: Option<usize>) -> Self {
+        self.max_send_buffer_bytes = cap;
+        self
+    }
+
+    /// Sets an explicit per-connection in-flight / congestion-window ceiling (`None` tracks pool share).
+    pub fn with_max_inflight_bytes(mut self, cap: Option<usize>) -> Self {
+        self.max_inflight_bytes = cap;
+        self
+    }
+
     /// Sets the connection idle timeout (`None` disables local idle expiry).
     pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.idle_timeout = timeout;
@@ -290,6 +416,31 @@ impl EndpointConfig {
     /// Sets the optional keep-alive interval for idle connections.
     pub fn with_keep_alive_interval(mut self, interval: Option<Duration>) -> Self {
         self.keep_alive_interval = interval;
+        self
+    }
+
+    /// Sets the timeout for completing the QUIC TLS 1.3 handshake in [`Endpoint::connect`] and
+    /// [`Endpoint::connect_addr`].
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Sets the systematic XOR FEC redundancy mode.
+    pub fn with_fec_mode(mut self, fec_mode: FecMode) -> Self {
+        self.fec_mode = fec_mode;
+        self
+    }
+
+    /// Enables or disables migration diagnostic logging.
+    pub fn with_log_migrations(mut self, enabled: bool) -> Self {
+        self.log_migrations = enabled;
+        self
+    }
+
+    /// Installs an optional outbound packet filter hook (primarily for fault-injection tests).
+    pub fn with_outbound_filter(mut self, filter: OutboundFilter) -> Self {
+        self.outbound_filter = Some(filter);
         self
     }
 
@@ -313,6 +464,7 @@ impl EndpointConfig {
             || self.max_send_buffer_bytes == Some(0)
             || self.max_accept_backlog == 0
             || self.idle_timeout.is_some_and(|d| d.is_zero())
+            || self.handshake_timeout.is_zero()
             || !self.fec_mode.is_valid()
         {
             return Err(invalid_input("invalid endpoint configuration limit"));
@@ -444,9 +596,41 @@ impl Endpoint {
         Self::bind_with_config("0.0.0.0:0", config).await
     }
 
+    /// Creates a client [`Endpoint`] bound to an ephemeral IPv4 port (`0.0.0.0:0`) that verifies
+    /// server certificates against the provided DER root CA / self-signed certificates and uses
+    /// `server_name` as its default TLS SNI.
+    pub async fn client_with_root_certs_der(
+        roots: &[CertificateDer<'_>],
+        server_name: impl Into<String>,
+    ) -> io::Result<Self> {
+        let config = EndpointConfig::wan_default()
+            .with_server_name(server_name)
+            .with_client_root_certs_der(roots)?;
+        Self::client_with_config(config).await
+    }
+
     /// Binds a server [`Endpoint`] to `addrs` with the default [`EndpointConfig`].
     pub async fn server(addrs: impl IntoBindAddrs) -> io::Result<Self> {
         Self::bind(addrs).await
+    }
+
+    /// Binds a server [`Endpoint`] to `addrs` with a custom [`EndpointConfig`].
+    pub async fn server_with_config(
+        addrs: impl IntoBindAddrs,
+        config: EndpointConfig,
+    ) -> io::Result<Self> {
+        Self::bind_with_config(addrs, config).await
+    }
+
+    /// Binds a production TLS 1.3 QUIC v1 server [`Endpoint`] to `addrs` using the provided DER
+    /// certificate chain and private key with default ALPN (`["spate", "h3"]`).
+    pub async fn server_with_cert_der(
+        addrs: impl IntoBindAddrs,
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> io::Result<Self> {
+        let config = EndpointConfig::wan_default().with_server_cert_der(certs, key)?;
+        Self::bind_with_config(addrs, config).await
     }
 
     /// Binds a new endpoint to one or more listen addresses with a custom

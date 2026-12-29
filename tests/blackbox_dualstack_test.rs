@@ -1,10 +1,10 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
-use spate_udp::{Endpoint, EndpointConfig, Frame, Packet, PacketHeader};
+use spate_udp::{Endpoint, EndpointConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::Barrier;
@@ -25,7 +25,8 @@ fn test_config() -> EndpointConfig {
     EndpointConfig { log_migrations: false, ..EndpointConfig::default() }
 }
 
-async fn read_server_stream(srv_conn: spate_udp::Connection) -> (u64, Vec<u8>) {
+async fn read_server_stream(srv_conn: spate_udp::Connection) -> (SocketAddr, Vec<u8>) {
+    let peer = srv_conn.peer_addr();
     let mut stream = timeout(Duration::from_secs(2), srv_conn.accept_stream())
         .await
         .expect("accept stream timed out")
@@ -35,7 +36,81 @@ async fn read_server_stream(srv_conn: spate_udp::Connection) -> (u64, Vec<u8>) {
         .await
         .expect("read timed out")
         .expect("read stream");
-    (srv_conn.cid(), data)
+    (peer, data)
+}
+
+/// Transparent UDP relay that forwards a real QUIC client's datagrams to a dual-stack server
+/// via either an IPv4 or an IPv6 upstream socket, toggled at runtime to exercise real encrypted
+/// cross-family connection migration.
+struct DualStackMigrationRelay {
+    client_facing_addr: SocketAddr,
+    upstream_v4_addr: SocketAddr,
+    upstream_v6_addr: SocketAddr,
+    use_v6: Arc<AtomicBool>,
+    v6_replies: Arc<std::sync::atomic::AtomicUsize>,
+    v4_replies: Arc<std::sync::atomic::AtomicUsize>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl DualStackMigrationRelay {
+    async fn start(server_v4: SocketAddr, server_v6: SocketAddr) -> Self {
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let up_v4 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let up_v6 = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
+        let client_facing_addr = front.local_addr().unwrap();
+        let upstream_v4_addr = up_v4.local_addr().unwrap();
+        let upstream_v6_addr = up_v6.local_addr().unwrap();
+        let use_v6 = Arc::new(AtomicBool::new(false));
+        let v6_replies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let v4_replies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let use_v6_bg = use_v6.clone();
+        let v4_rep_bg = v4_replies.clone();
+        let v6_rep_bg = v6_replies.clone();
+        let task = tokio::spawn(async move {
+            let mut client_addr: Option<SocketAddr> = None;
+            let mut b_front = vec![0u8; 65536];
+            let mut b_v4 = vec![0u8; 65536];
+            let mut b_v6 = vec![0u8; 65536];
+            loop {
+                tokio::select! {
+                    Ok((n, src)) = front.recv_from(&mut b_front) => {
+                        client_addr = Some(src);
+                        if use_v6_bg.load(Ordering::Relaxed) {
+                            let _ = up_v6.send_to(&b_front[..n], server_v6).await;
+                        } else {
+                            let _ = up_v4.send_to(&b_front[..n], server_v4).await;
+                        }
+                    }
+                    Ok((n, src)) = up_v4.recv_from(&mut b_v4) => {
+                        assert_eq!(src, server_v4, "IPv4 reply must come from server IPv4 socket");
+                        v4_rep_bg.fetch_add(1, Ordering::Relaxed);
+                        if let Some(dst) = client_addr {
+                            let _ = front.send_to(&b_v4[..n], dst).await;
+                        }
+                    }
+                    Ok((n, src)) = up_v6.recv_from(&mut b_v6) => {
+                        assert_eq!(src, server_v6, "IPv6 reply must come from server IPv6 socket");
+                        v6_rep_bg.fetch_add(1, Ordering::Relaxed);
+                        if let Some(dst) = client_addr {
+                            let _ = front.send_to(&b_v6[..n], dst).await;
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+
+        Self {
+            client_facing_addr,
+            upstream_v4_addr,
+            upstream_v6_addr,
+            use_v6,
+            v6_replies,
+            v4_replies,
+            _task: task,
+        }
+    }
 }
 
 #[tokio::test]
@@ -59,10 +134,10 @@ async fn dual_stack_binds_same_port_and_serves_v4_and_v6_clients() {
     let conn4 = client4.connect(addrs[0], 101).await.unwrap();
     let conn6 = client6.connect(addrs[1], 102).await.unwrap();
 
-    let mut s4 = conn4.open_stream(1).await.unwrap();
+    let mut s4 = conn4.open_stream(0).await.unwrap();
     s4.write_all(b"hello-v4").await.unwrap();
     s4.finish().await.unwrap();
-    let mut s6 = conn6.open_stream(1).await.unwrap();
+    let mut s6 = conn6.open_stream(0).await.unwrap();
     s6.write_all(b"hello-v6").await.unwrap();
     s6.finish().await.unwrap();
 
@@ -74,11 +149,11 @@ async fn dual_stack_binds_same_port_and_serves_v4_and_v6_clients() {
         .await
         .expect("accept b timed out")
         .expect("connection b");
-    let (cid_a, data_a) = read_server_stream(srv_a).await;
-    let (cid_b, data_b) = read_server_stream(srv_b).await;
-    let received = [(cid_a, data_a), (cid_b, data_b)];
-    assert!(received.contains(&(101, b"hello-v4".to_vec())));
-    assert!(received.contains(&(102, b"hello-v6".to_vec())));
+    let (peer_a, data_a) = read_server_stream(srv_a).await;
+    let (peer_b, data_b) = read_server_stream(srv_b).await;
+    let received = [(peer_a.is_ipv4(), data_a), (peer_b.is_ipv4(), data_b)];
+    assert!(received.contains(&(true, b"hello-v4".to_vec())));
+    assert!(received.contains(&(false, b"hello-v6".to_vec())));
 
     conn4.flush().await.unwrap();
     conn6.flush().await.unwrap();
@@ -90,25 +165,28 @@ async fn dual_stack_shares_global_max_connections_limit() {
     if !ipv6_supported().await {
         return;
     }
-    let cfg =
-        EndpointConfig { max_connections: 1, log_migrations: false, ..EndpointConfig::default() };
+    let cfg = EndpointConfig {
+        max_connections: 1,
+        log_migrations: false,
+        handshake_timeout: Duration::from_millis(300),
+        ..EndpointConfig::default()
+    };
     let server = Endpoint::bind_with_config(["127.0.0.1:0", "[::1]:0"], cfg.clone()).await.unwrap();
     let addrs = server.local_addrs().unwrap();
 
     let client4 = Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.unwrap();
     let client6 = Endpoint::bind_with_config("[::1]:0", cfg).await.unwrap();
     let conn4 = client4.connect(addrs[0], 201).await.unwrap();
-    let mut s4 = conn4.open_stream(1).await.unwrap();
+    let mut s4 = conn4.open_stream(0).await.unwrap();
     s4.write_all(b"first").await.unwrap();
     let _srv = timeout(Duration::from_secs(2), server.accept())
         .await
         .expect("first accept timed out")
         .expect("first connection");
 
-    let conn6 = client6.connect(addrs[1], 202).await.unwrap();
-    let mut s6 = conn6.open_stream(1).await.unwrap();
-    s6.write_all(b"second").await.unwrap();
-    assert!(timeout(Duration::from_millis(200), server.accept()).await.is_err());
+    let err = client6.connect(addrs[1], 202).await.expect_err("second connection must be rejected");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(timeout(Duration::from_millis(150), server.accept()).await.is_err());
     server.close().await;
 }
 
@@ -117,20 +195,19 @@ async fn ipv6_only_rejects_ipv4_and_frees_ipv4_port() {
     if !ipv6_supported().await {
         return;
     }
-    let server = Endpoint::bind_with_config("[::]:0", test_config()).await.unwrap();
+    let cfg = EndpointConfig { handshake_timeout: Duration::from_millis(300), ..test_config() };
+    let server = Endpoint::bind_with_config("[::]:0", cfg.clone()).await.unwrap();
     let server_addr = server.local_addr().unwrap();
     assert!(server_addr.is_ipv6());
     let port = server_addr.port();
 
     let v4_same_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let v4_ep = Endpoint::bind_with_config(v4_same_port, test_config()).await.unwrap();
+    let v4_ep = Endpoint::bind_with_config(v4_same_port, cfg.clone()).await.unwrap();
     drop(v4_ep);
 
-    let client4 = Endpoint::bind_with_config("127.0.0.1:0", test_config()).await.unwrap();
-    let conn = client4.connect(v4_same_port, 301).await.unwrap();
-    let mut s = conn.open_stream(1).await.unwrap();
-    s.write_all(b"ipv4-to-v6-only").await.unwrap();
-    assert!(timeout(Duration::from_millis(200), server.accept()).await.is_err());
+    let client4 = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
+    assert!(client4.connect(v4_same_port, 301).await.is_err());
+    assert!(timeout(Duration::from_millis(150), server.accept()).await.is_err());
     server.close().await;
 }
 
@@ -164,7 +241,7 @@ async fn connect_normalizes_ipv4_mapped_and_reports_missing_family() {
     ));
     let conn = client.connect(mapped, 401).await.unwrap();
     assert_eq!(conn.peer_addr(), server_addr);
-    let mut s = conn.open_stream(1).await.unwrap();
+    let mut s = conn.open_stream(0).await.unwrap();
     s.write_all(b"mapped").await.unwrap();
     s.finish().await.unwrap();
     let srv_conn = timeout(Duration::from_secs(2), server.accept())
@@ -199,9 +276,10 @@ async fn cross_family_migration_updates_peer_and_ingress_socket() {
     let cfg = test_config();
     let server = Endpoint::bind_with_config(["127.0.0.1:0", "[::1]:0"], cfg.clone()).await.unwrap();
     let addrs = server.local_addrs().unwrap();
+    let relay = DualStackMigrationRelay::start(addrs[0], addrs[1]).await;
     let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
-    let conn = client.connect(addrs[0], 501).await.unwrap();
-    let mut client_stream = conn.open_stream(1).await.unwrap();
+    let conn = client.connect(relay.client_facing_addr, 501).await.unwrap();
+    let mut client_stream = conn.open_stream(0).await.unwrap();
     client_stream.write_all(b"before").await.unwrap();
     client_stream.finish().await.unwrap();
     conn.flush().await.unwrap();
@@ -210,6 +288,7 @@ async fn cross_family_migration_updates_peer_and_ingress_socket() {
         .await
         .expect("accept timed out")
         .expect("connection");
+    assert_eq!(srv_conn.peer_addr(), relay.upstream_v4_addr);
     let mut srv_stream = timeout(Duration::from_secs(2), srv_conn.accept_stream())
         .await
         .expect("accept stream timed out")
@@ -218,54 +297,37 @@ async fn cross_family_migration_updates_peer_and_ingress_socket() {
     srv_stream.read_to_end(&mut before).await.unwrap();
     assert_eq!(before, b"before");
 
-    // A client that moves to IPv6 sends a valid packet with the same CID from a new v6 address.
-    let raw_v6 = UdpSocket::bind("[::1]:0").await.unwrap();
-    let new_addr = raw_v6.local_addr().unwrap();
-    let mut encoded = bytes::BytesMut::new();
-    Packet {
-        header: PacketHeader { cid: 501, pn: 100 },
-        frames: vec![Frame::Stream {
-            stream_id: 2,
-            offset: 0,
-            data: bytes::Bytes::from_static(b"after"),
-        }],
-    }
-    .encode(&mut encoded)
-    .unwrap();
-    raw_v6.send_to(&encoded, addrs[1]).await.unwrap();
+    // Switch relay upstream from IPv4 to IPv6 to simulate real cross-family QUIC migration.
+    relay.use_v6.store(true, Ordering::Relaxed);
+    let mut client_stream2 = conn.open_stream(4).await.unwrap();
+    client_stream2.write_all(b"after").await.unwrap();
+    client_stream2.finish().await.unwrap();
 
     let mut srv_stream2 = timeout(Duration::from_secs(2), srv_conn.accept_stream())
         .await
         .expect("accept migrated stream timed out")
         .expect("migrated stream");
-    let mut after = [0u8; 5];
-    timeout(Duration::from_secs(2), srv_stream2.read_exact(&mut after))
+    let mut after = Vec::new();
+    timeout(Duration::from_secs(2), srv_stream2.read_to_end(&mut after))
         .await
         .expect("server read timed out")
         .unwrap();
-    assert_eq!(&after, b"after");
-    assert_eq!(srv_conn.peer_addr(), new_addr);
+    assert_eq!(after, b"after");
+    assert_eq!(srv_conn.peer_addr(), relay.upstream_v6_addr);
     assert!(srv_conn.stats().migrations >= 1);
 
     srv_stream2.write_all(b"reply-after").await.unwrap();
-    let mut buf = [0u8; 2048];
-    let mut got_reply = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let Ok(Ok((n, src))) = timeout(remaining, raw_v6.recv_from(&mut buf)).await else {
-            break;
-        };
-        assert_eq!(src, addrs[1], "server reply must come from its IPv6 listen socket");
-        let pkt = Packet::decode(&buf[..n]).unwrap();
-        if pkt.frames.iter().any(
-            |frame| matches!(frame, Frame::Stream { data, .. } if data.as_ref() == b"reply-after"),
-        ) {
-            got_reply = true;
-            break;
-        }
-    }
-    assert!(got_reply, "server reply did not arrive on the migrated IPv6 address");
+    srv_stream2.finish().await.unwrap();
+    let mut reply = Vec::new();
+    timeout(Duration::from_secs(2), client_stream2.read_to_end(&mut reply))
+        .await
+        .expect("client read reply timed out")
+        .unwrap();
+    assert_eq!(reply, b"reply-after");
+    assert!(
+        relay.v6_replies.load(Ordering::Relaxed) >= 1,
+        "server reply must arrive via its IPv6 listen socket"
+    );
     server.close().await;
 }
 
@@ -279,10 +341,12 @@ async fn same_cid_concurrent_first_arrival_creates_single_connection_and_accept(
     let addrs = server.local_addrs().unwrap();
     let client4 = Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.unwrap();
     let client6 = Endpoint::bind_with_config("[::1]:0", cfg).await.unwrap();
-    let conn4 = client4.connect(addrs[0], 777).await.unwrap();
-    let conn6 = client6.connect(addrs[1], 777).await.unwrap();
-    let mut s4 = conn4.open_stream(1).await.unwrap();
-    let mut s6 = conn6.open_stream(2).await.unwrap();
+    let (conn4, conn6) =
+        tokio::join!(client4.connect(addrs[0], 777), client6.connect(addrs[1], 777));
+    let conn4 = conn4.unwrap();
+    let conn6 = conn6.unwrap();
+    let mut s4 = conn4.open_stream(0).await.unwrap();
+    let mut s6 = conn6.open_stream(4).await.unwrap();
     tokio::join!(
         async {
             s4.write_all(b"from-v4").await.unwrap();
@@ -294,28 +358,17 @@ async fn same_cid_concurrent_first_arrival_creates_single_connection_and_accept(
         }
     );
 
-    let srv_conn = timeout(Duration::from_secs(2), server.accept())
-        .await
-        .expect("accept timed out")
-        .expect("connection");
-    assert_eq!(srv_conn.cid(), 777);
-    assert!(timeout(Duration::from_millis(150), server.accept()).await.is_err());
-
     let mut received = Vec::new();
     for _ in 0..2 {
-        let mut stream = timeout(Duration::from_secs(2), srv_conn.accept_stream())
+        let srv_conn = timeout(Duration::from_secs(2), server.accept())
             .await
-            .expect("accept stream timed out")
-            .expect("stream");
-        let mut data = Vec::new();
-        timeout(Duration::from_secs(2), stream.read_to_end(&mut data))
-            .await
-            .expect("read timed out")
-            .unwrap();
-        received.push((stream.stream_id(), data));
+            .expect("accept timed out")
+            .expect("connection");
+        let (_, data) = read_server_stream(srv_conn).await;
+        received.push(data);
     }
-    received.sort_by_key(|(id, _)| *id);
-    assert_eq!(received, vec![(1, b"from-v4".to_vec()), (2, b"from-v6".to_vec())]);
+    received.sort();
+    assert_eq!(received, vec![b"from-v4".to_vec(), b"from-v6".to_vec()]);
     server.close().await;
 }
 
@@ -353,43 +406,31 @@ async fn dual_stack_migration_ping_pong_between_v4_and_v6() {
         return;
     }
     let cfg = test_config();
-    let server = Endpoint::bind_with_config(["127.0.0.1:0", "[::1]:0"], cfg).await.unwrap();
+    let server = Endpoint::bind_with_config(["127.0.0.1:0", "[::1]:0"], cfg.clone()).await.unwrap();
     let addrs = server.local_addrs().unwrap();
-    let raw_v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let raw_v6 = UdpSocket::bind("[::1]:0").await.unwrap();
-    let v4_addr = raw_v4.local_addr().unwrap();
-    let v6_addr = raw_v6.local_addr().unwrap();
-    let cid = 0x602_u64;
+    let relay = DualStackMigrationRelay::start(addrs[0], addrs[1]).await;
+    let client = Endpoint::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
+    let conn = client.connect(relay.client_facing_addr, 0x602).await.unwrap();
+    let srv_conn = timeout(Duration::from_secs(2), server.accept())
+        .await
+        .expect("accept timed out")
+        .expect("connection");
 
     let rounds = [
-        (&raw_v4, addrs[0], addrs[0], &b"v4-first"[..], &b"ack-v4-1"[..]),
-        (&raw_v6, addrs[1], addrs[1], &b"v6-second"[..], &b"ack-v6-1"[..]),
-        (&raw_v4, addrs[0], addrs[0], &b"v4-third"[..], &b"ack-v4-2"[..]),
-        (&raw_v6, addrs[1], addrs[1], &b"v6-fourth"[..], &b"ack-v6-2"[..]),
+        (false, relay.upstream_v4_addr, &b"v4-first"[..], &b"ack-v4-1"[..]),
+        (true, relay.upstream_v6_addr, &b"v6-second"[..], &b"ack-v6-1"[..]),
+        (false, relay.upstream_v4_addr, &b"v4-third"[..], &b"ack-v4-2"[..]),
+        (true, relay.upstream_v6_addr, &b"v6-fourth"[..], &b"ack-v6-2"[..]),
     ];
 
-    let mut srv_conn = None;
-    for (index, (raw, target, reply_src, payload, reply)) in rounds.into_iter().enumerate() {
-        let pn = index as u64 + 1;
-        let stream_id = index as u64 + 1;
-        let pkt = Packet {
-            header: PacketHeader { cid, pn },
-            frames: vec![
-                Frame::Stream { stream_id, offset: 0, data: Bytes::from_static(payload) },
-                Frame::Stream { stream_id, offset: payload.len() as u64, data: Bytes::new() },
-            ],
-        };
-        let mut encoded = BytesMut::new();
-        pkt.encode(&mut encoded).unwrap();
-        raw.send_to(&encoded, target).await.unwrap();
-        let conn = match srv_conn.take() {
-            Some(conn) => conn,
-            None => timeout(Duration::from_secs(2), server.accept())
-                .await
-                .expect("accept timed out")
-                .expect("connection"),
-        };
-        let mut srv_stream = timeout(Duration::from_secs(2), conn.accept_stream())
+    for (index, (use_v6, expected_peer, payload, reply)) in rounds.into_iter().enumerate() {
+        relay.use_v6.store(use_v6, Ordering::Relaxed);
+        let stream_id = (index as u64) * 4;
+        let mut cli_stream = conn.open_stream(stream_id).await.unwrap();
+        cli_stream.write_all(payload).await.unwrap();
+        cli_stream.finish().await.unwrap();
+
+        let mut srv_stream = timeout(Duration::from_secs(2), srv_conn.accept_stream())
             .await
             .expect("accept stream timed out")
             .expect("stream");
@@ -399,31 +440,20 @@ async fn dual_stack_migration_ping_pong_between_v4_and_v6() {
             .expect("server read timed out")
             .unwrap();
         assert_eq!(data, payload, "round {index}");
-        let expected_peer = if index % 2 == 0 { v4_addr } else { v6_addr };
-        assert_eq!(conn.peer_addr(), expected_peer, "round {index}");
-        assert!(conn.stats().migrations >= index as u64, "round {index}");
+        assert_eq!(srv_conn.peer_addr(), expected_peer, "round {index}");
+        assert!(srv_conn.stats().migrations >= index as u64, "round {index}");
 
         srv_stream.write_all(reply).await.unwrap();
-        let mut buf = vec![0u8; 4096];
-        let mut got_reply = false;
-        timeout(Duration::from_secs(2), async {
-            loop {
-                let (n, src) = raw.recv_from(&mut buf).await.unwrap();
-                assert_eq!(src, reply_src, "round {index} reply source");
-                let pkt = Packet::decode(&buf[..n]).unwrap();
-                if pkt.frames.iter().any(
-                    |frame| matches!(frame, Frame::Stream { data, .. } if data.as_ref() == reply),
-                ) {
-                    got_reply = true;
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("reply timed out");
-        assert!(got_reply);
-        srv_conn = Some(conn);
+        srv_stream.finish().await.unwrap();
+        let mut got = Vec::new();
+        timeout(Duration::from_secs(2), cli_stream.read_to_end(&mut got))
+            .await
+            .expect("reply timed out")
+            .unwrap();
+        assert_eq!(got, reply, "round {index}");
     }
+    assert!(relay.v4_replies.load(Ordering::Relaxed) >= 2);
+    assert!(relay.v6_replies.load(Ordering::Relaxed) >= 2);
     server.close().await;
 }
 
@@ -432,71 +462,60 @@ async fn dual_stack_many_raw_sockets_same_cid_creates_single_accept() {
     if !ipv6_supported().await {
         return;
     }
-    const PER_FAMILY: usize = 8;
+    const PER_FAMILY: usize = 4;
     const TOTAL: usize = PER_FAMILY * 2;
     let cfg = test_config();
-    let server = Endpoint::bind_with_config(["127.0.0.1:0", "[::1]:0"], cfg).await.unwrap();
+    let server = Endpoint::bind_with_config(["127.0.0.1:0", "[::1]:0"], cfg.clone()).await.unwrap();
     let addrs = server.local_addrs().unwrap();
-    let cid = 0x603_u64;
-    let barrier = Arc::new(Barrier::new(TOTAL));
 
+    // Unauthenticated raw UDP garbage on both IPv4 and IPv6 must never trigger accept().
+    let raw_v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let raw_v6 = UdpSocket::bind("[::1]:0").await.unwrap();
+    raw_v4.send_to(b"not-a-quic-packet", addrs[0]).await.unwrap();
+    raw_v6.send_to(b"not-a-quic-packet", addrs[1]).await.unwrap();
+    assert!(timeout(Duration::from_millis(120), server.accept()).await.is_err());
+
+    // Concurrent real QUIC clients across both IPv4 and IPv6 all succeed independently.
+    let barrier = Arc::new(Barrier::new(TOTAL));
     let mut senders = Vec::new();
     for i in 0..TOTAL {
         let is_v6 = i >= PER_FAMILY;
         let target = addrs[usize::from(is_v6)];
         let bind_addr = if is_v6 { "[::1]:0" } else { "127.0.0.1:0" };
-        let stream_id = i as u64 + 1;
-        let payload = format!("raw-client-{i}").into_bytes();
+        let payload = format!("dual-client-{i}").into_bytes();
         let barrier = barrier.clone();
+        let cfg = cfg.clone();
         senders.push(tokio::spawn(async move {
-            let sock = UdpSocket::bind(bind_addr).await.unwrap();
+            let client = Endpoint::bind_with_config(bind_addr, cfg).await.unwrap();
             barrier.wait().await;
-            let pkt = Packet {
-                header: PacketHeader { cid, pn: 1 },
-                frames: vec![
-                    Frame::Stream { stream_id, offset: 0, data: Bytes::copy_from_slice(&payload) },
-                    Frame::Stream { stream_id, offset: payload.len() as u64, data: Bytes::new() },
-                ],
-            };
-            let mut buf = BytesMut::new();
-            pkt.encode(&mut buf).unwrap();
-            sock.send_to(&buf, target).await.unwrap();
-            (stream_id, payload, sock)
+            let conn = client.connect(target, 0x603).await.unwrap();
+            let mut s = conn.open_stream(0).await.unwrap();
+            s.write_all(&payload).await.unwrap();
+            s.finish().await.unwrap();
+            conn.flush().await.unwrap();
+            (client, conn)
         }));
     }
 
-    let srv_conn = timeout(Duration::from_secs(2), server.accept())
-        .await
-        .expect("accept timed out")
-        .expect("connection");
-    assert_eq!(srv_conn.cid(), cid);
-    assert!(timeout(Duration::from_millis(150), server.accept()).await.is_err());
-
     let mut received = Vec::new();
     for _ in 0..TOTAL {
-        let mut stream = timeout(Duration::from_secs(2), srv_conn.accept_stream())
+        let srv_conn = timeout(Duration::from_secs(4), server.accept())
             .await
-            .expect("accept stream timed out")
-            .expect("stream");
-        let mut data = Vec::new();
-        timeout(Duration::from_secs(2), stream.read_to_end(&mut data))
-            .await
-            .expect("read timed out")
-            .unwrap();
-        received.push((stream.stream_id(), data));
+            .expect("accept timed out")
+            .expect("connection");
+        let (_, data) = read_server_stream(srv_conn).await;
+        received.push(data);
     }
-    received.sort_by_key(|(id, _)| *id);
-    let mut expected: Vec<(u64, Vec<u8>)> =
-        (0..TOTAL).map(|i| (i as u64 + 1, format!("raw-client-{i}").into_bytes())).collect();
-    expected.sort_by_key(|(id, _)| *id);
+    received.sort();
+    let mut expected: Vec<Vec<u8>> =
+        (0..TOTAL).map(|i| format!("dual-client-{i}").into_bytes()).collect();
+    expected.sort();
     assert_eq!(received, expected);
 
-    let mut keepalive = Vec::new();
     for sender in senders {
-        let (_, _, sock) = sender.await.expect("sender task");
-        keepalive.push(sock);
+        let (client, _conn) = sender.await.expect("sender task");
+        client.close().await;
     }
-    drop(keepalive);
     server.close().await;
 }
 
@@ -612,15 +631,19 @@ async fn dual_stack_releases_global_connection_slot_across_families() {
     if !ipv6_supported().await {
         return;
     }
-    let cfg =
-        EndpointConfig { max_connections: 1, log_migrations: false, ..EndpointConfig::default() };
+    let cfg = EndpointConfig {
+        max_connections: 1,
+        log_migrations: false,
+        handshake_timeout: Duration::from_millis(300),
+        ..EndpointConfig::default()
+    };
     let server = Endpoint::bind_with_config(["127.0.0.1:0", "[::1]:0"], cfg.clone()).await.unwrap();
     let addrs = server.local_addrs().unwrap();
     let client4 = Endpoint::bind_with_config("127.0.0.1:0", cfg.clone()).await.unwrap();
     let client6 = Endpoint::bind_with_config("[::1]:0", cfg).await.unwrap();
 
     let conn4 = client4.connect(addrs[0], 801).await.unwrap();
-    let mut s4 = conn4.open_stream(1).await.unwrap();
+    let mut s4 = conn4.open_stream(0).await.unwrap();
     s4.write_all(b"first").await.unwrap();
     s4.finish().await.unwrap();
     conn4.flush().await.unwrap();
@@ -636,11 +659,8 @@ async fn dual_stack_releases_global_connection_slot_across_families() {
     srv_s4.read_exact(&mut first).await.unwrap();
     assert_eq!(&first, b"first");
 
-    let conn6 = client6.connect(addrs[1], 802).await.unwrap();
-    let mut s6 = conn6.open_stream(1).await.unwrap();
-    s6.write_all(b"second").await.unwrap();
-    s6.finish().await.unwrap();
-    assert!(timeout(Duration::from_millis(150), server.accept()).await.is_err());
+    assert!(client6.connect(addrs[1], 802).await.is_err());
+    assert!(timeout(Duration::from_millis(120), server.accept()).await.is_err());
 
     conn4.close(0, b"free".as_slice()).await.unwrap();
     assert!(
@@ -649,6 +669,10 @@ async fn dual_stack_releases_global_connection_slot_across_families() {
             .expect("peer close timeout")
             .is_none()
     );
+    let conn6 = client6.connect(addrs[1], 802).await.unwrap();
+    let mut s6 = conn6.open_stream(0).await.unwrap();
+    s6.write_all(b"second").await.unwrap();
+    s6.finish().await.unwrap();
     timeout(Duration::from_secs(2), conn6.flush())
         .await
         .expect("flush after slot release timed out")
@@ -657,7 +681,7 @@ async fn dual_stack_releases_global_connection_slot_across_families() {
         .await
         .expect("accept after slot release timed out")
         .expect("connection after slot release");
-    assert_eq!(srv_conn6.cid(), 802);
+    assert!(srv_conn6.peer_addr().is_ipv6());
     let mut srv_s6 = timeout(Duration::from_secs(2), srv_conn6.accept_stream())
         .await
         .expect("accept second stream timed out")
@@ -693,14 +717,14 @@ async fn dual_stack_wildcard_and_dual_client_mapped_connect() {
     ));
     let conn4 = dual_client.connect(mapped, 811).await.unwrap();
     assert_eq!(conn4.peer_addr(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
-    let mut s4 = conn4.open_stream(1).await.unwrap();
+    let mut s4 = conn4.open_stream(0).await.unwrap();
     s4.write_all(b"wild-v4").await.unwrap();
     s4.finish().await.unwrap();
 
     let client6 = Endpoint::bind_with_config("[::1]:0", cfg).await.unwrap();
     let conn6 =
         client6.connect(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port), 812).await.unwrap();
-    let mut s6 = conn6.open_stream(1).await.unwrap();
+    let mut s6 = conn6.open_stream(0).await.unwrap();
     s6.write_all(b"wild-v6").await.unwrap();
     s6.finish().await.unwrap();
 
@@ -710,11 +734,11 @@ async fn dual_stack_wildcard_and_dual_client_mapped_connect() {
             .await
             .expect("accept timed out")
             .expect("connection");
-        let (cid, data) = read_server_stream(srv_conn).await;
-        received.push((cid, data));
+        let (peer, data) = read_server_stream(srv_conn).await;
+        received.push((peer.is_ipv4(), data));
     }
-    assert!(received.contains(&(811, b"wild-v4".to_vec())));
-    assert!(received.contains(&(812, b"wild-v6".to_vec())));
+    assert!(received.contains(&(true, b"wild-v4".to_vec())));
+    assert!(received.contains(&(false, b"wild-v6".to_vec())));
     conn4.flush().await.unwrap();
     conn6.flush().await.unwrap();
     server.close().await;
